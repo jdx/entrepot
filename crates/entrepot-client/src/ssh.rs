@@ -8,6 +8,7 @@ use std::ffi::CStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write as _};
 use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -122,6 +123,10 @@ pub fn connect(worker: &Worker) -> Result<Connection> {
             .arg(format!("ControlPath={}/%C", dir.display()));
     }
     let mut child = ssh
+        // A terminal sends Ctrl-C to the whole group in the foreground. If that
+        // ended ssh, the command couldn't be told to stop. In batch mode ssh
+        // doesn't need the terminal.
+        .process_group(0)
         .arg(&worker.host)
         .arg(script(worker, &Hash::of(&exe), exe.len()))
         .stdin(Stdio::piped())

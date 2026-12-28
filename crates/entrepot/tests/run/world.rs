@@ -1,5 +1,6 @@
 use std::fs;
 use std::os::unix::fs::symlink;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -128,7 +129,9 @@ impl World {
     }
 
     pub fn start(&self, script: &str) -> Child {
+        // A group of its own, as an interactive shell does it.
         self.entrepot(&["run", "--", "sh", "-c", script])
+            .process_group(0)
             .spawn()
             .unwrap()
     }
@@ -173,6 +176,12 @@ pub fn processes(matches: impl Fn(&str) -> bool) -> Vec<i32> {
 pub fn signal(pid: u32, signal: i32) {
     // SAFETY: no memory is involved.
     assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
+}
+
+/// Signal a process started by [`World::start`] and what it started here.
+pub fn signal_group(pid: u32, signal: i32) {
+    // SAFETY: no memory is involved.
+    assert_eq!(unsafe { libc::kill(-(pid as i32), signal) }, 0);
 }
 
 /// Wait for something that has to happen soon.

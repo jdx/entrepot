@@ -1,6 +1,6 @@
 //! With a real `sshd`, run by this account on a free port.
 
-use crate::world::{World, eventually, finish, signal};
+use crate::world::{World, eventually, finish, signal, signal_group};
 use std::fs;
 use std::io::{BufRead as _, BufReader};
 use std::net::{TcpListener, TcpStream};
@@ -99,10 +99,13 @@ fn through_a_real_ssh_connection() {
         let mut out = BufReader::new(child.stdout.take().unwrap());
         out.read_line(&mut String::new()).unwrap();
         assert!(world.alive(&sleep).len() >= 2);
-        signal(child.id(), number);
         if number == libc::SIGINT {
-            assert_eq!(finish(child).code, 130);
+            // As a terminal does it, so ssh gets it as well.
+            signal_group(child.id(), number);
+            let result = finish(child);
+            assert_eq!(result.code, 130, "{}", result.stderr);
         } else {
+            signal(child.id(), number);
             child.wait().unwrap();
         }
         eventually("all processes end", || world.alive(&sleep).is_empty());
