@@ -73,11 +73,10 @@ pub fn take(dir: &Path, options: &Options) -> Result<Snapshot> {
             std::thread::sleep(Duration::from_millis(50 << attempt));
             before = Listing::read(&repo, options)?;
         }
-        if before.just_changed(tree::now()).is_some() {
+        if before.just_changed().is_some() {
             std::thread::sleep(CLOCK_STEP);
-            let now = tree::now();
             before = Listing::read(&repo, options)?;
-            if let Some(path) = before.just_changed(now) {
+            if let Some(path) = before.just_changed() {
                 changed = path;
                 continue;
             }
@@ -128,6 +127,8 @@ struct Listing {
     skipped: Vec<String>,
     /// Submodules that are checked out.
     submodules: Vec<RelPath>,
+    /// When this listing was complete. Files are read after that.
+    finished: i64,
 }
 
 impl Listing {
@@ -144,6 +145,7 @@ impl Listing {
         for include in &options.include {
             listing.include(&repo.root, include, &mut parents)?;
         }
+        listing.finished = tree::now();
         Ok(listing)
     }
 
@@ -263,14 +265,14 @@ impl Listing {
         Ok(())
     }
 
-    /// A file that could change again without getting another time. One from
-    /// the future can't: the next change gives it the present time.
-    fn just_changed(&self, now: i64) -> Option<String> {
+    /// A file that could change while it is read without getting another time.
+    /// One from the future can't: the next change gives it the present time.
+    fn just_changed(&self) -> Option<String> {
         let step = CLOCK_STEP.as_nanos();
         self.found
             .iter()
             .find(|(_, found)| {
-                matches!(found, Found::File(stat) if u128::from(now.abs_diff(stat.ctime)) < step)
+                matches!(found, Found::File(stat) if u128::from(self.finished.abs_diff(stat.ctime)) < step)
             })
             .map(|(path, _)| path.to_string())
     }
@@ -511,9 +513,30 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_changed_during_a_slow_listing_is_not_from_the_future() {
+        // Git runs this script while it lists the files.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let script = dir.path().join("slow");
+        fs::write(&script, "#!/bin/sh\nsleep 0.06\necho late >late\nexit 1\n").unwrap();
+        fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let git = |args: &[&str]| git::stdout(git::plain(&root).args(args)).unwrap();
+        git(&["init", "-q"]);
+        fs::write(root.join("late"), "early").unwrap();
+        git(&["add", "late"]);
+        git(&["config", "core.fsmonitor", script.to_str().unwrap()]);
+        let listing = Listing::read(&Repo::find(&root).unwrap(), &Options::default()).unwrap();
+        assert_eq!(fs::read_to_string(root.join("late")).unwrap(), "late\n");
+        // Else it would seem to be from the future, and safe to read.
+        assert!(listing.finished >= stat(&root.join("late")).ctime);
+    }
+
+    #[test]
     fn a_file_that_changed_a_moment_ago_has_to_wait() {
         let now = 1_000 * SECOND;
         let listing = |ctime| Listing {
+            finished: now,
             found: BTreeMap::from([(
                 RelPath::new("a").unwrap(),
                 Found::File(Stat {
@@ -523,10 +546,10 @@ mod tests {
             )]),
             ..Listing::default()
         };
-        assert_eq!(listing(now).just_changed(now).as_deref(), Some("a"));
-        assert!(listing(now - 10_000_000).just_changed(now).is_some());
-        assert!(listing(now + 1_000_000).just_changed(now).is_some());
-        assert!(listing(now - 30_000_000).just_changed(now).is_none());
-        assert!(listing(now + SECOND).just_changed(now).is_none());
+        assert_eq!(listing(now).just_changed().as_deref(), Some("a"));
+        assert!(listing(now - 10_000_000).just_changed().is_some());
+        assert!(listing(now + 1_000_000).just_changed().is_some());
+        assert!(listing(now - 30_000_000).just_changed().is_none());
+        assert!(listing(now + SECOND).just_changed().is_none());
     }
 }
