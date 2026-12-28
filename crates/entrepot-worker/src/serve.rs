@@ -1,0 +1,560 @@
+//! One request, from the first byte to the last process.
+
+use crate::config::Config;
+use crate::disk::Space;
+use crate::job::{self, Job, Outcome};
+use crate::link::{DataReader, Incoming, Link, Stop, next};
+use crate::queue::Ticket;
+use crate::store::{Copy, Lock, Origin, ProjectDir, Store};
+use crate::{disk, housekeeping};
+use entrepot_core::protocol::{
+    Exit, FromWorker, MAGIC, Project, Request, RunRequest, Started, ToWorker,
+};
+use entrepot_core::size::Size;
+use entrepot_core::{Hash, Kind, Manifest, write_atomic};
+use entrepot_snapshot::apply::{self, Source};
+use entrepot_snapshot::{Applied, BadContent, CopyDir, Objects};
+use eyre::{Context as _, Result, bail, ensure};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, Write as _};
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
+use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+/// How long processes that a command leaves behind may go on, unless the copy
+/// is needed earlier. Build tools tidy their caches this way.
+const LEFTOVERS: Duration = Duration::from_secs(600);
+
+/// Serve one connection on stdin and stdout.
+pub fn serve(root: &Path) -> Result<()> {
+    // SAFETY: both are open and nothing else in this process uses them.
+    let (input, mut output) = unsafe { (File::from_raw_fd(0), File::from_raw_fd(1)) };
+    output.write_all(MAGIC)?;
+    job::adopt_orphans();
+    let (link, rx) = Link::start(input, output);
+    let result = Server::new(root, &link, &rx).and_then(|server| server.serve());
+    let Err(error) = result else {
+        return Ok(());
+    };
+    let _ = match error.downcast_ref::<Stop>() {
+        Some(Stop::Gone) => return Ok(()),
+        Some(Stop::Signal(signal)) => link.sender.send(&FromWorker::Exit(Exit::Signal(*signal))),
+        None => link.sender.send(&FromWorker::Failed(explain(&error))),
+    };
+    Ok(())
+}
+
+fn explain(error: &eyre::Report) -> String {
+    if is_disk_full(error) {
+        format!("the worker's disk is full: {error:#}")
+    } else {
+        format!("{error:#}")
+    }
+}
+
+fn is_disk_full(error: &eyre::Report) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::StorageFull)
+    })
+}
+
+struct Server<'a> {
+    link: &'a Arc<Link>,
+    rx: &'a Receiver<Incoming>,
+    store: Store,
+    config: Config,
+}
+
+impl<'a> Server<'a> {
+    fn new(root: &Path, link: &'a Arc<Link>, rx: &'a Receiver<Incoming>) -> Result<Self> {
+        let store = Store::open(root)?;
+        Ok(Self {
+            config: Config::load(&store.root)?,
+            store,
+            link,
+            rx,
+        })
+    }
+
+    fn serve(&self) -> Result<()> {
+        // Housekeeping keeps builds of entrepot that are in use.
+        if let Ok(exe) = std::env::current_exe()
+            && let Ok(file) = File::open(exe)
+        {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+        match next(self.link, self.rx)? {
+            Incoming::Message(ToWorker::Request(Request::Run(request))) => self.run(*request),
+            Incoming::Message(ToWorker::Request(Request::Clean(project))) => self.clean(&project),
+            _ => bail!("the connection began with something other than a request"),
+        }
+    }
+
+    fn clean(&self, project: &Project) -> Result<()> {
+        let project = self.store.project(project)?;
+        let mut copies = 0;
+        let mut bytes = 0;
+        for copy in project.copies() {
+            let size = disk::usage(&copy.dir);
+            if copy.delete_if_idle()? {
+                copies += 1;
+                bytes += size;
+            }
+        }
+        if let Some(_unused) = Lock::try_exclusive(&project.lock_path())? {
+            bytes += disk::usage(&project.dir);
+            self.store.discard(&project.dir)?;
+        }
+        self.store.empty_trash();
+        self.link
+            .sender
+            .send(&FromWorker::Cleaned { copies, bytes })?;
+        Ok(())
+    }
+
+    fn run(&self, request: RunRequest) -> Result<()> {
+        ensure!(!request.command.argv.is_empty(), "there is no command");
+        let project = self.store.project(&request.project)?;
+        let using = Lock::shared(&project.lock_path())?;
+        if !self.store.make_room(self.config.min_free)? {
+            let space = Space::of(&self.store.root)?;
+            bail!(
+                "the worker's disk is nearly full: {} free, and entrepot leaves at least {} free",
+                Size(space.free),
+                Size(self.config.min_free)
+            );
+        }
+        let objects = self.receive(&project, &request)?;
+        self.link.sender.send(&FromWorker::Stored)?;
+
+        let begin = Instant::now();
+        let mut told = false;
+        let chosen = project.choose(&request.worktree, &request.live_worktrees, &mut || {
+            if !told {
+                self.link
+                    .status("waiting for another run in this worktree to finish");
+                told = true;
+            }
+            self.link.check()?;
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(())
+        })?;
+        let copy = chosen.copy;
+        copy.touch()?;
+        let ticket = Ticket::take(&self.store)?;
+        self.wait_for_slot(&ticket)?;
+        let waited = begin.elapsed();
+
+        let begin = Instant::now();
+        let tree = copy.worktree(&request.project.name);
+        if request.fresh {
+            self.store.discard(&copy.dir.join(&request.project.name))?;
+        } else if chosen.origin == Origin::Inherited {
+            apply::hand_over(&tree)?;
+        }
+        let source = Source {
+            blobs: &project.blobs(),
+            objects: &objects,
+        };
+        let applied = self.apply(&tree, &request, source)?;
+        let started = Started {
+            new_copy: chosen.origin == Origin::New || request.fresh,
+            written: applied.written,
+            deleted: applied.deleted,
+            waited,
+            prepared: Duration::ZERO,
+        };
+        let result = self.execute(&request, &copy, &tree, &ticket, started, begin);
+
+        // The next run may start; it is likely to be waiting for this copy.
+        // None of this may fail the run, which has its result.
+        let _ = ticket.ended();
+        let stopped = self.link.is_stopped();
+        let leftovers = !job::processes(&ticket.job).is_empty();
+        let mut lock = Some(chosen.lock);
+        if !leftovers {
+            let _ = copy.touch();
+            lock.take();
+        }
+        let gone = match result {
+            Ok(message) => self.link.sender.send(&message).is_err(),
+            Err(e) if e.is::<Stop>() => true,
+            Err(e) => self
+                .link
+                .sender
+                .send(&FromWorker::Failed(explain(&e)))
+                .is_err(),
+        };
+        // From here on nobody waits for this process.
+        let _ = hang_up();
+        if leftovers {
+            let start = Instant::now();
+            while !(gone || stopped)
+                && start.elapsed() < LEFTOVERS
+                && !copy.dir.join("wanted").exists()
+                && !job::processes(&ticket.job).is_empty()
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        job::clear(&ticket.job);
+        if lock.is_some() {
+            let _ = copy.touch();
+        }
+        drop((lock, ticket, using));
+        self.store.empty_trash();
+        let _ = housekeeping::run(&self.store, &self.config);
+        Ok(())
+    }
+
+    /// Get what the snapshot needs and isn't here yet. Returns where its Git
+    /// objects are.
+    fn receive(&self, project: &ProjectDir, request: &RunRequest) -> Result<PathBuf> {
+        let blobs = project.blobs();
+        fs::create_dir_all(&blobs)?;
+        let objects = Objects::open(&project.git(), &request.git)?;
+        let tips = objects.missing(&request.git.tips);
+        self.link.sender.send(&FromWorker::Need {
+            files: Self::missing(project, request)?,
+            tips: tips.clone(),
+            have: if tips.is_empty() {
+                vec![]
+            } else {
+                objects.have()
+            },
+        })?;
+        loop {
+            match next(self.link, self.rx)? {
+                Incoming::Message(ToWorker::Blob { hash, size }) => {
+                    let tmp = blobs.join(format!("{}.{}.tmp", hash.hex(), std::process::id()));
+                    let mut file = File::create(&tmp)?;
+                    let received = DataReader::new(self.link, self.rx).copy_to(&mut file, size);
+                    if !matches!(received, Ok(received) if received == hash) {
+                        let _ = fs::remove_file(&tmp);
+                        received?;
+                        bail!("a file changed while it was being sent");
+                    }
+                    fs::rename(&tmp, blobs.join(hash.hex()))?;
+                }
+                Incoming::Message(ToWorker::Pack) => {
+                    objects.receive(&mut DataReader::new(self.link, self.rx), &tips)?;
+                }
+                Incoming::Message(ToWorker::Sent) => return Ok(project.git()),
+                _ => bail!("the snapshot was not sent as expected"),
+            }
+        }
+    }
+
+    /// Files whose content isn't here, each content once.
+    fn missing(project: &ProjectDir, request: &RunRequest) -> Result<Vec<u32>> {
+        let mut seen = std::collections::HashSet::<Hash>::new();
+        let mut missing = Vec::new();
+        for (i, entry) in request.manifest.entries().iter().enumerate() {
+            if let Kind::File { hash, .. } = &entry.kind
+                && seen.insert(*hash)
+                && !project.blobs().join(hash.hex()).exists()
+            {
+                missing.push(u32::try_from(i)?);
+            }
+        }
+        Ok(missing)
+    }
+
+    fn wait_for_slot(&self, ticket: &Ticket) -> Result<()> {
+        let mut told = String::new();
+        while let Some(reason) = ticket.try_start(&self.config)? {
+            if told != reason {
+                self.link.status(reason.clone());
+                told = reason;
+            }
+            for _ in 0..4 {
+                self.link.check()?;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&self, tree: &CopyDir, request: &RunRequest, source: Source<'_>) -> Result<Applied> {
+        let keep_going = || self.link.check();
+        let apply = || apply::apply(tree, &request.manifest, &request.git, source, &keep_going);
+        apply().or_else(|error| {
+            self.link.check()?;
+            if error.is::<BadContent>() || is_disk_full(&error) {
+                return Err(error);
+            }
+            // Something in the copy is in the way. Copies are disposable.
+            self.store
+                .discard(&tree.tree())
+                .wrap_err_with(|| format!("could not replace a broken copy ({error:#})"))?;
+            apply()
+        })
+    }
+
+    fn execute(
+        &self,
+        request: &RunRequest,
+        copy: &Copy,
+        tree: &CopyDir,
+        ticket: &Ticket,
+        mut started: Started,
+        begin: Instant,
+    ) -> Result<FromWorker> {
+        let cwd = match &request.command.cwd {
+            Some(dir) => tree.tree().join(dir.as_path()),
+            None => tree.tree(),
+        };
+        fs::create_dir_all(&cwd).wrap_err("could not create the working directory")?;
+        let tmp = job::temp_dir(&ticket.job);
+        fs::DirBuilder::new().mode(0o700).create(&tmp)?;
+
+        let mut job = Job {
+            id: &ticket.job,
+            argv: vec![],
+            cwd: &cwd,
+            env: self.environment(request, &tmp),
+            umask: request.command.umask,
+            open_files: request.command.open_files,
+            nice: self.config.nice,
+        };
+        if let Some(tools) = mise_config(&request.manifest, &request.command.cwd)
+            && let Some(mise) = find_program(&job.env, "mise")
+        {
+            self.install_tools(&mut job, copy, &mise, tools)?;
+            job.argv = vec![mise.into(), "exec".into(), "--".into()];
+        }
+        let argv = request.command.argv.iter().cloned();
+        job.argv.extend(argv.map(OsString::from_vec));
+
+        started.prepared = begin.elapsed();
+        self.link.sender.send(&FromWorker::Started(started))?;
+        let mut guard = || self.watch_disk(&tmp);
+        let outcome = job.run(self.link, &mut guard)?;
+        // Not worth losing the result for, as on a full disk.
+        let _ = apply::finished(tree);
+        Ok(match outcome {
+            Outcome::Guard(reason) => FromWorker::Failed(reason),
+            Outcome::NotStarted(exit, message) => {
+                self.link.status(message);
+                FromWorker::Exit(exit)
+            }
+            // A command that fails on a full disk says nothing about the code.
+            Outcome::Exit(exit) if exit != Exit::Code(0) && !self.link.is_stopped() => {
+                match self.watch_disk(&tmp)? {
+                    Some(reason) => FromWorker::Failed(reason),
+                    None => FromWorker::Exit(exit),
+                }
+            }
+            Outcome::Exit(exit) => FromWorker::Exit(exit),
+        })
+    }
+
+    /// Why the disk is too full to go on, after deleting what can be deleted.
+    fn watch_disk(&self, tmp: &Path) -> Result<Option<String>> {
+        let full = self.config.full();
+        if Space::of(&self.store.root)?.below(full) && !self.store.make_room(full)? {
+            let free = Space::of(&self.store.root)?.free;
+            return Ok(Some(format!(
+                "the worker's disk filled up while the command ran ({} free), so its result says nothing about the code",
+                Size(free)
+            )));
+        }
+        // Often the same filesystem, but it can be a small one of its own.
+        let space = Space::of(tmp)?;
+        if space.below(full.min(space.total / 100)) {
+            return Ok(Some(format!(
+                "the worker's temporary directory filled up while the command ran ({} free), so its result says nothing about the code",
+                Size(space.free)
+            )));
+        }
+        Ok(None)
+    }
+
+    /// The command gets the worker account's own basic environment and what the
+    /// other side chose to send, nothing else.
+    fn environment(&self, request: &RunRequest, tmp: &Path) -> Vec<(OsString, OsString)> {
+        let home = std::env::home_dir().unwrap_or_default();
+        let mut path = self.config.path.clone();
+        path.extend([home.join(".local/bin"), home.join(".cargo/bin")]);
+        path.retain(|dir| dir.is_dir());
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let mut env: Vec<(OsString, OsString)> = [
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "LANG",
+            "XDG_RUNTIME_DIR",
+        ]
+        .iter()
+        .filter_map(|name| Some(((*name).into(), std::env::var_os(name)?)))
+        .collect();
+        env.push((
+            "PATH".into(),
+            std::env::join_paths(path).unwrap_or_default(),
+        ));
+        env.push(("TMPDIR".into(), tmp.into()));
+        env.extend(
+            request
+                .command
+                .env
+                .iter()
+                .map(|(k, v)| (OsString::from_vec(k.clone()), OsString::from_vec(v.clone()))),
+        );
+        env
+    }
+
+    /// Install the project's tools beforehand, so that a failure to do so isn't
+    /// taken for a failure of the command.
+    fn install_tools(
+        &self,
+        job: &mut Job<'_>,
+        copy: &Copy,
+        mise: &Path,
+        config: Hash,
+    ) -> Result<()> {
+        let done = copy.dir.join("tools");
+        if fs::read_to_string(&done).is_ok_and(|hash| hash == config.hex()) {
+            return Ok(());
+        }
+        self.link.status("installing the project's tools with mise");
+        for args in [["trust", "--all"], ["install", "--yes"]] {
+            job.argv = vec![mise.into()];
+            job.argv.extend(args.map(OsString::from));
+            let (ok, output) = job.capture(self.link)?;
+            ensure!(
+                ok,
+                "`mise {}` failed on the worker:\n{}",
+                args.join(" "),
+                output.trim_end()
+            );
+        }
+        write_atomic(&done, config.hex().as_bytes())?;
+        Ok(())
+    }
+}
+
+impl Link {
+    fn is_stopped(&self) -> bool {
+        !self.stops().is_empty()
+    }
+}
+
+/// A hash of the mise configuration that applies in `cwd`; none without one.
+fn mise_config(manifest: &Manifest, cwd: &Option<entrepot_core::RelPath>) -> Option<Hash> {
+    let cwd = cwd.as_ref().map_or(Path::new(""), |c| c.as_path());
+    let mut hasher = blake3::Hasher::new();
+    let mut found = false;
+    for entry in manifest.entries() {
+        let path = entry.path.as_path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut dir = path.parent().unwrap_or(Path::new(""));
+        let is_config = if [".config", ".mise", "mise", "conf.d", "locks"]
+            .iter()
+            .any(|d| dir.file_name() == Some(OsStr::new(d)))
+        {
+            let inside = dir.components().any(|c| {
+                let c = c.as_os_str().to_string_lossy();
+                c == ".mise" || c == "mise" || c == ".config"
+            });
+            while dir.file_name().is_some_and(|n| {
+                [".config", ".mise", "mise", "conf.d", "locks"]
+                    .iter()
+                    .any(|d| n == *d)
+            }) {
+                dir = dir.parent().unwrap_or(Path::new(""));
+            }
+            inside && (name.ends_with(".toml") || name.ends_with(".lock"))
+        } else {
+            let name = name.strip_prefix('.').unwrap_or(&name);
+            name == "tool-versions"
+                || name.starts_with("mise.") && (name.ends_with(".toml") || name.ends_with(".lock"))
+        };
+        if is_config
+            && cwd.starts_with(dir)
+            && let Kind::File { hash, .. } = &entry.kind
+        {
+            found = true;
+            hasher.update(entry.path.as_bytes());
+            hasher.update(&hash.0);
+        }
+    }
+    found.then(|| Hash(*hasher.finalize().as_bytes()))
+}
+
+fn find_program(env: &[(OsString, OsString)], name: &str) -> Option<PathBuf> {
+    let (_, path) = env.iter().rev().find(|(key, _)| key == "PATH")?;
+    std::env::split_paths(path)
+        .map(|dir| dir.join(name))
+        .find(|file| file.is_file())
+}
+
+/// Let go of the connection, so that the other side doesn't wait for this
+/// process to end.
+fn hang_up() -> io::Result<()> {
+    let null = File::options().read(true).write(true).open("/dev/null")?;
+    for fd in 0..=2 {
+        // SAFETY: both are open; what used `fd` before now uses /dev/null.
+        unsafe { libc::dup2(null.as_raw_fd(), fd) };
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entrepot_core::{Entry, RelPath};
+
+    fn config(paths: &[&str], cwd: &str) -> bool {
+        let entries = paths.iter().map(|path| Entry {
+            path: RelPath::new(*path).unwrap(),
+            kind: Kind::File {
+                hash: Hash::of(b""),
+                size: 0,
+                mode: 0o644,
+            },
+        });
+        let manifest = Manifest::new(entries.collect()).unwrap();
+        let cwd = (!cwd.is_empty()).then(|| RelPath::new(cwd).unwrap());
+        mise_config(&manifest, &cwd).is_some()
+    }
+
+    #[test]
+    fn mise_projects_are_recognised() {
+        for path in [
+            "mise.toml",
+            ".mise.toml",
+            "mise.local.toml",
+            ".tool-versions",
+            ".config/mise.toml",
+            ".config/mise/config.toml",
+            ".mise/config.toml",
+            "mise/config.toml",
+            ".config/mise/conf.d/x.toml",
+        ] {
+            assert!(config(&[path], ""), "{path}");
+            assert!(config(&[path], "a/b"), "{path}");
+        }
+        for path in ["Cargo.toml", "x/mise.toml", "src/mise.rs", "mise-tasks/x"] {
+            assert!(!config(&[path], ""), "{path}");
+        }
+        assert!(config(&["x/mise.toml"], "x/y"));
+    }
+
+    #[test]
+    fn a_full_disk_is_named() {
+        let full = io::Error::from(io::ErrorKind::StorageFull);
+        let error = eyre::Report::from(full).wrap_err("could not write `a`");
+        assert!(explain(&error).starts_with("the worker's disk is full"));
+        assert_eq!(explain(&eyre::eyre!("other")), "other");
+    }
+}

@@ -1,0 +1,590 @@
+//! One run, from this side.
+
+use crate::config::Worker;
+use crate::ssh::{self, Connection, Errors};
+use crate::{FAILED, environment, identity};
+use entrepot_core::protocol::{
+    CHUNK, Command, Frame, FromWorker, HEARTBEAT, Request, RunRequest, SILENCE, Sender, Stream,
+    ToWorker, receive,
+};
+use entrepot_core::size::Size;
+use entrepot_core::{Hash, Kind, RelPath};
+use entrepot_snapshot::git::Repo;
+use entrepot_snapshot::{Options, Snapshot, take, take::open};
+use eyre::{Context as _, Result, bail, ensure};
+use signal_hook::iterator::Signals;
+use std::ffi::OsString;
+use std::io::{self, BufReader, Read, Write as _};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct RunOptions {
+    pub command: Vec<OsString>,
+    /// `NAME` or `NAME=VALUE`.
+    pub env: Vec<String>,
+    /// Ignored files to send, relative to the current directory.
+    pub include: Vec<PathBuf>,
+    pub fresh: bool,
+    pub quiet: bool,
+    pub verbose: bool,
+}
+
+/// How often to start over when files change while they are being sent.
+const ATTEMPTS: u32 = 5;
+
+/// Run a command on the worker. Returns the exit code to end with. An error
+/// means that entrepot failed and the command has no result.
+pub fn run(worker: &Worker, options: &RunOptions) -> Result<i32> {
+    ensure!(!options.command.is_empty(), "there is no command to run");
+    let dir = std::env::current_dir().wrap_err("could not find the current directory")?;
+    for attempt in 1.. {
+        match attempt_run(worker, options, &dir)? {
+            Attempt::Done(code) => return Ok(code),
+            Attempt::Changed(path) if attempt == ATTEMPTS => {
+                bail!("`{path}` keeps changing while the worktree is being sent")
+            }
+            Attempt::Changed(_) => {}
+        }
+    }
+    unreachable!()
+}
+
+enum Attempt {
+    Done(i32),
+    /// This file changed after the snapshot was taken and before it was sent.
+    Changed(String),
+}
+
+fn cache_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))?;
+    Some(dir.join("entrepot/worktrees"))
+}
+
+fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Attempt> {
+    let begin = Instant::now();
+    let repo = Repo::find(dir)?;
+    let worktree = identity::worktree(&repo.git_dir);
+    let cache = cache_dir().map(|dir| dir.join(&worktree));
+    let cwd = dir
+        .strip_prefix(&repo.root)
+        .wrap_err("the current directory is not in the worktree")?;
+    let snapshot_options = Options {
+        include: options
+            .include
+            .iter()
+            .map(|path| clean_path(&cwd.join(path)))
+            .collect::<Result<_>>()?,
+        cache: cache.clone(),
+    };
+    // Signing in takes a while, so don't wait until the snapshot is done.
+    let (snapshot, connection) = std::thread::scope(|scope| {
+        let connection = scope.spawn(|| ssh::connect(worker));
+        let snapshot = take(dir, &snapshot_options);
+        (snapshot, connection.join().expect("connecting panicked"))
+    });
+    let snapshot = snapshot?;
+    let connection = connection?;
+    let left_out = LeftOut::new(&snapshot, cache.as_deref());
+    if !options.quiet {
+        left_out.tell_if_new();
+    }
+
+    let project = identity::project(&repo);
+    let request = RunRequest {
+        worktree,
+        live_worktrees: repo
+            .worktrees()
+            .iter()
+            .map(|dir| identity::worktree(dir))
+            .collect(),
+        manifest: snapshot.manifest.clone(),
+        git: snapshot.git.clone(),
+        command: Command {
+            argv: options
+                .command
+                .iter()
+                .map(|word| word.clone().into_vec())
+                .collect(),
+            cwd: (!cwd.as_os_str().is_empty())
+                .then(|| RelPath::new(cwd.as_os_str().as_bytes()))
+                .transpose()?,
+            env: environment::select(std::env::vars_os(), &options.env)?,
+            umask: umask(),
+            open_files: open_files(),
+        },
+        project,
+        fresh: options.fresh,
+    };
+    let mut session = Session::new(worker, connection, options);
+    let ready = begin.elapsed();
+    session.send(&ToWorker::Request(Request::Run(Box::new(request))))?;
+    session.forward_signals()?;
+    let code = match session.converse(Some(&snapshot))? {
+        Answer::Exit(code) => code,
+        Answer::Changed(path) => return Ok(Attempt::Changed(path)),
+        Answer::Cleaned { .. } => bail!("the worker answered another question"),
+    };
+    if options.verbose {
+        eprintln!(
+            "entrepot: snapshot and connection {:.2}s, total {:.2}s",
+            ready.as_secs_f64(),
+            begin.elapsed().as_secs_f64()
+        );
+    }
+    if code != 0 && code < 128 && !options.quiet {
+        left_out.tell();
+    }
+    Ok(Attempt::Done(code))
+}
+
+/// Delete this project's copies on the worker.
+pub fn clean(worker: &Worker) -> Result<()> {
+    let repo = Repo::find(&std::env::current_dir()?)?;
+    let project = identity::project(&repo);
+    let connection = ssh::connect(worker)?;
+    let options = RunOptions::default();
+    let mut session = Session::new(worker, connection, &options);
+    session.send(&ToWorker::Request(Request::Clean(project.clone())))?;
+    let Answer::Cleaned { copies, bytes } = session.converse(None)? else {
+        bail!("the worker answered another question");
+    };
+    println!(
+        "deleted {copies} {} of {} on {} ({})",
+        if copies == 1 { "copy" } else { "copies" },
+        project.name,
+        worker.name,
+        Size(bytes)
+    );
+    Ok(())
+}
+
+/// Resolve `.` and `..` without looking at the filesystem.
+fn clean_path(path: &Path) -> Result<PathBuf> {
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::Normal(name) => clean.push(name),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir if clean.pop() => {}
+            _ => bail!("--include {}: it isn't in the worktree", path.display()),
+        }
+    }
+    ensure!(
+        !clean.as_os_str().is_empty(),
+        "--include needs a file or directory below the worktree's root"
+    );
+    Ok(clean)
+}
+
+fn umask() -> u32 {
+    // SAFETY: no memory is involved. There is no way to read it without setting
+    // it, and no other thread creates files at this point.
+    unsafe {
+        let mask = libc::umask(0o022);
+        libc::umask(mask);
+        #[allow(clippy::unnecessary_cast)] // u16 on some systems
+        {
+            mask as u32
+        }
+    }
+}
+
+fn open_files() -> u64 {
+    // SAFETY: an all-zero `rlimit` is a valid value of that plain C struct.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `limit` is writable for the call.
+    match unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } {
+        0 => limit.rlim_cur,
+        _ => 1024,
+    }
+}
+
+/// What the worker doesn't get. A person has to know when that matters: the
+/// first time, when it changes, and when a command fails.
+struct LeftOut {
+    message: Option<String>,
+    told: Option<PathBuf>,
+}
+
+impl LeftOut {
+    fn new(snapshot: &Snapshot, cache: Option<&Path>) -> Self {
+        const SHOWN: usize = 8;
+        // Everyone knows that build output stays behind.
+        let names: Vec<_> = snapshot
+            .left_out
+            .iter()
+            .filter(|path| {
+                let full = snapshot.repo.root.join(path);
+                let name = full.file_name().unwrap_or_default();
+                // Can be a link to a place that only a build makes.
+                let target = name == "target" && full.with_file_name("Cargo.toml").exists();
+                !(target || name == "node_modules" || full.join("CACHEDIR.TAG").exists())
+            })
+            .cloned()
+            .collect();
+        let message = (!names.is_empty()).then(|| {
+            let more = match names.len().saturating_sub(SHOWN) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            format!(
+                "entrepot: ignored by Git and not sent (use --include if the command needs them): {}{more}",
+                names[..names.len().min(SHOWN)].join(", ")
+            )
+        });
+        Self {
+            message,
+            told: cache.map(|path| path.with_extension("left-out")),
+        }
+    }
+
+    fn tell(&self) {
+        if let Some(message) = &self.message {
+            eprintln!("{message}");
+        }
+    }
+
+    fn tell_if_new(&self) {
+        let message = self.message.clone().unwrap_or_default();
+        let Some(file) = &self.told else {
+            return self.tell();
+        };
+        if std::fs::read_to_string(file).unwrap_or_default() != message {
+            self.tell();
+            let _ = std::fs::write(file, message);
+        }
+    }
+}
+
+enum Answer {
+    Exit(i32),
+    Changed(String),
+    Cleaned { copies: u32, bytes: u64 },
+}
+
+/// State that the threads of a session share.
+struct Shared {
+    sender: Sender<ChildStdin>,
+    /// Since when the main thread has been waiting for the worker. None while
+    /// it does something else, such as waiting for a reader of our output.
+    waiting_since: Mutex<Option<Instant>>,
+    /// The worker sent the command's result.
+    over: AtomicBool,
+}
+
+struct Session<'a> {
+    worker: &'a Worker,
+    options: &'a RunOptions,
+    child: Child,
+    stdout: BufReader<ChildStdout>,
+    errors: Errors,
+    shared: Arc<Shared>,
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl<'a> Session<'a> {
+    fn new(worker: &'a Worker, connection: Connection, options: &'a RunOptions) -> Self {
+        let shared = Arc::new(Shared {
+            sender: Sender::new(connection.stdin),
+            waiting_since: Mutex::new(None),
+            over: AtomicBool::new(false),
+        });
+        let beat = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            while beat.sender.send(&ToWorker::Ping).is_ok() {
+                std::thread::sleep(HEARTBEAT);
+            }
+        });
+        let watch = Arc::clone(&shared);
+        let name = worker.name.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let since = *watch.waiting_since.lock().unwrap();
+                if since.is_some_and(|t| t.elapsed() > SILENCE)
+                    && !watch.over.load(Ordering::Relaxed)
+                {
+                    // The main thread is stuck reading, so end it all here.
+                    eprintln!(
+                        "entrepot: error: worker `{name}` stopped answering, so the command has no result"
+                    );
+                    std::process::exit(FAILED);
+                }
+            }
+        });
+        Self {
+            worker,
+            options,
+            child: connection.child,
+            stdout: connection.stdout,
+            errors: connection.errors,
+            shared,
+        }
+    }
+
+    fn lost(&self) -> eyre::Report {
+        eyre::eyre!(
+            "lost the connection to worker `{}`, so the command has no result{}",
+            self.worker.name,
+            self.errors.tail()
+        )
+    }
+
+    /// A closed connection isn't an error here: the worker may have said why
+    /// before it closed, and [`Session::converse`] reads that.
+    fn send(&self, message: &ToWorker) -> Result<()> {
+        still_open(self.shared.sender.send(message)).map(|_| ())
+    }
+
+    /// Pass signals on instead of ending. The worker stops the command and
+    /// reports how it ended.
+    fn forward_signals(&self) -> Result<()> {
+        // `nohup` and shells that start background jobs ignore some of them, and
+        // that has to stay so.
+        let wanted = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+        let mut signals = Signals::new(wanted.into_iter().filter(|s| !is_ignored(*s)))?;
+        let shared = Arc::clone(&self.shared);
+        std::thread::spawn(move || {
+            for (count, signal) in signals.forever().enumerate() {
+                let code = 128 + signal;
+                if count >= 2 {
+                    std::process::exit(code);
+                }
+                // In case the connection is stuck. The worker notices that we
+                // are gone and stops the command.
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(if count == 0 { 8 } else { 1 }));
+                    std::process::exit(code);
+                });
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || shared.sender.send(&ToWorker::Signal(signal)));
+            }
+        });
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Frame<FromWorker>> {
+        *self.shared.waiting_since.lock().unwrap() = Some(Instant::now());
+        let frame = receive(&mut self.stdout);
+        *self.shared.waiting_since.lock().unwrap() = None;
+        match frame {
+            Ok(Some(frame)) => Ok(frame),
+            Ok(None) => Err(self.lost()),
+            Err(e) if e.is::<io::Error>() => Err(self.lost()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn note(&self, message: &str) {
+        if !self.options.quiet {
+            eprintln!("entrepot: {message}");
+        }
+    }
+
+    fn converse(&mut self, snapshot: Option<&Snapshot>) -> Result<Answer> {
+        let mut closed = [false; 2];
+        loop {
+            match self.next()? {
+                Frame::Output(stream, data) => {
+                    let closed = &mut closed[stream as usize];
+                    if *closed {
+                        continue;
+                    }
+                    match write(stream, &data) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                            *closed = true;
+                            self.send(&ToWorker::CloseOutput(stream))?;
+                        }
+                        Err(e) => return Err(e).wrap_err("could not write the command's output"),
+                    }
+                }
+                Frame::Data(_) => bail!("the worker sent something unexpected"),
+                Frame::Message(message) => match message {
+                    FromWorker::Ping | FromWorker::Stored => {}
+                    FromWorker::Need { files, tips, have } => {
+                        let snapshot = snapshot.expect("only a run needs files");
+                        if let Some(path) = self.upload(snapshot, &files, &tips, &have)? {
+                            return Ok(Answer::Changed(path));
+                        }
+                    }
+                    FromWorker::Status(message) => self.note(&message),
+                    FromWorker::Started(started) => {
+                        if self.options.verbose {
+                            self.note(&format!(
+                                "running on {} in {} copy: waited {:.2}s, prepared in {:.2}s ({} written, {} deleted)",
+                                self.worker.name,
+                                if started.new_copy { "a new" } else { "its" },
+                                started.waited.as_secs_f64(),
+                                started.prepared.as_secs_f64(),
+                                started.written,
+                                started.deleted,
+                            ));
+                        }
+                    }
+                    FromWorker::Exit(exit) => {
+                        self.shared.over.store(true, Ordering::Relaxed);
+                        return Ok(Answer::Exit(exit.code()));
+                    }
+                    FromWorker::Failed(message) => {
+                        bail!("on worker `{}`: {message}", self.worker.name)
+                    }
+                    FromWorker::Cleaned { copies, bytes } => {
+                        return Ok(Answer::Cleaned { copies, bytes });
+                    }
+                },
+            }
+        }
+    }
+
+    /// Send what the worker doesn't have. Returns the path of a file that no
+    /// longer is what the snapshot says.
+    fn upload(
+        &self,
+        snapshot: &Snapshot,
+        files: &[u32],
+        tips: &[String],
+        have: &[String],
+    ) -> Result<Option<String>> {
+        let entries = files.iter().map(|i| {
+            let entry = snapshot.manifest.entries().get(*i as usize);
+            entry.ok_or_else(|| eyre::eyre!("the worker asked for a file that isn't there"))
+        });
+        let entries = entries.collect::<Result<Vec<_>>>()?;
+        let bytes: u64 = entries
+            .iter()
+            .map(|entry| match entry.kind {
+                Kind::File { size, .. } => size,
+                _ => 0,
+            })
+            .sum();
+        if self.options.verbose || bytes > 100 << 20 {
+            self.note(&format!("sending {} files ({})", files.len(), Size(bytes)));
+        }
+        for entry in entries {
+            let Kind::File { hash, size, .. } = &entry.kind else {
+                bail!("the worker asked for something that isn't a file");
+            };
+            if !self.upload_file(snapshot, &entry.path, *hash, *size)? {
+                return Ok(Some(entry.path.to_string()));
+            }
+        }
+        if !tips.is_empty() {
+            if have.is_empty() {
+                self.note(&format!(
+                    "first run of this project on {}: sending its Git history",
+                    self.worker.name
+                ));
+            }
+            self.upload_pack(snapshot, tips, have)?;
+        }
+        self.send(&ToWorker::Sent)?;
+        Ok(None)
+    }
+
+    fn upload_file(
+        &self,
+        snapshot: &Snapshot,
+        path: &RelPath,
+        hash: Hash,
+        size: u64,
+    ) -> Result<bool> {
+        let Some(file) = open(&snapshot.repo.root, path, size)
+            .wrap_err_with(|| format!("could not read `{path}`"))?
+        else {
+            return Ok(false);
+        };
+        self.send(&ToWorker::Blob { hash, size })?;
+        let mut hasher = blake3::Hasher::new();
+        let mut file = file.take(size);
+        let mut buffer = vec![0; CHUNK];
+        let mut sent = 0;
+        while let n @ 1.. = file.read(&mut buffer)? {
+            hasher.update(&buffer[..n]);
+            sent += n as u64;
+            if !still_open(self.shared.sender.data(&buffer[..n]))? {
+                return Ok(true);
+            }
+        }
+        Ok(sent == size && hasher.finalize().as_bytes() == &hash.0)
+    }
+
+    fn upload_pack(&self, snapshot: &Snapshot, tips: &[String], have: &[String]) -> Result<()> {
+        self.send(&ToWorker::Pack)?;
+        let mut child = snapshot.repo.pack(tips, have)?;
+        let mut pack = child.stdout.take().expect("stdout is piped");
+        let mut buffer = vec![0; CHUNK];
+        while let n @ 1.. = pack.read(&mut buffer)? {
+            if !still_open(self.shared.sender.data(&buffer[..n]))? {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(());
+            }
+        }
+        let out = child.wait_with_output()?;
+        ensure!(
+            out.status.success(),
+            "could not read the Git history: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        self.send(&ToWorker::PackEnd)
+    }
+}
+
+/// Whether the connection could still be written to.
+fn still_open(result: io::Result<()>) -> Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e).wrap_err("could not send to the worker"),
+    }
+}
+
+fn write(stream: Stream, data: &[u8]) -> io::Result<()> {
+    match stream {
+        Stream::Stdout => {
+            let mut out = io::stdout().lock();
+            out.write_all(data)?;
+            out.flush()
+        }
+        Stream::Stderr => io::stderr().lock().write_all(data),
+    }
+}
+
+fn is_ignored(signal: libc::c_int) -> bool {
+    // SAFETY: an all-zero `sigaction` is a valid value of that plain C struct,
+    // and passing no new action only reads the current one.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &raw mut action) == 0
+            && action.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn included_paths_stay_in_the_worktree() {
+        let clean = |path: &str| clean_path(Path::new(path)).ok();
+        assert_eq!(clean("a/./b/../c"), Some("a/c".into()));
+        assert_eq!(clean("a/../.."), None);
+        assert_eq!(clean("/etc"), None);
+        assert_eq!(clean("a/.."), None);
+    }
+}

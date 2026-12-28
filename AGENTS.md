@@ -14,10 +14,12 @@ entrepot runs commands on another machine against an exact snapshot of a worktre
 | Crate | What it does |
 | --- | --- |
 | `entrepot` | The command line |
+| `entrepot-client` | One run, from the machine where the command was typed |
+| `entrepot-worker` | One connection on the worker: copies, queue, processes, disk limits |
 | `entrepot-snapshot` | Taking a snapshot, and turning a copy into it |
-| `entrepot-core` | Types that the others share, and the protocol |
+| `entrepot-core` | The protocol and types that the others share |
 
-`entrepot-client` and `entrepot-worker` come next.
+Both ends are always the same build, because the client copies itself to the worker. So the protocol can change freely. Files that stay on the worker between versions can't: change `STATE_VERSION` when the recorded state changes.
 
 ## Commands
 
@@ -29,6 +31,10 @@ mise run lint-fix
 mise run render     # after changing the command line
 mise run ci         # what CI runs
 ```
+
+`crates/entrepot/tests/run` tests both ends with a stand-in for `ssh`, and `sshd.rs` with a real one. The full-disk test needs a small filesystem: it makes one with `bwrap`, or uses the directory that `ENTREPOT_TEST_SMALL_DISK` names. It is skipped, with a message, when neither works.
+
+Debug builds give up on a silent connection after 10 seconds instead of 30.
 
 ## Conventional commits
 

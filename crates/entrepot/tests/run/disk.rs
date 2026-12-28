@@ -1,0 +1,145 @@
+//! Limits on the worker's disk.
+
+use crate::world::{World, eventually};
+use std::path::Path;
+use std::process::Command;
+
+#[test]
+fn nothing_starts_when_too_little_is_free() {
+    let world = World::new();
+    world.sh("true");
+    assert_eq!(world.copies(), 1);
+    // More than any disk has.
+    world.worker_config("min_free = '100000TiB'");
+    let result = world.sh("echo ran");
+    assert_eq!((result.code, &*result.stdout), (125, ""));
+    assert!(
+        result.stderr.contains("the worker's disk is nearly full"),
+        "{}",
+        result.stderr
+    );
+    // It tried to make room first.
+    assert_eq!(world.copies(), 0);
+}
+
+#[test]
+fn copies_beyond_the_limit_are_deleted_oldest_first() {
+    let world = World::new();
+    let config = "min_free = '1MiB'\nmin_free_memory = '1MiB'\n";
+    world.worker_config(&format!("{config}max_size = '25MiB'\n"));
+    let run = |name: &str| {
+        let dir = format!("../{name}");
+        world.git(&["worktree", "add", "-q", "-b", name, &dir]);
+        let script = "head -c 10000000 /dev/urandom >big.ignored";
+        let mut command = world.entrepot(&["run", "--", "sh", "-c", script]);
+        command.current_dir(world.dir.path().join(name));
+        assert!(command.output().unwrap().status.success());
+    };
+    run("first");
+    run("second");
+    eventually("it settles", || !busy(&world));
+    assert_eq!(world.copies(), 2);
+    let first = world.in_copies("big.ignored");
+    run("third");
+    eventually("the oldest is deleted", || {
+        !busy(&world) && world.copies() == 2
+    });
+    let gone = first.iter().filter(|path| !path.exists()).count();
+    assert_eq!(gone, 1);
+}
+
+/// Whether a run is still tidying up.
+fn busy(world: &World) -> bool {
+    let root = world.root().display().to_string();
+    !crate::world::processes(|c| c.contains(&root)).is_empty()
+}
+
+#[test]
+fn copies_that_are_not_used_are_deleted() {
+    let world = World::new();
+    world.sh("true");
+    world.git(&["worktree", "add", "-q", "-b", "other", "../other"]);
+    eventually("it settles", || !busy(&world));
+    let used = world.in_copies("../used").pop().unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(73 * 3600);
+    let file = std::fs::File::options().write(true).open(&used).unwrap();
+    file.set_modified(old).unwrap();
+    // A run elsewhere, in another project so that it can't take the copy over.
+    world.write("repo2/file", "x");
+    for args in [&["init", "-q"][..], &["add", "-A"]] {
+        let dir = world.dir.path().join("repo2");
+        Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap();
+    }
+    let mut command = world.entrepot(&["run", "--", "true"]);
+    command.current_dir(world.dir.path().join("repo2"));
+    assert!(command.output().unwrap().status.success());
+    eventually("it is deleted", || !used.exists());
+}
+
+/// A real filesystem that is too small: one that the environment names, else a
+/// new one in a namespace, where the machine allows that.
+fn small_disk(world: &mut World) -> bool {
+    let root = world.root();
+    std::fs::create_dir_all(&root).unwrap();
+    if let Some(disk) = std::env::var_os("ENTREPOT_TEST_SMALL_DISK") {
+        let config = format!(
+            "worker = 'oak'\n[workers.oak]\nroot = '{}'\n",
+            Path::new(&disk).display()
+        );
+        world.write("home/.config/entrepot/config.toml", &config);
+        return true;
+    }
+    let size = 200 * 1024 * 1024;
+    world.wrapper = format!(
+        "bwrap --dev-bind / / --size {size} --tmpfs {}",
+        root.display()
+    );
+    let works = Command::new("sh")
+        .args(["-c", &format!("{} true", world.wrapper)])
+        .status()
+        .is_ok_and(|status| status.success());
+    if !works {
+        eprintln!("skipped: no small filesystem to test with");
+    }
+    works
+}
+
+#[test]
+fn a_disk_that_fills_up_is_not_taken_for_a_failing_command() {
+    let mut world = World::new();
+    if !small_disk(&mut world) {
+        return;
+    }
+    world.worker_config("min_free = '20MiB'\nmin_free_memory = '1MiB'");
+    // It fails by itself with "no space left on device".
+    let result = world.sh("cat /dev/zero >big.ignored; exit 1");
+    assert_eq!(result.code, 125, "{}", result.stderr);
+    assert!(result.stderr.contains("filled up"), "{}", result.stderr);
+    // It would go on for a long time.
+    let result = world.sh("cat /dev/zero >big.ignored; sleep 600");
+    assert_eq!(result.code, 125, "{}", result.stderr);
+    assert!(result.stderr.contains("filled up"), "{}", result.stderr);
+    // Afterwards there is room again.
+    let result = world.sh("echo fine");
+    assert_eq!(
+        (result.code, &*result.stdout),
+        (0, "fine\n"),
+        "{}",
+        result.stderr
+    );
+
+    // Too much to send.
+    let big = vec![7; 300 * 1024 * 1024];
+    std::fs::write(world.repo().join("big"), big).unwrap();
+    let result = world.sh("true");
+    assert_eq!(result.code, 125, "{}", result.stderr);
+    assert!(
+        result.stderr.contains("the worker's disk is full"),
+        "{}",
+        result.stderr
+    );
+}

@@ -1,7 +1,11 @@
 //! Run commands on another machine as if they ran here.
 
+use entrepot_client::{FAILED, RunOptions, config};
 use eyre::Result;
+use std::ffi::OsString;
 use std::io;
+use std::path::PathBuf;
+use std::process::ExitCode;
 use usage_rs::{Args, Cli, Subcommands};
 
 /// Run commands on another machine as if they ran here
@@ -14,27 +18,133 @@ struct Entrepot {
 
 #[derive(Debug, Subcommands)]
 enum Commands {
+    Run(Run),
+    Clean(Clean),
     /// Generate shell completions
     Completion(usage_rs::completion::Completion),
     /// Generate a usage spec for the CLI
     #[usage(hide)]
     Usage(Usage),
+    #[usage(hide)]
+    Worker(Worker),
+}
+
+/// Run a command on the worker against a snapshot of this worktree
+///
+/// The snapshot holds the files as they are now, including changes that aren't
+/// committed. Files that Git ignores are not sent, and entrepot names them.
+///
+/// The command's output and exit code are passed through. Exit code 125 and a
+/// message starting with `entrepot: error:` mean that entrepot failed and the
+/// command has no result.
+///
+/// Examples:
+///
+///     entrepot run -- cargo test
+///     entrepot run -- cargo clippy --all-targets -- -D warnings
+///     entrepot run --env DATABASE_URL -- cargo test db
+///     entrepot run --include ui/dist -- cargo build
+#[derive(Debug, Args)]
+#[usage(verbatim_doc_comment)]
+struct Run {
+    /// Command and arguments to run (after --)
+    #[usage(double_dash = "required", required)]
+    command: Vec<OsString>,
+
+    /// Worker to run on, as named in the configuration or for `ssh`
+    #[usage(short, long, env = "ENTREPOT_WORKER")]
+    worker: Option<String>,
+
+    /// Also send this environment variable; its value is the one set here
+    /// unless `=VALUE` follows
+    #[usage(short, long, value_name = "NAME[=VALUE]")]
+    env: Vec<String>,
+
+    /// Also send this file or directory although Git ignores it
+    #[usage(short, long, value_name = "PATH")]
+    include: Vec<PathBuf>,
+
+    /// Start from an empty copy, without earlier build output
+    #[usage(long)]
+    fresh: bool,
+
+    /// Print only errors besides the command's output
+    #[usage(short, long, conflicts("--verbose"))]
+    quiet: bool,
+
+    /// Print where the time goes
+    #[usage(short, long)]
+    verbose: bool,
+}
+
+/// Delete this project's copies on the worker
+///
+/// Copies are deleted by themselves when they haven't been used for a while or
+/// take too much space, so this is rarely needed.
+#[derive(Debug, Args)]
+#[usage(verbatim_doc_comment)]
+struct Clean {
+    /// Worker to clean, as named in the configuration or for `ssh`
+    #[usage(short, long, env = "ENTREPOT_WORKER")]
+    worker: Option<String>,
 }
 
 #[derive(Debug, Args)]
 struct Usage {}
 
-fn main() -> Result<()> {
-    match Entrepot::parse().command {
+/// Serve a connection on the worker; started by `entrepot run`
+#[derive(Debug, Args)]
+struct Worker {
+    /// entrepot's directory on this machine
+    #[usage(long)]
+    root: PathBuf,
+}
+
+fn main() -> ExitCode {
+    // A closed pipe is an error to handle here, not a reason to die.
+    match dispatch(Entrepot::parse().command) {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Err(error) => {
+            eprintln!("entrepot: error: {error:#}");
+            ExitCode::from(u8::try_from(FAILED).unwrap_or(1))
+        }
+    }
+}
+
+fn dispatch(command: Commands) -> Result<i32> {
+    match command {
+        Commands::Run(run) => {
+            let worker = config::worker(run.worker.as_deref())?;
+            entrepot_client::run(
+                &worker,
+                &RunOptions {
+                    command: run.command,
+                    env: run.env,
+                    include: run.include,
+                    fresh: run.fresh,
+                    quiet: run.quiet,
+                    verbose: run.verbose,
+                },
+            )
+        }
+        Commands::Clean(clean) => {
+            entrepot_client::clean(&config::worker(clean.worker.as_deref())?)?;
+            Ok(0)
+        }
         Commands::Completion(completion) => {
             completion.run_split("entrepot", &mut io::stdout(), &mut io::stderr())?;
+            Ok(0)
         }
         Commands::Usage(_) => {
             print!(
                 "// @generated from usage-rs metadata\n{}",
                 Entrepot::to_kdl()
             );
+            Ok(0)
+        }
+        Commands::Worker(worker) => {
+            entrepot_worker::serve(&worker.root)?;
+            Ok(0)
         }
     }
-    Ok(())
 }

@@ -1,0 +1,14 @@
+//! What runs where the command was typed: taking the snapshot, sending it to
+//! the worker and passing everything back.
+
+pub mod config;
+mod environment;
+mod identity;
+mod run;
+mod ssh;
+
+pub use run::{RunOptions, clean, run};
+
+/// The exit code when entrepot itself failed, so the command has no result.
+/// `docker run`, `env` and `timeout` use the same one.
+pub const FAILED: i32 = 125;
