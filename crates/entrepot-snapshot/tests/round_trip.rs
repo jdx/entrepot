@@ -1,0 +1,791 @@
+//! Every test changes a real repository, brings a copy up to date and compares
+//! the two completely.
+
+use entrepot_core::Kind;
+use entrepot_snapshot::apply::{self, Source};
+use entrepot_snapshot::{Applied, CopyDir, Objects, Options, Snapshot, take};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::TempDir;
+
+struct World {
+    dir: TempDir,
+    include: Vec<PathBuf>,
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "protocol.file.allow=always"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs([
+            ("GIT_AUTHOR_NAME", "a"),
+            ("GIT_AUTHOR_EMAIL", "a@example.com"),
+        ])
+        .envs([
+            ("GIT_COMMITTER_NAME", "a"),
+            ("GIT_COMMITTER_EMAIL", "a@example.com"),
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.status.success() {
+        return format!("exit {:?}\n{text}", out.status.code());
+    }
+    text
+}
+
+impl World {
+    /// A repository with one commit: `a`, `src/lib.rs` and a rule that ignores
+    /// `target` and `.env`.
+    fn new() -> Self {
+        let world = Self {
+            dir: tempfile::tempdir().unwrap(),
+            include: vec![],
+        };
+        fs::create_dir(world.repo()).unwrap();
+        git(&world.repo(), &["init", "-q", "-b", "main"]);
+        world.write(".gitignore", "/target\n.env\n*.log\n");
+        world.write("a", "one\n");
+        world.write("src/lib.rs", "fn lib() {}\n");
+        world.commit("first");
+        world
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.dir.path().join("repo")
+    }
+
+    fn copy(&self) -> CopyDir {
+        CopyDir {
+            dir: self.dir.path().join("worker/1"),
+            name: "repo".into(),
+        }
+    }
+
+    fn write(&self, path: &str, content: &str) {
+        write(&self.repo().join(path), content);
+    }
+
+    fn commit(&self, message: &str) {
+        git(&self.repo(), &["add", "-A"]);
+        git(&self.repo(), &["commit", "-qm", message]);
+    }
+
+    fn take(&self) -> Snapshot {
+        let options = Options {
+            include: self.include.clone(),
+            cache: Some(self.dir.path().join("cache")),
+        };
+        take(&self.repo(), &options).unwrap()
+    }
+
+    /// Do what the client and the worker do, without the connection.
+    fn send(&self, snapshot: &Snapshot) -> (PathBuf, PathBuf) {
+        let blobs = self.dir.path().join("worker/blobs");
+        let objects = self.dir.path().join("worker/git");
+        fs::create_dir_all(&blobs).unwrap();
+        for entry in snapshot.manifest.entries() {
+            if let Kind::File { hash, .. } = &entry.kind {
+                let from = self.repo().join(entry.path.as_path());
+                let to = blobs.join(hash.hex());
+                if !to.exists() {
+                    fs::copy(from, &to).unwrap();
+                }
+            }
+        }
+        let store = Objects::open(&objects, &snapshot.git).unwrap();
+        let missing = store.missing(&snapshot.git.tips);
+        if !missing.is_empty() {
+            let mut pack = snapshot.repo.pack(&missing, &store.have()).unwrap();
+            store
+                .receive(pack.stdout.as_mut().unwrap(), &missing)
+                .unwrap();
+            assert!(pack.wait().unwrap().success());
+            assert!(store.missing(&snapshot.git.tips).is_empty());
+        }
+        (blobs, objects)
+    }
+
+    fn apply(&self, snapshot: &Snapshot) -> Applied {
+        let (blobs, objects) = self.send(snapshot);
+        let source = Source {
+            blobs: &blobs,
+            objects: &objects,
+        };
+        fs::create_dir_all(&self.copy().dir).unwrap();
+        apply::apply(
+            &self.copy(),
+            &snapshot.manifest,
+            &snapshot.git,
+            source,
+            &|| Ok(()),
+        )
+        .unwrap()
+    }
+
+    /// Bring the copy up to date and check that it equals the worktree.
+    fn sync(&self) -> Applied {
+        let applied = self.apply(&self.take());
+        self.assert_same();
+        applied
+    }
+
+    fn assert_same(&self) {
+        let (repo, copy) = (self.repo(), self.copy().tree());
+        assert_eq!(files(&repo), files(&copy));
+        for args in [
+            &["status", "--porcelain"][..],
+            &["rev-parse", "HEAD"],
+            &["symbolic-ref", "-q", "HEAD"],
+            &["describe", "--tags", "--always", "--dirty"],
+            &["ls-files", "--stage"],
+            &["log", "--format=%H %s"],
+            &["tag", "--merged"],
+            &["diff"],
+            &["diff", "--cached"],
+        ] {
+            assert_eq!(git(&repo, args), git(&copy, args), "git {args:?}");
+        }
+        assert!(git(&copy, &["fsck", "--connectivity-only", "--no-dangling"]).is_empty());
+    }
+
+    fn mtime(&self, path: &str) -> (i64, i64) {
+        let meta = fs::symlink_metadata(self.copy().tree().join(path)).unwrap();
+        (meta.mtime(), meta.mtime_nsec())
+    }
+
+    fn read_copy(&self, path: &str) -> Option<String> {
+        fs::read_to_string(self.copy().tree().join(path)).ok()
+    }
+}
+
+fn write(path: &Path, content: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+/// Everything but `.git` and ignored files: path, mode and content.
+fn files(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, (u32, Vec<u8>)>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path.strip_prefix(root).unwrap().to_owned();
+            let name = rel.file_name().unwrap().to_string_lossy();
+            let ignored = [".git", ".env"].contains(&&*name)
+                || name.ends_with(".log")
+                || rel == Path::new("target");
+            if ignored {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                walk(root, &path, out);
+            } else if meta.is_symlink() {
+                let target = fs::read_link(&path).unwrap();
+                out.insert(rel, (0, target.into_os_string().into_encoded_bytes()));
+            } else {
+                out.insert(rel, (meta.mode(), fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+const NOTHING: Applied = Applied {
+    written: 0,
+    deleted: 0,
+};
+
+#[test]
+fn uncommitted_changes_are_included() {
+    let world = World::new();
+    world.sync();
+    world.write("a", "changed\n");
+    world.write("new/untracked", "x");
+    world.write("staged", "x");
+    git(&world.repo(), &["add", "staged"]);
+    world.write("staged", "staged, then changed again");
+    fs::remove_file(world.repo().join("src/lib.rs")).unwrap();
+    let applied = world.sync();
+    assert_eq!((applied.written, applied.deleted), (3, 1));
+    assert!(!world.copy().tree().join("src").exists());
+}
+
+#[test]
+fn nothing_is_written_when_nothing_changed() {
+    let world = World::new();
+    world.write("a", "changed\n");
+    world.sync();
+    let before = world.mtime("a");
+    assert_eq!(world.sync(), NOTHING);
+    // Committing moves HEAD and the index but no file.
+    world.commit("second");
+    assert_eq!(world.sync(), NOTHING);
+    assert_eq!(world.mtime("a"), before);
+}
+
+#[test]
+fn a_changed_file_is_newer_than_everything_built_before() {
+    let world = World::new();
+    world.sync();
+    // A build that ended after the edit was made, but didn't see it.
+    world.write("a", "edited\n");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let file = fs::File::options().write(true).open(world.repo().join("a"));
+    file.unwrap().set_modified(old).unwrap();
+    let output = world.copy().tree().join("target/output");
+    write(&output, "built");
+    let built = fs::metadata(&output).unwrap();
+    world.sync();
+    assert!(world.mtime("a") > (built.mtime(), built.mtime_nsec()));
+}
+
+#[test]
+fn a_changed_file_is_newer_even_when_the_clock_went_back() {
+    let world = World::new();
+    world.sync();
+    let state = world.copy().dir.join("state");
+    // Pretend that the last command finished an hour from now. That time is the
+    // last field: a zigzag varint, 9 bytes long for any time in this century.
+    let mut bytes = fs::read(&state).unwrap();
+    let at = bytes.len() - 9;
+    let mut time = bytes[at..]
+        .iter()
+        .enumerate()
+        .fold(0u64, |n, (i, b)| n | u64::from(b & 0x7f) << (7 * i));
+    time += 2 * 3_600_000_000_000;
+    for byte in &mut bytes[at..] {
+        *byte = (time & 0x7f) as u8 | 0x80;
+        time >>= 7;
+    }
+    *bytes.last_mut().unwrap() &= 0x7f;
+    fs::write(&state, bytes).unwrap();
+    world.write("a", "edited\n");
+    world.sync();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert!(world.mtime("a").0 > now.as_secs() as i64 + 3000);
+}
+
+#[test]
+fn files_that_a_command_changed_are_put_back() {
+    let world = World::new();
+    world.sync();
+    let tree = world.copy().tree();
+    let old = fs::metadata(tree.join("a")).unwrap().modified().unwrap();
+    // Same size and same modification time.
+    fs::write(tree.join("a"), "ONE\n").unwrap();
+    let file = fs::File::options().write(true).open(tree.join("a"));
+    file.unwrap().set_modified(old).unwrap();
+    fs::remove_file(tree.join("src/lib.rs")).unwrap();
+    write(&tree.join("src/lib.rs/now/a/directory"), "x");
+    write(&tree.join("left/over"), "x");
+    fs::set_permissions(tree.join(".gitignore"), fs::Permissions::from_mode(0o600)).unwrap();
+    git(&tree, &["commit", "-qam", "a commit made by a test"]);
+    git(&tree, &["tag", "made-by-a-test"]);
+    world.sync();
+    assert!(!tree.join("left").exists());
+    assert!(!git(&tree, &["tag"]).contains("made-by-a-test"));
+}
+
+#[test]
+fn a_directory_replaced_by_a_link_is_not_written_through() {
+    let world = World::new();
+    world.sync();
+    let outside = world.dir.path().join("outside");
+    write(&outside.join("lib.rs"), "precious");
+    let src = world.copy().tree().join("src");
+    fs::remove_dir_all(&src).unwrap();
+    symlink(&outside, &src).unwrap();
+    world.write("src/lib.rs", "changed\n");
+    world.sync();
+    symlink(&outside, world.copy().tree().join("src2")).unwrap();
+    fs::remove_dir_all(&src).unwrap();
+    symlink(&outside, &src).unwrap();
+    fs::remove_file(world.repo().join("src/lib.rs")).unwrap();
+    world.sync();
+    assert_eq!(
+        fs::read_to_string(outside.join("lib.rs")).unwrap(),
+        "precious"
+    );
+}
+
+#[test]
+fn repositories_that_a_command_made_are_removed() {
+    let world = World::new();
+    world.sync();
+    let tree = world.copy().tree();
+    git(&tree, &["init", "-q", "scratch"]);
+    write(&tree.join("scratch/file"), "x");
+    git(&tree, &["init", "-q", "src"]);
+    write(&tree.join("src/extra.rs"), "x");
+    world.sync();
+    assert!(!tree.join("scratch").exists());
+    assert!(!tree.join("src/.git").exists());
+}
+
+#[test]
+fn ignored_files_are_named_and_not_sent() {
+    let mut world = World::new();
+    world.write(".env", "SECRET=1");
+    world.write("target/debug/x", "local build");
+    world.write("deep/.env", "SECRET=2");
+    world.write("deep/kept", "x");
+    git(&world.repo(), &["init", "-q", "other-repo"]);
+    world.write("other-repo/file", "x");
+    symlink("/somewhere/else", world.repo().join("elsewhere")).unwrap();
+    let snapshot = world.take();
+    assert_eq!(
+        snapshot.left_out,
+        [".env", "deep/.env", "elsewhere", "other-repo/", "target/"]
+    );
+    world.apply(&snapshot);
+    assert_eq!(world.read_copy(".env"), None);
+    assert_eq!(world.read_copy("deep/.env"), None);
+    assert_eq!(world.read_copy("deep/kept").as_deref(), Some("x"));
+    assert!(!world.copy().tree().join("other-repo").exists());
+
+    world.include = vec!["target/debug".into()];
+    let snapshot = world.take();
+    assert!(!snapshot.left_out.contains(&"target/debug/".to_owned()));
+    world.apply(&snapshot);
+    assert_eq!(
+        world.read_copy("target/debug/x").as_deref(),
+        Some("local build")
+    );
+    // No longer asked for, so no longer there.
+    world.include.clear();
+    world.apply(&world.take());
+    assert_eq!(world.read_copy("target/debug/x"), None);
+}
+
+#[test]
+fn build_output_stays() {
+    let world = World::new();
+    world.sync();
+    let output = world.copy().tree().join("target/debug/output");
+    write(&output, "built");
+    write(&world.copy().tree().join("run.log"), "log");
+    world.write("a", "changed\n");
+    world.sync();
+    assert_eq!(fs::read_to_string(&output).unwrap(), "built");
+    assert_eq!(world.read_copy("run.log").as_deref(), Some("log"));
+    // Until the file stops being ignored.
+    world.write(".gitignore", "/target\n.env\n");
+    world.sync();
+    assert_eq!(world.read_copy("run.log"), None);
+}
+
+#[test]
+fn ignore_rules_outside_the_worktree_count_too() {
+    let world = World::new();
+    write(&world.repo().join(".git/info/exclude"), "private\n");
+    world.write("private", "x");
+    assert_eq!(world.take().left_out, ["private"]);
+    world.sync_ignoring("private");
+}
+
+impl World {
+    /// Like `sync`, with one file that only the worktree has.
+    fn sync_ignoring(&self, name: &str) {
+        self.apply(&self.take());
+        assert_eq!(self.read_copy(name), None);
+        assert_eq!(
+            git(&self.repo(), &["status", "--porcelain"]),
+            git(&self.copy().tree(), &["status", "--porcelain"])
+        );
+        write(&self.copy().tree().join(name), "made on the worker");
+        self.apply(&self.take());
+        assert_eq!(self.read_copy(name).as_deref(), Some("made on the worker"));
+    }
+}
+
+#[test]
+fn odd_files() {
+    let world = World::new();
+    world.write("with space/and\nnewline", "x");
+    world.write("-dash", "x");
+    world.write("üñí", "x");
+    world.write("empty", "");
+    world.write("script", "#!/bin/sh\n");
+    let set = |name: &str, mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(world.repo().join(name), mode).unwrap();
+    };
+    set("script", 0o755);
+    set("empty", 0o444);
+    symlink("a", world.repo().join("link")).unwrap();
+    symlink("nowhere", world.repo().join("dangling")).unwrap();
+    symlink("src", world.repo().join("dirlink")).unwrap();
+    world.sync();
+    set("script", 0o644);
+    fs::remove_file(world.repo().join("link")).unwrap();
+    symlink("empty", world.repo().join("link")).unwrap();
+    // A file becomes a directory, a directory a link, and a link a file.
+    fs::remove_file(world.repo().join("a")).unwrap();
+    world.write("a/b", "x");
+    fs::remove_dir_all(world.repo().join("src")).unwrap();
+    symlink("a", world.repo().join("src")).unwrap();
+    fs::remove_file(world.repo().join("dirlink")).unwrap();
+    world.write("dirlink", "x");
+    world.sync();
+    world.commit("second");
+    world.sync();
+}
+
+#[test]
+fn read_only_directories_left_by_a_command_are_removed() {
+    let world = World::new();
+    world.sync();
+    let dir = world.copy().tree().join("left/over");
+    write(&dir.join("file"), "x");
+    git(&world.copy().tree(), &["init", "-q", "left/repo"]);
+    fs::set_permissions(
+        world.copy().tree().join("left/repo/.git"),
+        fs::Permissions::from_mode(0o500),
+    )
+    .unwrap();
+    world.sync();
+}
+
+#[test]
+fn history_tags_and_branches() {
+    let world = World::new();
+    let repo = world.repo();
+    git(&repo, &["tag", "v1"]);
+    git(&repo, &["tag", "-m", "annotated", "v2"]);
+    world.sync();
+    for i in 0..3 {
+        world.write("a", &format!("{i}\n"));
+        world.commit("more");
+    }
+    git(&repo, &["tag", "v3"]);
+    world.write("a", "dirty\n");
+    world.sync();
+    assert_eq!(
+        git(&world.copy().tree(), &["describe", "--dirty", "--tags"]),
+        "v3-dirty\n"
+    );
+    git(&repo, &["checkout", "-q", "-f", "--detach", "v1"]);
+    world.sync();
+    git(&repo, &["checkout", "-q", "-b", "topic/x"]);
+    world.sync();
+    git(&repo, &["tag", "-d", "v1"]);
+    world.sync();
+}
+
+#[test]
+fn amending_and_an_unborn_branch() {
+    let world = World::new();
+    let repo = world.repo();
+    world.sync();
+    world.write("a", "amended\n");
+    git(&repo, &["commit", "-qa", "--amend", "-m", "amended"]);
+    world.sync();
+    git(&repo, &["checkout", "-q", "--orphan", "empty"]);
+    world.sync();
+}
+
+#[test]
+fn a_merge_conflict() {
+    let world = World::new();
+    let repo = world.repo();
+    git(&repo, &["checkout", "-q", "-b", "other"]);
+    world.write("a", "theirs\n");
+    world.commit("theirs");
+    git(&repo, &["checkout", "-q", "main"]);
+    world.write("a", "ours\n");
+    world.commit("ours");
+    world.sync();
+    git(&repo, &["merge", "-q", "other"]);
+    assert!(git(&repo, &["status", "--porcelain"]).contains("UU a"));
+    world.sync();
+    world.write("a", "both\n");
+    world.commit("merged");
+    world.sync();
+}
+
+#[test]
+fn a_linked_worktree() {
+    let world = World::new();
+    let repo = world.repo();
+    let main = world.dir.path().join("main");
+    fs::rename(&repo, &main).unwrap();
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "topic",
+            repo.to_str().unwrap(),
+        ],
+    );
+    world.write("a", "changed\n");
+    world.sync();
+    assert_eq!(world.take().repo.worktrees().len(), 2);
+    fs::remove_dir_all(&repo).unwrap();
+    assert_eq!(
+        entrepot_snapshot::git::Repo::find(&main)
+            .unwrap()
+            .worktrees()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_shallow_clone_that_gets_its_history_later() {
+    let world = World::new();
+    let repo = world.repo();
+    for i in 0..5 {
+        world.write("a", &format!("{i}\n"));
+        world.commit("more");
+    }
+    let full = world.dir.path().join("full");
+    fs::rename(&repo, &full).unwrap();
+    let url = format!("file://{}", full.display());
+    git(
+        world.dir.path(),
+        &["clone", "-q", "--depth=2", &url, "repo"],
+    );
+    world.sync();
+    assert_eq!(
+        git(&world.copy().tree(), &["rev-list", "--count", "HEAD"]),
+        "2\n"
+    );
+    git(&repo, &["fetch", "-q", "--unshallow"]);
+    world.sync();
+    assert_eq!(
+        git(&world.copy().tree(), &["rev-list", "--count", "HEAD"]),
+        "6\n"
+    );
+}
+
+#[test]
+fn a_sparse_checkout() {
+    let world = World::new();
+    world.write("docs/x", "x");
+    world.commit("docs");
+    git(&world.repo(), &["sparse-checkout", "set", "src"]);
+    assert!(!world.repo().join("docs").exists());
+    world.sync();
+    git(&world.repo(), &["sparse-checkout", "disable"]);
+    world.sync();
+}
+
+#[test]
+fn submodules() {
+    let world = World::new();
+    let repo = world.repo();
+    let lib = world.dir.path().join("lib");
+    fs::create_dir(&lib).unwrap();
+    git(&lib, &["init", "-q"]);
+    write(&lib.join("lib.txt"), "lib");
+    git(&lib, &["add", "-A"]);
+    git(&lib, &["commit", "-qm", "lib"]);
+    git(
+        &repo,
+        &[
+            "submodule",
+            "--quiet",
+            "add",
+            lib.to_str().unwrap(),
+            "vendor/lib",
+        ],
+    );
+    world.commit("submodule");
+    world.sync();
+    assert_eq!(
+        world.read_copy("vendor/lib/lib.txt").as_deref(),
+        Some("lib")
+    );
+    // Changes inside it are sent as well. Git reports them only where the
+    // submodule's own repository is, so compare just the files.
+    world.write("vendor/lib/new.txt", "new");
+    world.write("vendor/lib/lib.txt", "changed");
+    write(&world.copy().tree().join("vendor/lib/left-over"), "x");
+    world.apply(&world.take());
+    assert_eq!(files(&repo), files(&world.copy().tree()));
+    git(
+        &repo,
+        &["submodule", "--quiet", "deinit", "-f", "vendor/lib"],
+    );
+    world.sync();
+    assert!(world.copy().tree().join("vendor/lib").is_dir());
+}
+
+#[test]
+fn crlf_conversion_does_not_change_what_is_sent() {
+    let world = World::new();
+    git(&world.repo(), &["config", "core.autocrlf", "true"]);
+    world.write("dos", "one\r\ntwo\r\n");
+    world.commit("dos");
+    world.sync();
+    assert_eq!(world.read_copy("dos").as_deref(), Some("one\r\ntwo\r\n"));
+}
+
+#[test]
+fn sha256_repositories() {
+    let world = World::new();
+    fs::remove_dir_all(world.repo().join(".git")).unwrap();
+    git(
+        &world.repo(),
+        &["init", "-q", "-b", "main", "--object-format=sha256"],
+    );
+    world.commit("first");
+    world.sync();
+    fs::remove_file(world.repo().join("a")).unwrap();
+    world.commit("second");
+    world.sync();
+}
+
+#[test]
+fn a_damaged_blob_is_noticed_and_sent_again() {
+    let world = World::new();
+    let snapshot = world.take();
+    let (blobs, objects) = world.send(&snapshot);
+    let source = Source {
+        blobs: &blobs,
+        objects: &objects,
+    };
+    let Kind::File { hash, .. } = &snapshot.manifest.get(b"a").unwrap().kind else {
+        panic!("not a file");
+    };
+    fs::write(blobs.join(hash.hex()), "two\n").unwrap();
+    fs::create_dir_all(&world.copy().dir).unwrap();
+    let apply = || {
+        apply::apply(
+            &world.copy(),
+            &snapshot.manifest,
+            &snapshot.git,
+            source,
+            &|| Ok(()),
+        )
+    };
+    let error = format!("{:#}", apply().unwrap_err());
+    assert!(error.contains("damaged"), "{error}");
+    assert!(!blobs.join(hash.hex()).exists());
+    world.sync();
+}
+
+#[test]
+fn an_interrupted_update_is_finished_by_the_next() {
+    let world = World::new();
+    for i in 0..20 {
+        world.write(&format!("many/{i}"), &format!("{i}"));
+    }
+    world.sync();
+    for i in 0..20 {
+        world.write(&format!("many/{i}"), &format!("{i} changed"));
+    }
+    let snapshot = world.take();
+    let (blobs, objects) = world.send(&snapshot);
+    let source = Source {
+        blobs: &blobs,
+        objects: &objects,
+    };
+    for stop_after in [3, 10, 19] {
+        let left = std::cell::Cell::new(stop_after);
+        let result = apply::apply(
+            &world.copy(),
+            &snapshot.manifest,
+            &snapshot.git,
+            source,
+            &|| {
+                left.set(left.get() - 1);
+                eyre::ensure!(left.get() > 0, "stop");
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+    }
+    world.sync();
+}
+
+#[test]
+fn lost_or_damaged_records_cost_no_rebuild() {
+    let world = World::new();
+    world.sync();
+    let before = world.mtime("a");
+    fs::write(world.copy().dir.join("state"), "garbage").unwrap();
+    fs::write(world.copy().tree().join(".git/index"), "garbage").unwrap();
+    assert_eq!(world.sync(), NOTHING);
+    assert_eq!(world.mtime("a"), before);
+}
+
+#[test]
+fn handing_a_copy_to_another_worktree_keeps_only_caches() {
+    let world = World::new();
+    world.sync();
+    let tree = world.copy().tree();
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55\n";
+    write(&tree.join("target/CACHEDIR.TAG"), tag);
+    write(&tree.join("target/output"), "built");
+    write(&tree.join(".env"), "generated");
+    write(&tree.join("src/run.log"), "log");
+    apply::hand_over(&world.copy()).unwrap();
+    assert_eq!(world.read_copy("target/output").as_deref(), Some("built"));
+    assert_eq!(world.read_copy(".env"), None);
+    assert_eq!(world.read_copy("src/run.log"), None);
+    assert_eq!(world.sync(), NOTHING);
+}
+
+#[test]
+fn a_worktree_that_keeps_changing_is_reported() {
+    let world = World::new();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let path = world.repo().join("busy");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut n = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                n += 1;
+                fs::write(&path, n.to_string()).unwrap();
+            }
+        });
+        let result = take(&world.repo(), &Options::default());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = result.unwrap_err();
+        assert!(error.is::<entrepot_snapshot::Unstable>(), "{error}");
+        assert!(error.to_string().contains("busy"), "{error}");
+    });
+}
+
+#[test]
+fn a_hook_with_its_own_index() {
+    // `git commit <path>` runs hooks with GIT_INDEX_FILE set. Only that process
+    // may see it, so this runs the test binary again with it.
+    const REPO: &str = "ENTREPOT_TEST_REPO";
+    if let Some(repo) = std::env::var_os(REPO) {
+        let snapshot = take(Path::new(&repo), &Options::default()).unwrap();
+        assert!(!String::from_utf8_lossy(&snapshot.git.index).contains("\ta\0"));
+        return;
+    }
+    let world = World::new();
+    git(&world.repo(), &["rm", "-q", "--cached", "a"]);
+    fs::rename(
+        world.repo().join(".git/index"),
+        world.repo().join(".git/other-index"),
+    )
+    .unwrap();
+    git(&world.repo(), &["read-tree", "HEAD"]);
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_hook_with_its_own_index"])
+        .env("GIT_INDEX_FILE", ".git/other-index")
+        .env(REPO, world.repo())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}

@@ -1,0 +1,89 @@
+//! Filesystem steps that both sides need.
+
+use std::fs::{self, Metadata};
+use std::io;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// What the filesystem says about a file without reading it. Any change to the
+/// file changes this: `ctime` can't be set by a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Stat {
+    pub size: u64,
+    pub mode: u32,
+    pub mtime: i64,
+    pub ctime: i64,
+    pub inode: u64,
+}
+
+pub(crate) const SECOND: i64 = 1_000_000_000;
+
+impl Stat {
+    pub fn of(meta: &Metadata) -> Self {
+        Self {
+            size: meta.size(),
+            mode: meta.mode(),
+            mtime: meta.mtime() * SECOND + meta.mtime_nsec(),
+            ctime: meta.ctime() * SECOND + meta.ctime_nsec(),
+            inode: meta.ino(),
+        }
+    }
+
+    pub fn permissions(&self) -> u32 {
+        self.mode & 0o777
+    }
+}
+
+/// Nanoseconds since 1970, by the clock that file times use.
+pub(crate) fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+}
+
+/// A missing file is `None`; so is one below something that isn't a directory.
+pub(crate) fn lstat(path: &Path) -> io::Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Delete whatever is at `path`, including directories a program made
+/// read-only. Nothing there is fine; links are not followed.
+pub fn remove_all(path: &Path) -> io::Result<()> {
+    let Some(meta) = lstat(path)? else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        return fs::remove_file(path);
+    }
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            make_writable(path)?;
+            fs::remove_dir_all(path)
+        }
+        other => other,
+    }
+}
+
+fn make_writable(dir: &Path) -> io::Result<()> {
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            make_writable(&entry.path())?;
+        }
+    }
+    Ok(())
+}

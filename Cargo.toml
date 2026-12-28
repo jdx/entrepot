@@ -12,7 +12,12 @@ repository = "https://github.com/jdx/entrepot"
 publish = false
 
 [workspace.dependencies]
+blake3 = "1"
+entrepot-core = { path = "crates/entrepot-core" }
 eyre = "0.6"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
 usage-rs = { version = "7", features = ["diagnostics", "completions"] }
 
 [workspace.lints.clippy]
