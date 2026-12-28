@@ -31,6 +31,8 @@ run = "hk fix --all"
 
 [tasks.render]
 description = "Regenerate the CLI specification and reference"
+# Built first, so that an error doesn't leave an empty file.
+depends = ["build"]
 run = [
   "cargo run --quiet --package entrepot -- usage > entrepot.usage.kdl",
   "usage generate markdown -f entrepot.usage.kdl --out-file docs/cli.md",

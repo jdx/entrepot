@@ -32,7 +32,7 @@ Git decides *which* files belong to it. It doesn't provide the *content*: filter
 
 Left out and named as well: repositories inside the worktree that aren't submodules, sockets and other special files, and untracked links to absolute paths.
 
-**Git's view comes along.** The copy has HEAD, its history, the tags that can be reached from it and the same index. So `git describe --dirty`, `git status` and `git log` give the same answers, except that repositories inside the worktree which were left out don't show up in `git status`. Not sent: other branches, remotes, hooks and personal settings. A remote's URL can contain a password.
+**Git's view comes along.** The copy has HEAD, its history, the tags that can be reached from it and the same index. So `git describe --dirty`, `git status` and `git log` give the same answers, with two exceptions. Repositories inside the worktree that were left out don't show up in `git status`. And submodules come as files, without their own Git data, so Git on the worker doesn't notice changes in them: `git status` doesn't list them and `git describe` doesn't add `-dirty` for them. Not sent: other branches, remotes, hooks and personal settings. A remote's URL can contain a password.
 
 ## The copy
 
