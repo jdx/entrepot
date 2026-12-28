@@ -1,0 +1,47 @@
+min_version = "2026.12.0"
+
+[tools]
+arbitre = { version = "latest", minimum_release_age = "0s" }
+hk = { version = "latest", minimum_release_age = "0s" }
+mr-boxington = { version = "latest", minimum_release_age = "0s" }
+pkl = "latest"
+shellcheck = "latest"
+shfmt = "latest"
+usage = { version = "latest", minimum_release_age = "0s" }
+
+[wrappers.cargo]
+command = "mbx"
+env = { MBX_CARGO_SHIM_MODE = "1" }
+
+[tasks.build]
+description = "Build the debug binary"
+run = "cargo build"
+
+[tasks.test]
+description = "Run all tests"
+run = "cargo test --workspace"
+
+[tasks.lint]
+description = "Check formatting, clippy, scripts and workflows"
+run = "hk check --all"
+
+[tasks.lint-fix]
+description = "Fix what can be fixed automatically"
+run = "hk fix --all"
+
+[tasks.render]
+description = "Regenerate the CLI specification and reference"
+depends = ["build"]
+run = [
+  "./target/debug/entrepot usage > entrepot.usage.kdl",
+  "usage generate markdown -f entrepot.usage.kdl --out-file docs/cli.md",
+]
+
+[tasks."render:check"]
+description = "Fail when the generated files are stale"
+depends = ["render"]
+run = "git diff --exit-code -- entrepot.usage.kdl docs/cli.md"
+
+[tasks.ci]
+description = "Everything CI runs"
+depends = ["lint", "render:check", "test"]

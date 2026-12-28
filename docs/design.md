@@ -1,0 +1,135 @@
+# Design
+
+`entrepot run -- <command>` runs a command on another machine against an exact snapshot of the current worktree. Output and exit code come back as if the command had run here.
+
+It exists for coding agents. Many of them on one machine overload it, while others stand idle. An agent should be able to put `entrepot run --` in front of a normal command and otherwise not notice.
+
+This describes stage 1: one worker machine, chosen in the configuration. See [Not in stage 1](#not-in-stage-1).
+
+## What matters most
+
+**A check must never pass on code that isn't there.** A wrong pass is worse than a slow run or an error, so whenever these two conflict, entrepot does the extra work or refuses.
+
+Then, in this order: failures of entrepot can't be mistaken for failures of the command, nothing keeps running after its caller is gone, the disk doesn't fill up, and repeated runs are fast.
+
+## A run, step by step
+
+1. **Snapshot.** List the worktree, hash what changed since the last snapshot, and list it again. If the two lists differ, start over.
+2. **Connect** with `ssh`, at the same time as step 1. If this build of entrepot isn't on the worker yet, copy it there.
+3. **Send** the list. The worker answers with what it lacks, and gets only that. From here on, edits don't affect the run.
+4. **Wait** for this worktree's copy, then for a free slot.
+5. **Apply** the snapshot to the copy.
+6. **Run** the command, streaming its output.
+7. **Return** its exit code. The worker tidies up after the connection is closed.
+
+## The snapshot
+
+It contains every file that Git tracks or would offer to add, with the bytes that are on disk now. Submodules are included.
+
+Git decides *which* files belong to it. It doesn't provide the *content*: filters and line-ending conversion would make that differ from what a local command reads.
+
+**Ignored files are left out and named,** because they are often secrets such as `.env`. entrepot prints their names when the list changes and again whenever a command fails, since a missing file may be the reason. `--include` sends one anyway.
+
+Left out and named as well: repositories inside the worktree that aren't submodules, sockets and other special files, and untracked links to absolute paths.
+
+**Git's view comes along.** The copy has HEAD, its history, the tags that can be reached from it and the same index. So `git describe --dirty`, `git status` and `git log` give the same answers. Not sent: other branches, remotes, hooks and personal settings. A remote's URL can contain a password.
+
+## The copy
+
+Each worktree has one copy on the worker, and it stays there between runs together with its build output. That is what makes repeated builds incremental.
+
+Bringing a copy up to date follows these rules:
+
+- **A file that didn't change keeps its modification time,** or build tools would rebuild everything.
+- **A file that did change gets the time it was written on the worker,** never its time on the other machine. Suppose you edit a file at 10:00 while the worker is still building the version from 9:59, and that build ends at 10:05. With the original time, the edit would look older than the build, and the next check would pass without compiling it. The time is also kept ahead of earlier runs if the worker's clock is set back.
+- **Nothing is assumed about what a command left behind.** A file counts as unchanged only while its size, times and inode are exactly as entrepot recorded them. Changed files are put back. Files that aren't in the snapshot and aren't ignored are deleted.
+- **Ignored files that a command made stay,** as they would locally.
+- **Content is hashed again as it is written,** and paths never lead through a link out of the copy.
+
+**A new worktree inherits build output.** It takes over the copy of a worktree that was deleted, or one that nobody used for an hour, before it starts an empty one. Everything ignored is deleted first except directories marked with [`CACHEDIR.TAG`](https://bford.info/cachedir/), such as Cargo's `target`.
+
+## What is where on the worker
+
+Everything is in one directory, `~/.cache/entrepot` unless configured otherwise:
+
+```text
+bin/                  entrepot itself, one file for each build of it
+locks/  queue/        who uses what, and who is next
+trash/                what is being deleted
+projects/<project>/
+  git/                Git objects, shared by the project's copies
+  blobs/              file contents that were sent, for a day
+  <n>/                a copy: the worktree, and what entrepot recorded about it
+```
+
+There is no daemon and nothing to install. One process serves one connection. Processes coordinate through file locks, which the kernel releases however a process ends.
+
+Commands get a temporary directory of their own, `/tmp/entrepot-<id>`, which is deleted afterwards.
+
+## The environment
+
+A command gets the worker account's basic variables, such as `HOME` and `PATH`, plus those from here that are known to be options: `RUSTFLAGS`, `RUST_*`, `CARGO_PROFILE_*`, `CI`, `LANG` and similar. Leaving `RUSTFLAGS="-D warnings"` behind silently would be a wrong pass; sending everything would send credentials. Others are sent with `--env`.
+
+If the project has a [mise](https://mise.jdx.dev) configuration and the worker has mise, tools are installed beforehand and the command runs under `mise exec`. Installing is a separate step, so that a failed download isn't reported as a failed command.
+
+## Waiting
+
+A second run in the same worktree waits for the first, because both need the same copy. It keeps the snapshot from when it was started. Runs in other worktrees go on at the same time, up to `max_jobs`. They start in the order they arrived, and only while enough memory is available. entrepot says what a run is waiting for. It never skips the command.
+
+Commands run at a lower priority than other work on the machine.
+
+## Stopping
+
+| What happens | What entrepot does |
+| --- | --- |
+| Ctrl-C, or `SIGTERM`, `SIGHUP`, `SIGQUIT` | Passes the signal to the command. After 5 seconds, or at a second signal, it kills it |
+| `entrepot` is killed, or the connection closes | The worker does the same, starting with `SIGTERM` |
+| The connection goes silent | Both ends give up after 30 seconds |
+| The worker's process is killed | The run here fails with 125. The next run ends what is left of it |
+| The output's reader goes away, as with `\| head` | The command's pipe is closed too |
+
+Killing covers all processes of a run, including those in sessions of their own, those that lost their parent and those that cleared their environment.
+
+Background processes that a command leaves behind don't delay its result. They may go on for ten minutes, or until the copy is needed. Build tools use this to tidy their caches.
+
+## Whose failure it is
+
+The command's exit code is passed through. If a signal ended it, the code is 128 plus the signal's number, as in a shell.
+
+**Exit code 125 with a message starting with `entrepot: error:` means that entrepot failed and the command has no result.** That includes a disk that fills up while a command runs. The command would fail with an error that looks like its own, so entrepot watches free space and reports this instead.
+
+A program that doesn't exist on the worker gives 127, and one that can't be executed 126.
+
+## Disk use
+
+After a run, when nobody is waiting for it, the worker deletes:
+
+1. copies unused for `max_idle_hours`, and files that were sent more than a day ago;
+2. copies until all of them fit in `max_size`;
+3. copies until `min_free` is free on the disk.
+
+Copies whose worktree is gone go first, then those unused the longest. Copies in use are never deleted.
+
+Before a run, if less than `min_free` is free, idle copies are deleted. If that isn't enough, the run is refused. While a command runs, falling below a fifth of `min_free` stops it.
+
+These limits cover entrepot's own directory. Caches that build tools keep elsewhere, such as Cargo's registry, have to be limited by those tools.
+
+## Safety
+
+entrepot is for your own code on your own machines. It doesn't isolate commands from each other or from the worker account, so **don't run other people's code with it**. Use an account on the worker that has no special rights and holds nothing valuable.
+
+The worker never connects back, and gets no credentials unless one is named with `--env` or `--include`.
+
+## Limits
+
+- Both machines have to run Linux on the same kind of processor, and the worker needs Git.
+- `stdin` is empty, and there is no terminal.
+- The worktree has another path there. Tools that print absolute paths show that one.
+- Files that commands create aren't brought back.
+- Toolchains aren't compared. If the machines have different versions of Rust and the project doesn't pin one, results can differ.
+- A submodule's files are there, but not its own Git repository.
+- Empty directories that Git doesn't know about aren't sent.
+
+## Not in stage 1
+
+Choosing between machines, bringing files back, picking up a run after a disconnect, falling back to running locally, and isolation for code that isn't trusted.
