@@ -123,6 +123,7 @@ pub fn apply(
             writer.delete(&entry.path)?;
         }
     }
+    note_new_files(copy, &old, &known, manifest)?;
     let mut files = Vec::with_capacity(manifest.entries().len());
     for entry in manifest.entries() {
         keep_going()?;
@@ -148,6 +149,33 @@ pub fn apply(
     };
     write_atomic(&copy.state(), &postcard::to_stdvec(&state)?)?;
     Ok(applied)
+}
+
+/// Record the files that are about to be made. If this update is interrupted,
+/// the next one may have to delete them, and it finds ignored files only here.
+fn note_new_files(
+    copy: &CopyDir,
+    old: &State,
+    known: &HashMap<&RelPath, &(Entry, Stat)>,
+    manifest: &Manifest,
+) -> Result<()> {
+    let mut new = manifest
+        .entries()
+        .iter()
+        .filter(|entry| !known.contains_key(&entry.path))
+        // No file is like this, so none counts as unchanged because of it.
+        .map(|entry| (entry.clone(), Stat::default()))
+        .peekable();
+    if new.peek().is_none() {
+        return Ok(());
+    }
+    let state = State {
+        version: STATE_VERSION,
+        files: old.files.iter().cloned().chain(new).collect(),
+        latest: old.latest,
+    };
+    write_atomic(&copy.state(), &postcard::to_stdvec(&state)?)?;
+    Ok(())
 }
 
 /// Note that a command just finished in the copy, so that files written later
@@ -190,7 +218,9 @@ impl Writer<'_> {
             .recursive(true)
             .mode(0o755)
             .create(self.root)
-            .wrap_err("could not create the copy")
+            .wrap_err("could not create the copy")?;
+        usable_dir(self.root)?;
+        Ok(())
     }
 
     /// Whether all directories above `path` are real, so that using the path
@@ -200,7 +230,7 @@ impl Writer<'_> {
             if self.real_dirs.contains(parent) {
                 continue;
             }
-            if !lstat(&self.root.join(parent))?.is_some_and(|m| m.is_dir()) {
+            if !usable_dir(&self.root.join(parent))? {
                 return Ok(false);
             }
             self.real_dirs.insert(parent.to_owned());
@@ -219,14 +249,9 @@ impl Writer<'_> {
 
     fn make_dir(&mut self, dir: &Path) -> Result<()> {
         let full = self.root.join(dir);
-        match lstat(&full)? {
-            Some(meta) if meta.is_dir() => {}
-            found => {
-                if found.is_some() {
-                    fs::remove_file(&full)?;
-                }
-                fs::create_dir(&full)?;
-            }
+        if !usable_dir(&full)? {
+            remove_all(&full)?;
+            fs::create_dir(&full)?;
         }
         self.real_dirs.insert(dir.to_owned());
         Ok(())
@@ -371,6 +396,19 @@ impl Writer<'_> {
     }
 }
 
+/// Whether this is a real directory. If so, files in it can be changed
+/// afterwards, also when a command made it read-only.
+fn usable_dir(dir: &Path) -> Result<bool> {
+    let Some(meta) = lstat(dir)?.filter(fs::Metadata::is_dir) else {
+        return Ok(false);
+    };
+    let mode = Stat::of(&meta).permissions();
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    Ok(true)
+}
+
 /// Renaming over a file replaces it, so only other things have to go first.
 fn remove_unless_file(full: &Path, meta: &fs::Metadata) -> io::Result<()> {
     if meta.is_file() {
@@ -420,6 +458,7 @@ fn remove_extra(copy: &CopyDir, manifest: &Manifest, writer: &mut Writer<'_>) ->
             }
             if let Some(dir) = path.strip_suffix(b"/") {
                 let rel = RelPath::new(dir)?;
+                writer.reachable(&rel)?;
                 if manifest.has_below(dir) || manifest.get(dir).is_some() {
                     remove_all(&copy.tree().join(rel.as_path()).join(".git"))?;
                     again = true;
@@ -457,7 +496,7 @@ fn remove_like_git(copy: &CopyDir, path: &[u8]) -> Result<bool> {
 /// Those keep the build fast and are checked by the tool that made them. Other
 /// ignored files belong to the worktree that made them.
 pub fn hand_over(copy: &CopyDir) -> Result<()> {
-    if !copy.scan().is_dir() || lstat(&copy.tree())?.is_none() {
+    if !copy.scan().is_dir() || !usable_dir(&copy.tree())? {
         return remove_all(&copy.tree()).wrap_err("could not clear the copy");
     }
     let ignored = list(copy, &["--ignored", "--directory"])?;
@@ -466,8 +505,12 @@ pub fn hand_over(copy: &CopyDir) -> Result<()> {
             continue;
         }
         let path = path.strip_suffix(b"/").unwrap_or(path);
-        let full = copy.tree().join(RelPath::new(path)?.as_path());
+        let rel = RelPath::new(path)?;
+        let full = copy.tree().join(rel.as_path());
         if !is_cache(&full) {
+            for parent in rel.parents() {
+                usable_dir(&copy.tree().join(parent))?;
+            }
             remove_all(&full)?;
         }
     }
@@ -489,25 +532,17 @@ fn reset_git(root: &Path, git: &GitState, objects: &Path) -> Result<()> {
         remove_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
-    // A link would lead the steps below, and Git, out of the copy.
+    usable_dir(&dir)?;
+    // Only the index stays, because it saves Git from reading every file. It
+    // can refer to objects that a command made, and those go, since Git would
+    // prefer them to the real ones even when they are damaged.
+    let keep_index = !has_objects(&dir.join("objects"))?;
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
-        let kind = entry.file_type()?;
-        let keep = (entry.file_name() == "index" && kind.is_file())
-            || (entry.file_name() == "objects" && kind.is_dir());
-        if !keep {
+        // Git would write through a link.
+        let is_index = entry.file_name() == "index" && entry.file_type()?.is_file();
+        if !(is_index && keep_index) {
             remove_all(&entry.path())?;
-        }
-    }
-    let own_objects = dir.join("objects");
-    if own_objects.is_dir() {
-        fs::set_permissions(&own_objects, fs::Permissions::from_mode(0o755))?;
-        for entry in fs::read_dir(&own_objects)? {
-            let entry = entry?;
-            if entry.file_name() == "info" || !entry.file_type()?.is_dir() {
-                remove_all(&entry.path())?;
-            }
         }
     }
     for sub in [
@@ -528,7 +563,8 @@ fn reset_git(root: &Path, git: &GitState, objects: &Path) -> Result<()> {
     let mut config = String::from(
         "[core]\n\tbare = false\n\tlogallrefupdates = true\n\
          \texcludesFile = /dev/null\n\tattributesFile = /dev/null\n\
-         \tautocrlf = false\n\teol = native\n\tfilemode = true\n",
+         \tautocrlf = false\n\teol = native\n\tfilemode = true\n\
+         \tsymlinks = true\n",
     );
     if git.object_format == "sha1" {
         config += "\trepositoryformatversion = 0\n";
@@ -583,6 +619,24 @@ fn reset_git(root: &Path, git: &GitState, objects: &Path) -> Result<()> {
     };
     fs::write(dir.join("HEAD"), head)?;
     reset_index(root, &dir, &git.index)
+}
+
+/// Whether there is anything but what [`reset_git`] itself puts there.
+fn has_objects(dir: &Path) -> Result<bool> {
+    if !usable_dir(dir)? {
+        return Ok(true);
+    }
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let empty = name == "info"
+            || (name == "pack"
+                && usable_dir(&dir.join("pack"))?
+                && fs::read_dir(dir.join("pack"))?.next().is_none());
+        if !empty {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn reset_index(root: &Path, dir: &Path, wanted: &[u8]) -> Result<()> {
@@ -719,7 +773,15 @@ fn add_intents(root: &Path, dir: &Path, entries: &[IndexEntry<'_>]) -> Result<()
             .env("GIT_DIR", dir)
             .env("GIT_WORK_TREE", &stand_ins)
             .env("GIT_LITERAL_PATHSPECS", "1")
-            .args(["-c", "core.filemode=true", "add", "-N", "-f"])
+            .args([
+                "-c",
+                "core.filemode=true",
+                "-c",
+                "core.symlinks=true",
+                "add",
+                "-N",
+                "-f",
+            ])
             .args(["--pathspec-from-file=-", "--pathspec-file-nul"]),
         &paths,
     )?;

@@ -42,7 +42,7 @@ Bringing a copy up to date follows these rules:
 
 - **A file that didn't change keeps its modification time,** or build tools would rebuild everything.
 - **A file that did change gets the time it was written on the worker,** never its time on the other machine. Suppose you edit a file at 10:00 while the worker is still building the version from 9:59, and that build ends at 10:05. With the original time, the edit would look older than the build, and the next check would pass without compiling it. The time is also kept ahead of earlier runs if the worker's clock is set back.
-- **Nothing is assumed about what a command left behind.** A file counts as unchanged only while its size, times and inode are exactly as entrepot recorded them. Changed files are put back. Files that aren't in the snapshot and aren't ignored are deleted. In the copy's `.git`, links are removed rather than followed, so an update never writes outside the copy.
+- **Nothing is assumed about what a command left behind.** A file counts as unchanged only while its size, times and inode are exactly as entrepot recorded them. Changed files are put back. Files that aren't in the snapshot and aren't ignored are deleted. In the copy's `.git`, only the index stays; Git objects that a command made are deleted, and links are removed rather than followed, so an update never writes outside the copy.
 - **Ignored files that a command made stay,** as they would locally.
 - **Content is hashed again as it is written,** and paths never lead through a link out of the copy.
 

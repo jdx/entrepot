@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// What the filesystem says about a file without reading it. Any change to the
 /// file changes this: `ctime` can't be set by a program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Stat {
     pub size: u64,
     pub mode: u32,

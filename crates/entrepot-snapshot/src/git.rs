@@ -39,7 +39,9 @@ pub(crate) fn command(dir: &Path) -> Command {
 pub(crate) fn plain(dir: &Path) -> Command {
     let mut git = command(dir);
     git.env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1");
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS");
     git
 }
 
@@ -246,7 +248,8 @@ impl Repo {
                 "--ignore-submodules=none",
                 "HEAD",
             ]))?;
-            for change in split_nul(&raw).filter(|c| c.starts_with(b":")) {
+            // Each change is followed by its path, which can look like a change.
+            for change in split_nul(&raw).step_by(2) {
                 let fields: Vec<_> = change.split(|b| *b == b' ').collect();
                 if let [_, mode, _, object, ..] = fields[..]
                     && mode != b"160000"
@@ -295,7 +298,7 @@ impl Repo {
             "config",
             "-z",
             "--get-regexp",
-            r"^core\.(autocrlf|eol|filemode)$",
+            r"^core\.(autocrlf|eol|filemode|symlinks)$",
         ]))?;
         Ok(split_nul(&out.stdout)
             .filter_map(|entry| {

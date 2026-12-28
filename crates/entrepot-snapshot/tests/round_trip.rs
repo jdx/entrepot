@@ -6,7 +6,7 @@ use entrepot_snapshot::apply::{self, Source};
 use entrepot_snapshot::{Applied, CopyDir, Objects, Options, Snapshot, take};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -745,13 +745,15 @@ fn handing_a_copy_to_another_worktree_keeps_only_caches() {
 fn a_worktree_that_keeps_changing_is_reported() {
     let world = World::new();
     let stop = std::sync::atomic::AtomicBool::new(false);
-    let path = world.repo().join("busy");
+    // Kept open, because closing a rewritten file can wait for the disk, and
+    // meanwhile nothing would change.
+    let busy = fs::File::create(world.repo().join("busy")).unwrap();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let mut n = 0u64;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 n += 1;
-                fs::write(&path, n.to_string()).unwrap();
+                busy.write_all_at(&n.to_le_bytes(), 0).unwrap();
             }
         });
         let result = take(&world.repo(), &Options::default());
@@ -972,4 +974,158 @@ fn a_read_only_git_directory() {
     }
     world.write("a", "changed");
     world.sync();
+}
+
+#[test]
+fn an_included_file_from_an_interrupted_update_goes_away() {
+    let mut world = World::new();
+    world.write("target/config", "secret");
+    world.sync();
+    world.include = vec!["target/config".into()];
+    let snapshot = world.take();
+    let (blobs, objects) = world.send(&snapshot);
+    let source = Source {
+        blobs: &blobs,
+        objects: &objects,
+    };
+    let there = world.copy().tree().join("target/config");
+    let result = apply::apply(
+        &world.copy(),
+        &snapshot.manifest,
+        &snapshot.git,
+        source,
+        &|| {
+            eyre::ensure!(!there.exists(), "stop");
+            Ok(())
+        },
+    );
+    assert!(result.is_err() && there.exists());
+    world.include.clear();
+    world.sync();
+    assert!(!there.exists());
+}
+
+#[test]
+fn directories_that_a_command_made_read_only() {
+    let world = World::new();
+    world.write("dir/deep/changed", "1");
+    world.write("dir/deep/removed", "1");
+    world.write("dir/sub/x", "1");
+    world.sync();
+    let tree = world.copy().tree();
+    write(&tree.join("dir/deep/extra"), "left by the command");
+    git(&tree, &["init", "-q", "left/repo"]);
+    for dir in ["dir/deep", "dir/sub", "dir", "left", "src", ""] {
+        fs::set_permissions(tree.join(dir), fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    world.write("dir/deep/changed", "2");
+    world.write("dir/new/file", "2");
+    fs::remove_file(world.repo().join("dir/deep/removed")).unwrap();
+    fs::remove_dir_all(world.repo().join("dir/sub")).unwrap();
+    symlink("deep", world.repo().join("dir/sub")).unwrap();
+    world.sync();
+
+    // Handing the copy over deletes files as well.
+    write(&tree.join("src/run.log"), "log");
+    fs::set_permissions(tree.join("src"), fs::Permissions::from_mode(0o555)).unwrap();
+    apply::hand_over(&world.copy()).unwrap();
+    assert_eq!(world.read_copy("src/run.log"), None);
+}
+
+#[test]
+fn handing_over_a_copy_that_became_a_link() {
+    let world = World::new();
+    world.sync();
+    let outside = world.dir.path().join("outside");
+    write(&outside.join(".env"), "precious");
+    write(&outside.join(".gitignore"), ".env\n");
+    fs::remove_dir_all(world.copy().tree()).unwrap();
+    symlink(&outside, world.copy().tree()).unwrap();
+    apply::hand_over(&world.copy()).unwrap();
+    assert_eq!(
+        fs::read_to_string(outside.join(".env")).unwrap(),
+        "precious"
+    );
+    world.sync();
+}
+
+#[test]
+fn git_objects_that_a_command_left_do_not_count() {
+    let world = World::new();
+    world.sync();
+    let tree = world.copy().tree();
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    // The right name with other content, which Git would prefer.
+    git(
+        &tree,
+        &["commit", "-q", "--allow-empty", "--amend", "-m", "other"],
+    );
+    let other = git(&tree, &["rev-parse", "HEAD"]);
+    let object =
+        |name: &str| tree.join(format!(".git/objects/{}/{}", &name[..2], name[2..].trim()));
+    let content = fs::read(object(&other)).unwrap();
+    let forged = object(&head);
+    fs::create_dir_all(forged.parent().unwrap()).unwrap();
+    fs::write(&forged, content).unwrap();
+    // Also what the index remembers about a directory that only the copy has.
+    world.write("staged", "x");
+    git(&world.repo(), &["add", "staged"]);
+    world.sync();
+    git(&tree, &["write-tree"]);
+    world.sync();
+}
+
+#[test]
+fn a_file_name_that_looks_like_a_line_of_git() {
+    let world = World::new();
+    world.write(":a b c NOT_AN_OBJECT", "x");
+    git(&world.repo(), &["add", "-A"]);
+    world.sync();
+}
+
+#[test]
+fn a_repository_that_keeps_links_as_files() {
+    let world = World::new();
+    let link = world.repo().join("link");
+    symlink("a", &link).unwrap();
+    world.commit("link");
+    git(&world.repo(), &["config", "core.symlinks", "false"]);
+    fs::remove_file(&link).unwrap();
+    world.write("link", "a");
+    assert_eq!(git(&world.repo(), &["status", "--porcelain"]), "");
+    world.sync();
+}
+
+#[test]
+fn git_settings_in_the_worker_s_environment_do_not_count() {
+    // Only this one process may see them, so this runs the test binary again.
+    const INSIDE: &str = "ENTREPOT_TEST_INSIDE";
+    if std::env::var_os(INSIDE).is_none() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git_settings_in_the_worker_s_environment_do_not_count",
+            ])
+            .env(INSIDE, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        return;
+    }
+    let world = World::new();
+    world.sync();
+    let snapshot = world.take();
+    write(&world.copy().tree().join("left"), "by a command");
+    let rules = world.dir.path().join("rules");
+    fs::write(&rules, "left\n").unwrap();
+    // SAFETY: this process runs one test, and no other thread uses the
+    // environment.
+    unsafe {
+        std::env::set_var("GIT_CONFIG_COUNT", "1");
+        std::env::set_var("GIT_CONFIG_KEY_0", "core.excludesFile");
+        std::env::set_var("GIT_CONFIG_VALUE_0", &rules);
+    }
+    world.apply(&snapshot);
+    assert_eq!(world.read_copy("left"), None);
 }

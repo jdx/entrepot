@@ -55,6 +55,10 @@ impl std::error::Error for Unstable {}
 
 const ATTEMPTS: u32 = 6;
 
+/// On many systems, file times move in steps of up to 10 ms. Two changes within
+/// one step look like one, so a file must be older than that to be compared.
+const CLOCK_STEP: Duration = Duration::from_millis(20);
+
 /// Take a snapshot in which every file had its content at the same moment.
 ///
 /// It lists the worktree, reads it and lists it again. When nothing differs,
@@ -68,6 +72,15 @@ pub fn take(dir: &Path, options: &Options) -> Result<Snapshot> {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(50 << attempt));
             before = Listing::read(&repo, options)?;
+        }
+        if before.just_changed(tree::now()).is_some() {
+            std::thread::sleep(CLOCK_STEP);
+            let now = tree::now();
+            before = Listing::read(&repo, options)?;
+            if let Some(path) = before.just_changed(now) {
+                changed = path;
+                continue;
+            }
         }
         let state = repo.state(before.index.clone())?;
         let entries = match hash_files(&repo.root, &before, &mut hashes)? {
@@ -208,8 +221,10 @@ impl Listing {
         } else if kind.is_symlink() {
             let target = match fs::read_link(&full) {
                 Ok(target) => target,
-                // Gone since: the second listing will differ.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                // Gone or replaced since: the second listing will differ.
+                Err(e) if replaced(&e) || e.kind() == std::io::ErrorKind::InvalidInput => {
+                    return Ok(());
+                }
                 Err(e) => return Err(e.into()),
             };
             if !tracked && target.is_absolute() {
@@ -246,6 +261,18 @@ impl Listing {
             }
         }
         Ok(())
+    }
+
+    /// A file that could change again without getting another time. One from
+    /// the future can't: the next change gives it the present time.
+    fn just_changed(&self, now: i64) -> Option<String> {
+        let step = CLOCK_STEP.as_nanos();
+        self.found
+            .iter()
+            .find(|(_, found)| {
+                matches!(found, Found::File(stat) if u128::from(now.abs_diff(stat.ctime)) < step)
+            })
+            .map(|(path, _)| path.to_string())
     }
 
     fn first_difference(&self, other: &Self) -> Option<String> {
@@ -387,13 +414,24 @@ fn hash_files(
     Ok(Ok(entries))
 }
 
+/// Whether opening a path failed because it, or a directory above it, was
+/// deleted or replaced.
+fn replaced(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(e.kind(), NotFound | NotADirectory)
+}
+
 /// None when the file is no longer the one that `stat` describes.
 fn hash_file(path: &Path, stat: &Stat) -> Result<Option<Hash>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if replaced(&e) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
+    // It can be a directory by now, which can't be read.
+    if Stat::of(&file.metadata()?) != *stat {
+        return Ok(None);
+    }
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(&mut file)?;
     let same = Stat::of(&file.metadata()?) == *stat;
@@ -445,7 +483,50 @@ pub fn open(root: &Path, path: &RelPath, size: u64) -> Result<Option<File>> {
             let meta = file.metadata()?;
             Ok((meta.is_file() && meta.size() == size).then_some(file))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if replaced(&e) => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stat(path: &Path) -> Stat {
+        Stat::of(&fs::symlink_metadata(path).unwrap())
+    }
+
+    #[test]
+    fn a_file_that_was_replaced_is_a_change_and_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a");
+        fs::write(&file, "x").unwrap();
+        let was = stat(&file);
+        assert!(hash_file(&file, &was).unwrap().is_some());
+        assert_eq!(hash_file(&file.join("below"), &was).unwrap(), None);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(hash_file(&file, &was).unwrap(), None);
+        fs::create_dir(&file).unwrap();
+        assert_eq!(hash_file(&file, &was).unwrap(), None);
+    }
+
+    #[test]
+    fn a_file_that_changed_a_moment_ago_has_to_wait() {
+        let now = 1_000 * SECOND;
+        let listing = |ctime| Listing {
+            found: BTreeMap::from([(
+                RelPath::new("a").unwrap(),
+                Found::File(Stat {
+                    ctime,
+                    ..Stat::default()
+                }),
+            )]),
+            ..Listing::default()
+        };
+        assert_eq!(listing(now).just_changed(now).as_deref(), Some("a"));
+        assert!(listing(now - 10_000_000).just_changed(now).is_some());
+        assert!(listing(now + 1_000_000).just_changed(now).is_some());
+        assert!(listing(now - 30_000_000).just_changed(now).is_none());
+        assert!(listing(now + SECOND).just_changed(now).is_none());
     }
 }
