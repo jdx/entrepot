@@ -3,7 +3,7 @@
 use crate::link::{Link, Stop};
 use entrepot_core::protocol::{CHUNK, Exit, Stream};
 use entrepot_snapshot::remove_all;
-use eyre::{Context as _, Result};
+use eyre::Result;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -40,6 +40,28 @@ pub enum Outcome {
     NotStarted(Exit, String),
     /// `guard` stopped it.
     Guard(String),
+}
+
+/// Become `argv`. A launcher such as `mise exec` starts this instead of the
+/// command itself, so that a missing program gives the same exit code with and
+/// without the launcher. Returns the exit code if that fails.
+pub fn launch(argv: &[OsString]) -> i32 {
+    let error = Command::new(&argv[0]).args(&argv[1..]).exec();
+    eprintln!("entrepot: {}", not_started(&argv[0], &error));
+    cannot_start(&error).unwrap_or(126)
+}
+
+fn not_started(program: &OsString, error: &io::Error) -> String {
+    format!("could not start `{}`: {error}", program.to_string_lossy())
+}
+
+/// The exit code that a shell gives for this.
+fn cannot_start(error: &io::Error) -> Option<i32> {
+    match error.kind() {
+        io::ErrorKind::NotFound => Some(127),
+        io::ErrorKind::PermissionDenied => Some(126),
+        _ => None,
+    }
 }
 
 /// A directory for the command's temporary files. It has a short path because
@@ -135,14 +157,11 @@ impl Job<'_> {
         let mut child = match self.command().spawn() {
             Ok(child) => child,
             Err(e) => {
-                let program = self.argv[0].to_string_lossy();
-                let code = match e.kind() {
-                    io::ErrorKind::NotFound => 127,
-                    io::ErrorKind::PermissionDenied => 126,
-                    _ => return Err(e).wrap_err_with(|| format!("could not start `{program}`")),
+                let message = not_started(&self.argv[0], &e);
+                return match cannot_start(&e) {
+                    Some(code) => Ok(Outcome::NotStarted(Exit::Code(code), message)),
+                    None => Err(eyre::eyre!(message)),
                 };
-                let message = format!("could not start `{program}`: {e}");
-                return Ok(Outcome::NotStarted(Exit::Code(code), message));
             }
         };
         let pid = child.id() as libc::pid_t;

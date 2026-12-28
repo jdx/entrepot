@@ -4,6 +4,7 @@ use crate::disk::Space;
 use entrepot_core::size::Size;
 use eyre::{Context as _, Result};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,11 +13,33 @@ use std::time::Duration;
 struct File {
     max_jobs: Option<usize>,
     max_size: Option<Size>,
+    max_run_size: Option<Size>,
     min_free: Option<Size>,
     max_idle_hours: Option<u64>,
     min_free_memory: Option<Size>,
     nice: Option<i32>,
     path: Vec<PathBuf>,
+    shared: BTreeMap<String, SharedFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SharedFile {
+    path: PathBuf,
+    max_size: Size,
+    #[serde(default)]
+    clean: Vec<String>,
+}
+
+/// A directory that runs fill but that belongs to another tool, such as a build
+/// cache. entrepot watches its size and leaves the deleting to that tool.
+#[derive(Debug, Clone)]
+pub struct Shared {
+    pub name: String,
+    pub path: PathBuf,
+    pub max_size: u64,
+    /// The tool's own command to tidy up, if it has one.
+    pub clean: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -25,6 +48,8 @@ pub struct Config {
     pub max_jobs: usize,
     /// How much disk space all copies may use together.
     pub max_size: u64,
+    /// How much disk space one run may add before it is stopped.
+    pub max_run_size: u64,
     /// Below this much free space, idle copies are deleted and no command starts.
     pub min_free: u64,
     /// Copies are deleted after this long without use.
@@ -34,6 +59,7 @@ pub struct Config {
     pub nice: i32,
     /// Directories to put first on `PATH`.
     pub path: Vec<PathBuf>,
+    pub shared: Vec<Shared>,
 }
 
 const GIB: u64 = 1 << 30;
@@ -54,19 +80,28 @@ impl Config {
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
         let disk = Space::of(root)?.total;
         let memory = memory("MemTotal").unwrap_or(0);
+        let max_size = file.max_size.map_or((disk / 5).min(100 * GIB), |s| s.0);
+        let expand = |p: PathBuf| p.strip_prefix("~").map(|rest| home.join(rest)).unwrap_or(p);
         Ok(Self {
             max_jobs: file.max_jobs.unwrap_or(cpus / 16).max(1),
-            max_size: file.max_size.map_or((disk / 5).min(100 * GIB), |s| s.0),
+            max_size,
+            max_run_size: file.max_run_size.map_or(max_size / 4, |s| s.0),
             min_free: file.min_free.map_or((disk / 10).min(50 * GIB), |s| s.0),
             max_idle: Duration::from_secs(file.max_idle_hours.unwrap_or(72) * 3600),
             min_free_memory: file
                 .min_free_memory
                 .map_or((memory / 10).min(4 * GIB), |s| s.0),
             nice: file.nice.unwrap_or(5),
-            path: file
-                .path
+            path: file.path.into_iter().map(expand).collect(),
+            shared: file
+                .shared
                 .into_iter()
-                .map(|p| p.strip_prefix("~").map(|rest| home.join(rest)).unwrap_or(p))
+                .map(|(name, shared)| Shared {
+                    name,
+                    path: expand(shared.path),
+                    max_size: shared.max_size.0,
+                    clean: shared.clean,
+                })
                 .collect(),
         })
     }

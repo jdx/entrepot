@@ -2,7 +2,9 @@
 
 mod cargo;
 mod disk;
+mod leaks;
 mod lifetime;
 mod output;
 mod sshd;
+mod tools;
 mod world;

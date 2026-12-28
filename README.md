@@ -50,11 +50,20 @@ Optional, in `~/.config/entrepot/worker.toml` on the worker:
 ```toml
 max_jobs = 2            # commands at the same time; default: one for each 16 CPUs
 max_size = "100GiB"     # all copies together; default: a fifth of the disk, at most 100 GiB
+max_run_size = "25GiB"  # stop a run that adds more than this; default: a quarter of max_size
 min_free = "50GiB"      # leave this much free; default: a tenth of the disk, at most 50 GiB
 max_idle_hours = 72     # delete copies unused for this long
 min_free_memory = "4GiB" # wait until this much is available; default: a tenth, at most 4 GiB
 nice = 5                # priority of commands, 0 to 19; higher gives way to other work
 path = ["~/tools/bin"]  # directories to put first on PATH
+
+# Directories that belong to other tools. entrepot measures them once a day and
+# runs `clean` for at most 10 minutes when they are over the limit, but deletes
+# nothing in them itself.
+[shared.tools]
+path = "~/.local/share/mise/installs"
+max_size = "20GiB"
+clean = ["mise", "prune", "--yes"]
 ```
 
 ## License

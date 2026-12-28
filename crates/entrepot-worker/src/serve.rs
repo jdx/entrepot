@@ -2,9 +2,10 @@
 
 use crate::config::Config;
 use crate::disk::Space;
+use crate::growth::{self, Growth};
 use crate::job::{self, Job, Outcome};
 use crate::link::{DataReader, Incoming, Link, Stop, next};
-use crate::queue::Ticket;
+use crate::queue::{Ticket, Turn};
 use crate::store::{Copy, Lock, Origin, ProjectDir, Store};
 use crate::{disk, housekeeping};
 use entrepot_core::protocol::{
@@ -29,6 +30,9 @@ use std::time::{Duration, Instant, SystemTime};
 /// How long processes that a command leaves behind may go on, unless the copy
 /// is needed earlier. Build tools tidy their caches this way.
 const LEFTOVERS: Duration = Duration::from_secs(600);
+
+/// What to do about exit code 127.
+const MISSING: &str = "exit code 127 means that a program was not found on the worker. If the project needs it, add it to the project's mise.toml, for example with `mise use <tool>`. A system package has to be added to the setup of the worker itself";
 
 /// Serve one connection on stdin and stdout.
 pub fn serve(root: &Path) -> Result<()> {
@@ -131,13 +135,18 @@ impl<'a> Server<'a> {
         self.link
             .sender
             .send(&FromWorker::Cleaned { copies, bytes })?;
+        let _ = hang_up();
+        let _ = housekeeping::run(&self.store, &self.config, &self.own_environment());
         Ok(())
     }
 
     fn run(&self, request: RunRequest) -> Result<()> {
         ensure!(!request.command.argv.is_empty(), "there is no command");
+        for note in self.store.notes() {
+            self.link.status(note);
+        }
         let project = self.store.project(&request.project)?;
-        let using = self.use_project(&project)?;
+        let using = self.share(&project.lock_path())?;
         // The run before this one may still be letting go of the space it took.
         let start = Instant::now();
         while !self.store.make_room(self.config.min_free)? {
@@ -146,13 +155,9 @@ impl<'a> Server<'a> {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
-            let space = Space::of(&self.store.root)?;
-            bail!(
-                "the worker's disk is nearly full: {} free, and entrepot leaves at least {} free",
-                Size(space.free),
-                Size(self.config.min_free)
-            );
+            self.ensure_free(&Space::of(&self.store.root)?)?;
         }
+        let sent = self.share(&project.sent_lock_path())?;
         let objects = self.receive(&project, &request)?;
         self.link.sender.send(&FromWorker::Stored)?;
 
@@ -171,9 +176,17 @@ impl<'a> Server<'a> {
         let live = &request.live_worktrees;
         let chosen = project.choose(&request.worktree, live, self.began, &mut wait)?;
         let copy = chosen.copy;
+        let before = match chosen.origin {
+            _ if request.fresh => Some(0),
+            Origin::New => Some(0),
+            Origin::Own | Origin::Inherited => copy.known_size(),
+        };
         copy.touch()?;
         let ticket = Ticket::take(&self.store)?;
-        self.wait_for_slot(&ticket)?;
+        let reserve = growth::expected(&project, &self.config);
+        let reserve = self.wait_for_slot(&ticket, reserve)?;
+        let tmp = job::temp_dir(&ticket.job);
+        let mut growth = Growth::new(&ticket, &copy, tmp, before, reserve, &self.config);
         let waited = begin.elapsed();
 
         let begin = Instant::now();
@@ -190,6 +203,7 @@ impl<'a> Server<'a> {
             objects: &objects,
         };
         let applied = self.apply(&tree, &request, source)?;
+        drop(sent);
         let started = Started {
             new_copy: chosen.origin == Origin::New || request.fresh,
             written: applied.written,
@@ -197,7 +211,7 @@ impl<'a> Server<'a> {
             waited,
             prepared: Duration::ZERO,
         };
-        let result = self.execute(&request, &copy, &tree, &ticket, started, begin);
+        let result = self.execute(&request, &copy, &tree, &ticket, &mut growth, started, begin);
 
         // The next run may start; it is likely to be waiting for this copy.
         // None of this may fail the run, which has its result.
@@ -233,21 +247,22 @@ impl<'a> Server<'a> {
         if lock.is_some() {
             let _ = copy.touch();
         }
+        growth.finish(&project, &copy);
         drop((lock, ticket, using));
         self.store.empty_trash();
         if job::all_collected() {
-            let _ = housekeeping::run(&self.store, &self.config);
+            let _ = housekeeping::run(&self.store, &self.config, &self.own_environment());
         }
         Ok(())
     }
 
-    /// Keep the project from being deleted. Tidying one with a long history
-    /// takes a while, and meanwhile this run can't start.
-    fn use_project(&self, project: &ProjectDir) -> Result<Lock> {
+    /// Keep something of the project from being deleted. Tidying one with a long
+    /// history takes a while, and meanwhile this run can't start.
+    fn share(&self, lock: &Path) -> Result<Lock> {
         let start = Instant::now();
         let mut told = false;
         loop {
-            if let Some(lock) = Lock::try_shared(&project.lock_path())? {
+            if let Some(lock) = Lock::try_shared(lock)? {
                 return Ok(lock);
             }
             if !told && start.elapsed() > Duration::from_secs(1) {
@@ -318,9 +333,45 @@ impl<'a> Server<'a> {
         Ok(missing)
     }
 
-    fn wait_for_slot(&self, ticket: &Ticket) -> Result<()> {
+    fn ensure_free(&self, space: &Space) -> Result<()> {
+        ensure!(
+            !space.below(self.config.min_free),
+            "the worker's disk is nearly full: {} free, and entrepot leaves at least {} free",
+            Size(space.free),
+            Size(self.config.min_free)
+        );
+        Ok(())
+    }
+
+    /// Returns how much space is reserved, which can be less than `reserve`.
+    fn wait_for_slot(&self, ticket: &Ticket, mut reserve: u64) -> Result<u64> {
         let mut told = String::new();
-        while let Some(reason) = ticket.try_start(&self.config)? {
+        let mut made_room: Option<Instant> = None;
+        loop {
+            let reason = match ticket.try_start(&self.config, reserve)? {
+                Turn::Start => return Ok(reserve),
+                Turn::Wait(reason) => reason,
+                Turn::NeedsSpace {
+                    wanted,
+                    others_running,
+                } => {
+                    if made_room.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                        made_room = Some(Instant::now());
+                        if self.store.make_room(wanted)? {
+                            continue;
+                        }
+                    }
+                    let space = Space::of(&self.store.root)?;
+                    if !others_running && space.below(wanted) {
+                        self.ensure_free(&space)?;
+                        // It is only a guess, and refusing would leave no way to
+                        // correct it. A run that does fill the disk is stopped.
+                        reserve = (space.free - self.config.min_free).min(reserve / 2);
+                        continue;
+                    }
+                    "waiting for disk space that other runs have reserved".to_owned()
+                }
+            };
             if told != reason {
                 self.link.status(reason.clone());
                 told = reason;
@@ -330,7 +381,6 @@ impl<'a> Server<'a> {
                 std::thread::sleep(Duration::from_millis(25));
             }
         }
-        Ok(())
     }
 
     fn apply(&self, tree: &CopyDir, request: &RunRequest, source: Source<'_>) -> Result<Applied> {
@@ -349,12 +399,14 @@ impl<'a> Server<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
         request: &RunRequest,
         copy: &Copy,
         tree: &CopyDir,
         ticket: &Ticket,
+        growth: &mut Growth<'_>,
         mut started: Started,
         begin: Instant,
     ) -> Result<FromWorker> {
@@ -379,18 +431,23 @@ impl<'a> Server<'a> {
             && let Some(mise) = find_program(&job.env, "mise")
         {
             self.install_tools(&mut job, copy, &mise, tools)?;
-            job.argv = vec![mise.into(), "exec".into(), "--".into()];
+            let own = std::env::current_exe()?;
+            job.argv = vec![mise.into(), "exec".into(), "--".into(), own.into()];
+            job.argv.extend(["launch".into(), "--".into()]);
         }
         let argv = request.command.argv.iter().cloned();
         job.argv.extend(argv.map(OsString::from_vec));
 
         started.prepared = begin.elapsed();
         self.link.sender.send(&FromWorker::Started(started))?;
-        let mut guard = || self.watch_disk(&tmp);
+        let mut guard = || match self.watch_disk(&tmp)? {
+            None => Ok(growth.check()),
+            full => Ok(full),
+        };
         let outcome = job.run(self.link, &mut guard)?;
         // Not worth losing the result for, as on a full disk.
         let _ = apply::finished(tree);
-        Ok(match outcome {
+        let result = match outcome {
             Outcome::Guard(reason) => FromWorker::Failed(reason),
             Outcome::NotStarted(exit, message) => {
                 self.link.status(message);
@@ -403,7 +460,11 @@ impl<'a> Server<'a> {
                 None => FromWorker::Exit(exit),
             },
             Outcome::Exit(exit) => FromWorker::Exit(exit),
-        })
+        };
+        if let FromWorker::Exit(Exit::Code(127)) = result {
+            self.link.status(MISSING);
+        }
+        Ok(result)
     }
 
     /// Why the disk is too full to go on, after deleting what can be deleted.
@@ -434,6 +495,19 @@ impl<'a> Server<'a> {
     /// The command gets the worker account's own basic environment and what the
     /// other side chose to send, nothing else.
     fn environment(&self, request: &RunRequest, tmp: &Path) -> Vec<(OsString, OsString)> {
+        let mut env = self.own_environment();
+        env.push(("TMPDIR".into(), tmp.into()));
+        env.extend(
+            request
+                .command
+                .env
+                .iter()
+                .map(|(k, v)| (OsString::from_vec(k.clone()), OsString::from_vec(v.clone()))),
+        );
+        env
+    }
+
+    fn own_environment(&self) -> Vec<(OsString, OsString)> {
         let home = std::env::home_dir().unwrap_or_default();
         let mut path = self.config.path.clone();
         path.extend([home.join(".local/bin"), home.join(".cargo/bin")]);
@@ -456,14 +530,6 @@ impl<'a> Server<'a> {
             "PATH".into(),
             std::env::join_paths(path).unwrap_or_default(),
         ));
-        env.push(("TMPDIR".into(), tmp.into()));
-        env.extend(
-            request
-                .command
-                .env
-                .iter()
-                .map(|(k, v)| (OsString::from_vec(k.clone()), OsString::from_vec(v.clone()))),
-        );
         env
     }
 

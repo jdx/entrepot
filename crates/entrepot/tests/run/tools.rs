@@ -1,0 +1,75 @@
+//! Projects that use mise, with a stand-in for it on the worker.
+
+use crate::world::{World, eventually};
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+
+/// Writes down how it is called. Like the real one, it fails with 1 when the
+/// program that it should start doesn't exist.
+const MISE: &str = r#"#!/bin/sh
+echo "$*" >>"$HOME/calls"
+[ "$1" = exec ] || exit 0
+shift 2
+command -v "$1" >/dev/null || { echo "mise: no $1" >&2; exit 1; }
+FROM_MISE=yes exec "$@"
+"#;
+
+fn world() -> World {
+    let world = World::new();
+    world.write("worker/.local/bin/mise", MISE);
+    let mise = world.dir.path().join("worker/.local/bin/mise");
+    fs::set_permissions(mise, fs::Permissions::from_mode(0o755)).unwrap();
+    world.write("repo/mise.toml", "[tools]\n");
+    world
+}
+
+fn calls(world: &World) -> Vec<String> {
+    let calls = fs::read_to_string(world.dir.path().join("worker/calls"));
+    calls
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn tools_are_installed_once_and_used() {
+    let world = world();
+    for _ in 0..2 {
+        assert_eq!(world.sh("echo $FROM_MISE").stdout, "yes\n");
+    }
+    let calls = calls(&world);
+    assert_eq!(calls[..2], ["trust --all", "install --yes"]);
+    assert_eq!(calls.iter().filter(|c| c.starts_with("install")).count(), 1);
+}
+
+#[test]
+fn a_missing_program_is_explained() {
+    let world = world();
+    for command in [&["no-such-program"][..], &["sh", "-c", "no-such-program"]] {
+        let result = world.run(command);
+        assert_eq!(result.code, 127, "{}", result.stderr);
+        for expected in ["no-such-program", "mise.toml"] {
+            assert!(result.stderr.contains(expected), "{}", result.stderr);
+        }
+    }
+    world.write("repo/not-executable", "");
+    assert_eq!(world.run(&["./not-executable"]).code, 126);
+}
+
+#[test]
+fn a_closed_pipe_ends_a_command_as_usual() {
+    let result = world().sh("yes | head -1; yes 2>&1 | head -1");
+    assert_eq!((result.code, &*result.stdout), (0, "y\ny\n"));
+}
+
+#[test]
+fn mise_forgets_the_copies_that_were_deleted() {
+    let world = world();
+    world.sh("true");
+    let prune = |world: &World| calls(world).iter().any(|c| c.contains("prune --configs"));
+    assert!(!prune(&world));
+    let cleaned = world.entrepot(&["clean"]).output().unwrap();
+    assert!(cleaned.status.success());
+    eventually("mise is told", || prune(&world));
+}

@@ -178,6 +178,17 @@ impl World {
         self.write("gate", "");
     }
 
+    /// A command in another worktree of the repository.
+    pub fn command_in(&self, dir: &Path, script: &str) -> Command {
+        let mut command = self.entrepot(&["run", "--", "sh", "-c", script]);
+        command
+            .current_dir(dir)
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
     /// Paths that match in the copies on the worker.
     pub fn in_copies(&self, name: &str) -> Vec<PathBuf> {
         let projects = fs::read_dir(self.root().join("projects")).into_iter();

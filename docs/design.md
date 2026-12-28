@@ -56,6 +56,7 @@ Everything is in one directory, `~/.cache/entrepot` unless configured otherwise:
 bin/                  entrepot itself, one file for each build of it
 locks/  queue/        who uses what, and who is next
 trash/                what is being deleted
+notes/ disk ...       what the next run should be told, and how full the disk was
 projects/<project>/
   git/                Git objects, shared by the project's copies
   blobs/              file contents that were sent, for a day
@@ -72,11 +73,13 @@ A command gets the worker account's basic variables, such as `HOME` and `PATH`, 
 
 If the project has a [mise](https://mise.jdx.dev) configuration and the worker has mise, tools are installed beforehand and the command runs under `mise exec`. Installing is a separate step, so that a failed download isn't reported as a failed command.
 
+Only tools that the project declares are installed. When a command ends with 127, entrepot adds that the project has to declare the missing program. Installing it on the worker by hand would help until the next machine.
+
 System libraries aren't sent or installed. If a project needs one that the worker lacks, the build fails there and the message is the build's own, so set a worker up like the machines whose results it stands in for.
 
 ## Waiting
 
-A second run in the same worktree waits for the first, because both need the same copy. It keeps the snapshot from when it was started. Runs in other worktrees go on at the same time, up to `max_jobs`. They start in the order they arrived, and only while enough memory is available. entrepot says what a run is waiting for. It never skips the command.
+A second run in the same worktree waits for the first, because both need the same copy. It keeps the snapshot from when it was started. Runs in other worktrees go on at the same time, up to `max_jobs`. They start in the order they arrived, and only while enough memory and disk space are available. entrepot says what a run is waiting for. It never skips the command.
 
 Commands run at a lower priority than other work on the machine.
 
@@ -110,19 +113,30 @@ A program that doesn't exist on the worker gives 127, and one that can't be exec
 
 ## Disk use
 
-After a run, when nobody is waiting for it, the worker deletes:
+A disk that fills up slowly is worse than a failed run: it stops everything else on the machine, and by then nobody knows what the files were for.
 
-1. copies unused for `max_idle_hours`, files that were sent more than a day ago, and builds of entrepot not used for three days;
-2. copies until everything fits in `max_size`, including the Git objects and files that projects share;
-3. copies until `min_free` is free on the disk.
+**What stays, and who deletes it.**
 
-Git objects aren't pruned one by one. A project's are deleted with everything else of it once it has no copies left: when it has been idle for `max_idle_hours`, or at once if space is needed.
+| What | Stays | Deleted by |
+| --- | --- | --- |
+| A worktree's copy with its build output | while the worktree is in use | entrepot |
+| Git objects of a project | as long as the project has a copy | entrepot |
+| Files that were sent | a day, or less if space is needed | entrepot |
+| Builds of entrepot | three days after their last use | entrepot |
+| Temporary files of a run | until the run ends | entrepot |
+| Tools and build caches outside entrepot's directory | yes, all projects share them | the tool that they belong to |
 
-Copies whose worktree is gone go first, then those unused the longest. Copies in use are never deleted.
+**The layout is the record.** Everything is made at a place that says what it is and which run or worktree it is for, so there is no list that can disagree with the disk. Only a run's temporary directory is elsewhere. Its name follows from the run's ticket, and the ticket is written first. After a crash, the next run finds the ticket without its process, and deletes what it stood for. A test makes a hundred runs, kills many of them on either side at any moment, and then accounts for every file that is left.
 
-Before a run, if less than `min_free` is free, idle copies are deleted. If that isn't enough, the run is refused. While a command runs, falling below a fifth of `min_free` stops it.
+**After a run**, when nobody is waiting for it, the worker deletes copies unused for `max_idle_hours`. Then it deletes until everything fits in `max_size` and `min_free` is free on the disk, beginning with what is cheapest to replace: files that were sent, then copies, then the Git objects of projects without copies. Copies whose worktree is gone go first, then those unused the longest. Copies in use are never deleted.
 
-These limits cover entrepot's own directory. Caches that build tools keep elsewhere, such as Cargo's registry, have to be limited by those tools.
+**Before a run**, space is reserved for it: half as much again as earlier runs of the project added, or a fifth of `max_run_size` for a project's first run. The reservation counts for other runs until it is used up. If it doesn't fit next to `min_free`, idle copies are deleted. If that isn't enough, the run waits for the others that have reserved space. If there are none, it starts with what there is, because the reservation is only a guess. Runs that came later wait behind it, even if they would fit. It is refused only when less than `min_free` is free.
+
+**During a run**, it is stopped if it has added more than `max_run_size`, or if the disk falls below a fifth of `min_free`. Measuring goes on beside the command and pauses for twenty times as long as it took. ext4 has no cheap way to make this limit exact, so a command that writes very fast can exceed it for some seconds.
+
+**Directories of other tools** can be named under `[shared]` with a limit. entrepot measures them once a day, and when their settings change. When one is over its limit, entrepot runs the command given for it, such as `mise prune --yes`, and says so before the next run if that didn't help. It never deletes anything inside them itself. After deleting copies it runs `mise prune --configs`, since mise keeps a note of each configuration that it was told to trust.
+
+**What entrepot doesn't know** still fills the disk. So it notes after runs how much is used beyond its own files, which needs no search. If that has been growing and the disk would be full within two days, it says so before the next run, with the speed. Since there is no daemon, it notices only on machines where it is used.
 
 ## Safety
 

@@ -1,18 +1,28 @@
 //! Keeping entrepot's directory within its limits. Runs do this when they are
 //! done, so that nobody waits for it.
 
-use crate::config::Config;
-use crate::disk;
-use crate::store::{Lock, Store, by_usefulness, modified};
-use entrepot_snapshot::Objects;
+use crate::config::{Config, Shared};
+use crate::disk::{self, Space};
+use crate::store::{Lock, ProjectDir, Store, by_usefulness, modified};
+use crate::unexplained;
+use entrepot_core::size::Size;
+use entrepot_core::write_atomic;
+use entrepot_snapshot::{Objects, remove_all};
 use eyre::Result;
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 
+const HOUR: Duration = Duration::from_secs(3600);
 const DAY: Duration = Duration::from_secs(24 * 3600);
+/// How long another tool may take to tidy up.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(debug_assertions) { 3 } else { 600 });
 
-pub fn run(store: &Store, config: &Config) -> Result<()> {
+/// `env` is what commands get here, for the tools that tidy up after themselves.
+pub fn run(store: &Store, config: &Config, env: &[(OsString, OsString)]) -> Result<()> {
     // One at a time is enough.
     let Some(_lock) = Lock::try_exclusive(&store.lock_path("housekeeping"))? else {
         return Ok(());
@@ -26,6 +36,7 @@ pub fn run(store: &Store, config: &Config) -> Result<()> {
         }
     }
     for project in store.projects() {
+        let _ = project.delete_sent(DAY);
         let Some(_unused) = Lock::try_exclusive(&project.lock_path())? else {
             continue;
         };
@@ -33,55 +44,187 @@ pub fn run(store: &Store, config: &Config) -> Result<()> {
             let _ = store.discard(&project.dir);
             continue;
         }
-        // The copies have their content by now. A file that another worktree
-        // needs later is sent again.
-        for blob in fs::read_dir(project.blobs())
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            if old(&blob.path(), DAY) {
-                let _ = fs::remove_file(blob.path());
-            }
-        }
+        remove_partial(&project);
         if project.git().join("HEAD").exists() {
             let _ = Objects::tidy(&project.git());
         }
     }
-    for binary in fs::read_dir(store.root.join("bin"))?.flatten() {
-        // Every run marks the one it uses.
-        if old(&binary.path(), 3 * DAY) {
-            let _ = fs::remove_file(binary.path());
+    for binary in entries(&store.root.join("bin")) {
+        // Every run marks the one it uses. A name with a second part is one that
+        // is being received.
+        let partial = binary.extension().is_some();
+        if old(&binary, if partial { HOUR } else { 3 * DAY }) {
+            let _ = fs::remove_file(binary);
         }
     }
 
-    let copies = by_usefulness(store.copies());
-    let sizes: Vec<_> = copies.iter().map(|copy| copy.size()).collect();
-    let shared: Vec<_> = store
-        .projects()
-        .into_iter()
-        .map(|p| (disk::usage(&p.git()) + disk::usage(&p.blobs()), p))
-        .collect();
-    let mut total = sizes.iter().sum::<u64>() + shared.iter().map(|(size, _)| size).sum::<u64>();
-    for (copy, size) in copies.iter().zip(sizes) {
-        if total <= config.max_size {
-            break;
-        }
-        if copy.delete_if_idle().unwrap_or(false) {
-            total -= size;
-        }
-    }
-    for (size, project) in shared {
-        if total <= config.max_size {
-            break;
-        }
-        if project.delete_if_unused().unwrap_or(false) {
-            total -= size;
-        }
-    }
+    let recorded = shrink(store, config)?;
     store.empty_trash();
     store.make_room(config.min_free)?;
+
+    forget(store, config);
+    let shared: u64 = config
+        .shared
+        .iter()
+        .map(|shared| check_shared(store, shared, env))
+        .sum();
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_secs();
+    let warning = unexplained::check(
+        &store.root.join("disk"),
+        now,
+        Space::of(&store.root)?,
+        recorded + shared,
+    )?;
+    store.set_note("disk", warning.as_deref())?;
+
+    // Last, since these start other programs.
+    if store.deleted_marker().exists() {
+        let _ = fs::remove_file(store.deleted_marker());
+        // It keeps a note of every configuration that it was told to trust.
+        tidy(&["mise", "prune", "--configs", "--yes"], env);
+    }
     Ok(())
+}
+
+/// What a process left that was killed while it made the Git storage, received
+/// Git objects or wrote down how much a run had added. Only call this while no
+/// run uses the project.
+fn remove_partial(project: &ProjectDir) {
+    let packs = entries(&project.git().join("objects/pack")).into_iter();
+    for file in packs.chain(entries(&project.dir)) {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with("tmp_") || name.ends_with(".tmp") {
+            let _ = remove_all(&file);
+        }
+    }
+}
+
+/// Keep to `max_size`, deleting what is cheapest to replace first. Returns how
+/// much is left.
+fn shrink(store: &Store, config: &Config) -> Result<u64> {
+    let copies = by_usefulness(store.copies());
+    let sizes: Vec<_> = copies.iter().map(|copy| copy.size()).collect();
+    let projects = store.projects();
+    let sent: Vec<_> = projects.iter().map(|p| disk::usage(&p.blobs())).collect();
+    let git: Vec<_> = projects.iter().map(|p| disk::usage(&p.git())).collect();
+    let mut total = [&sizes, &sent, &git].into_iter().flatten().sum::<u64>();
+
+    for (project, size) in projects.iter().zip(sent) {
+        if total > config.max_size {
+            // If a run is about to use them, they can go after the next one. No
+            // copy has to go for them.
+            let _ = project.delete_sent(Duration::ZERO);
+            total -= size;
+        }
+    }
+    for (copy, size) in copies.iter().zip(sizes) {
+        if total > config.max_size && copy.delete_if_idle().unwrap_or(false) {
+            total -= size;
+        }
+    }
+    for (project, size) in projects.iter().zip(git) {
+        if total > config.max_size && project.delete_if_unused().unwrap_or(false) {
+            total -= size;
+        }
+    }
+    // It counts, but the limit is not for it: there is always one in use.
+    Ok(total + disk::usage(&store.root.join("bin")))
+}
+
+/// What is known about a shared directory is in files of this name.
+fn shared_name(shared: &Shared) -> String {
+    format!("shared-{}", shared.name.replace('/', "-"))
+}
+
+/// Delete what is known about shared directories that aren't in the settings any
+/// more, and what processes that were killed had half written.
+fn forget(store: &Store, config: &Config) {
+    let known: Vec<_> = config.shared.iter().map(shared_name).collect();
+    for dir in [store.root.clone(), store.root.join("notes")] {
+        for file in entries(&dir) {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            let shared = name.starts_with("shared-") && !known.iter().any(|k| *k == name);
+            // Only this process writes them now, and it isn't doing so.
+            if shared || name.ends_with(".tmp") {
+                let _ = fs::remove_file(&file);
+            }
+        }
+    }
+}
+
+/// Measure a directory that belongs to another tool, once a day because it can
+/// be large, and have that tool tidy up when it is over its limit. Returns its
+/// last known size.
+fn check_shared(store: &Store, shared: &Shared, env: &[(OsString, OsString)]) -> u64 {
+    let name = shared_name(shared);
+    let file = store.root.join(&name);
+    // New settings count at once.
+    let settings = format!("{:?} {} {:?}", shared.path, shared.max_size, shared.clean);
+    if !old(&file, DAY)
+        && let Ok(text) = fs::read_to_string(&file)
+        && let Some((size, rest)) = text.split_once(' ')
+        && rest == settings
+        && let Ok(size) = size.parse()
+    {
+        return size;
+    }
+    let mut size = disk::usage(&shared.path);
+    if size > shared.max_size && !shared.clean.is_empty() {
+        tidy(&shared.clean, env);
+        size = disk::usage(&shared.path);
+    }
+    let _ = write_atomic(&file, format!("{size} {settings}").as_bytes());
+    let warning = (size > shared.max_size).then(|| {
+        format!(
+            "`{}` on the worker takes {}, more than the {} allowed for it in worker.toml",
+            shared.path.display(),
+            Size(size),
+            Size(shared.max_size)
+        )
+    });
+    let _ = store.set_note(&name, warning.as_deref());
+    size
+}
+
+/// Run another tool's own command to tidy up. It isn't needed for anything, so
+/// that it is missing or fails doesn't matter. One that hangs would keep
+/// entrepot from ever tidying up again, so it is killed.
+fn tidy(command: &[impl AsRef<str>], env: &[(OsString, OsString)]) {
+    let child = Command::new(command[0].as_ref())
+        .args(command[1..].iter().map(AsRef::as_ref))
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+    let Ok(mut child) = child else {
+        return;
+    };
+    let start = Instant::now();
+    while matches!(child.try_wait(), Ok(None)) {
+        if start.elapsed() > PATIENCE {
+            // SAFETY: the group is the child's own, and it wasn't waited for, so
+            // no other process has its number.
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            let _ = child.wait();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn entries(dir: &Path) -> Vec<std::path::PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect()
 }
 
 fn old(path: &Path, limit: Duration) -> bool {

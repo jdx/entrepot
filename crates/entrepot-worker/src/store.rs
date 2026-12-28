@@ -5,11 +5,22 @@
 //! locks/                never deleted, so that a lock always means the same thing
 //! queue/                one ticket for each run that waits or runs
 //! trash/                what is being deleted
+//! notes/  told          what to tell whoever runs a command next, and when it was
+//! disk                  how full the disk was lately
+//! deleted               there are deleted copies that other tools don't know of
+//! shared-<name>         the size of a directory that belongs to another tool, and
+//!                       its settings then
 //! projects/<project>/
 //!     git/              Git objects, shared by the project's copies
 //!     blobs/            file contents that were sent
+//!     growth            how much disk space its runs add
 //!     <n>/              a copy: its worktree and what is known about it
 //! ```
+//!
+//! This layout is also the record of what there is: everything is made at a
+//! place that says what it is and which run or worktree it is for. The only
+//! thing outside is a run's temporary directory, whose name follows from the
+//! run's ticket, and the ticket is there first.
 //!
 //! A run holds a shared lock on its project and an exclusive one on its copy.
 //! Deleting takes an exclusive lock, and skips what is in use.
@@ -74,7 +85,7 @@ pub struct Store {
 
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
-        for dir in ["bin", "locks", "queue", "trash", "projects"] {
+        for dir in ["bin", "locks", "notes", "queue", "trash", "projects"] {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -88,6 +99,38 @@ impl Store {
 
     pub fn lock_path(&self, name: &str) -> PathBuf {
         self.root.join("locks").join(name)
+    }
+
+    /// Something to tell whoever runs a command next, or none any more.
+    pub fn set_note(&self, name: &str, text: Option<&str>) -> Result<()> {
+        let file = self.root.join("notes").join(name);
+        match text {
+            Some(text) => write_atomic(&file, text.as_bytes())?,
+            None if file.exists() => fs::remove_file(file)?,
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// What there is to tell, at most once an hour.
+    pub fn notes(&self) -> Vec<String> {
+        let told = self.root.join("told");
+        let notes: Vec<_> = names(&self.root.join("notes"))
+            .iter()
+            .filter_map(|name| fs::read_to_string(self.root.join("notes").join(name)).ok())
+            .collect();
+        let recently = modified(&told)
+            .is_some_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(3600));
+        if notes.is_empty() || recently {
+            return vec![];
+        }
+        let _ = fs::write(told, "");
+        notes
+    }
+
+    /// Exists when copies were deleted and other tools haven't been told yet.
+    pub fn deleted_marker(&self) -> PathBuf {
+        self.root.join("deleted")
     }
 
     pub fn projects(&self) -> Vec<ProjectDir> {
@@ -160,13 +203,17 @@ impl Store {
         }
     }
 
-    /// Delete idle copies, the least useful first, until enough space is free.
+    /// Delete what is cheapest to replace until enough space is free: files that
+    /// were sent, then idle copies, the least useful first.
     /// Returns whether it is.
     pub fn make_room(&self, wanted: u64) -> Result<bool> {
         if !disk::Space::of(&self.root)?.below(wanted) {
             return Ok(true);
         }
         self.empty_trash();
+        for project in self.projects() {
+            project.delete_sent(Duration::ZERO)?;
+        }
         for copy in by_usefulness(self.copies()) {
             if !disk::Space::of(&self.root)?.below(wanted) {
                 return Ok(true);
@@ -230,6 +277,30 @@ impl ProjectDir {
             return Ok(false);
         }
         self.store.discard(&self.dir)?;
+        Ok(true)
+    }
+
+    /// Held by a run from when it says which files it lacks until its copy has
+    /// them, which is much shorter than the run.
+    pub fn sent_lock_path(&self) -> PathBuf {
+        self.store.lock_path(&format!("{}.sent", self.id))
+    }
+
+    /// Delete files that were sent longer ago than this, unless a run is about to
+    /// use them. The copies have what they need, and what another one lacks is
+    /// sent again.
+    pub fn delete_sent(&self, age: Duration) -> Result<bool> {
+        let Some(_unused) = Lock::try_exclusive(&self.sent_lock_path())? else {
+            return Ok(false);
+        };
+        for name in names(&self.blobs()) {
+            let file = self.blobs().join(&name);
+            let sent = modified(&file).and_then(|t| t.elapsed().ok());
+            // One that isn't complete belongs to a process that was killed.
+            if name.ends_with(".tmp") || sent.unwrap_or_default() >= age {
+                fs::remove_file(file)?;
+            }
+        }
         Ok(true)
     }
 
@@ -462,6 +533,11 @@ impl Copy {
         self.last_used().elapsed().unwrap_or_default()
     }
 
+    /// Its size when it was last measured, unless it was used since.
+    pub fn known_size(&self) -> Option<u64> {
+        self.recorded_size(self.last_used())
+    }
+
     /// Its size when it was last measured, measuring it if it was used since.
     pub fn size(&self) -> u64 {
         // Before measuring: what a run changes meanwhile isn't in the result,
@@ -500,6 +576,8 @@ impl Copy {
         let Some(_lock) = self.try_lock()? else {
             return Ok(false);
         };
+        // Other tools may have made a note of it.
+        let _ = fs::write(self.store.deleted_marker(), "");
         self.store
             .discard(&self.dir)
             .wrap_err_with(|| format!("could not delete {}", self.dir.display()))?;
