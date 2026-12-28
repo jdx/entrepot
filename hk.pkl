@@ -1,0 +1,38 @@
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
+
+local linters = new Mapping<String, Step> {
+    ["cargo-fmt"] = Builtins.cargo_fmt
+    ["cargo-clippy"] = (Builtins.cargo_clippy) {
+        check = "cargo clippy --workspace --all-targets --quiet -- -D warnings"
+        fix = "cargo clippy --workspace --all-targets --quiet --fix --allow-dirty --allow-staged -- -D warnings"
+    }
+    ["pkl"] {
+        glob = "*.pkl"
+        check = "pkl eval --external-module-reader 'hk=hk read' {{files}} >/dev/null"
+    }
+    ["shellcheck"] = Builtins.shellcheck
+    ["shfmt"] = Builtins.shfmt
+    // lints GitHub Actions workflows (jdx/arbitre)
+    ["arbitre"] = Builtins.arbitre
+    ["newlines"] = Builtins.newlines
+    ["trailing-whitespace"] = Builtins.trailing_whitespace
+}
+
+hooks {
+    ["pre-commit"] {
+        fix = true
+        stash = "git"
+        steps = linters
+    }
+    ["pre-push"] {
+        steps = linters
+    }
+    ["fix"] {
+        fix = true
+        steps = linters
+    }
+    ["check"] {
+        steps = linters
+    }
+}

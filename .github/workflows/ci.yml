@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          min_version: 2026.12.0
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          backend: github
+          cache-generation: v1
+      - name: Install Rust components
+        run: rustup component add rustfmt clippy
+      - run: mise run lint
+        env:
+          ARBITRE_ONLINE: 1
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: mise run render:check
+      - run: mise run test
+
+  # One name for branch protection to require.
+  final:
+    if: ${{ always() && !cancelled() }}
+    permissions: {}
+    needs: [test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - env:
+          RESULT: ${{ needs.test.result }}
+        run: '[[ "$RESULT" == success ]]'

@@ -1,0 +1,16 @@
+[package]
+name = "entrepot"
+description = "Run commands on another machine as if they ran here"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+eyre.workspace = true
+usage-rs.workspace = true
