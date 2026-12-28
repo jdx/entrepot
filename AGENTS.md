@@ -32,3 +32,10 @@ Pull request titles must follow `<type>(<scope>): <description>`, since pull req
 
 - Use the lowest specificity that matters in `Cargo.toml`, such as `"1"`.
 - For a routine update that the requirement already allows, change only `Cargo.lock`.
+
+<!-- entire-agent:begin -->
+
+Read .entire/agent-guide.md for this repository's workflow, source inspection, and verification guidance.
+@.entire/agent-guide.md
+
+<!-- entire-agent:end -->
