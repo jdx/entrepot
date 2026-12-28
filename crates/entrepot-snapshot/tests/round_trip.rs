@@ -789,3 +789,187 @@ fn a_hook_with_its_own_index() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && text.contains("1 passed"), "{text}");
 }
+
+#[test]
+fn files_that_git_only_knows_about() {
+    // `git add -N`: listed in the index, but not staged.
+    let world = World::new();
+    world.write("both", "x");
+    world.write("empty", "");
+    world.commit("more");
+    world.sync();
+    let repo = world.repo();
+    world.write("dir/new", "new");
+    world.write("program", "new");
+    world.write("gone", "new");
+    fs::set_permissions(repo.join("program"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(repo.join("gone"), fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("a", repo.join("link")).unwrap();
+    git(&repo, &["rm", "-q", "--cached", "both"]);
+    git(
+        &repo,
+        &[
+            "add", "-N", "dir/new", "program", "gone", "link", "both", "a",
+        ],
+    );
+    world.write("staged-empty", "");
+    git(&repo, &["add", "staged-empty"]);
+    fs::remove_file(repo.join("gone")).unwrap();
+    assert!(git(&repo, &["status", "--porcelain"]).contains(" A program"));
+    world.sync();
+    assert_eq!(world.sync(), NOTHING);
+
+    // Staging them for real, or the other way around, is noticed too.
+    git(&repo, &["add", "program"]);
+    git(
+        &world.copy().tree(),
+        &["rm", "-q", "--cached", "staged-empty"],
+    );
+    git(&world.copy().tree(), &["add", "-N", "staged-empty"]);
+    world.sync();
+}
+
+#[test]
+fn files_assumed_to_be_unchanged() {
+    let world = World::new();
+    world.sync();
+    let flags = |dir: &Path| git(dir, &["ls-files", "-v"]);
+
+    // Left by a command: it would hide what differs.
+    git(
+        &world.copy().tree(),
+        &["update-index", "--assume-unchanged", "src/lib.rs"],
+    );
+    world.write("src/lib.rs", "changed");
+    world.sync();
+    assert_eq!(flags(&world.repo()), flags(&world.copy().tree()));
+
+    // Set in the worktree: the file is sent as it is, and Git stays quiet.
+    git(
+        &world.repo(),
+        &["update-index", "--assume-unchanged", "src/lib.rs"],
+    );
+    world.sync();
+    assert!(flags(&world.copy().tree()).contains("h src/lib.rs"));
+    assert_eq!(world.read_copy("src/lib.rs").as_deref(), Some("changed"));
+
+    git(
+        &world.repo(),
+        &["update-index", "--no-assume-unchanged", "src/lib.rs"],
+    );
+    world.sync();
+    assert_eq!(flags(&world.repo()), flags(&world.copy().tree()));
+}
+
+#[test]
+fn settings_of_the_other_account_do_not_count() {
+    let world = World::new();
+    world.write("new.txt", "x\n");
+    world.write("a", "changed\n");
+    world.sync();
+    let home = world.dir.path().join("home");
+    write(&home.join(".config/git/ignore"), "new.txt\n");
+    write(&home.join(".config/git/attributes"), "a -diff\n");
+    write(&home.join(".gitconfig"), "[core]\n\tfilemode = false\n");
+    fs::set_permissions(
+        world.copy().tree().join("src/lib.rs"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let as_there = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(world.copy().tree())
+            .args(args)
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(
+        as_there(&["status", "--porcelain"]),
+        " M a\n M src/lib.rs\n?? new.txt\n"
+    );
+    assert!(as_there(&["diff", "a"]).contains("+changed"));
+}
+
+#[test]
+fn links_inside_the_git_directory_are_not_written_through() {
+    let world = World::new();
+    world.sync();
+    let git_dir = world.copy().tree().join(".git");
+    let outside = world.dir.path().join("outside");
+    for link in [
+        "objects",
+        "objects/info",
+        "objects/info/alternates",
+        "objects/pack",
+        "objects/e6",
+        "index",
+        "info",
+        "refs",
+    ] {
+        let _ = fs::remove_dir_all(&outside);
+        let at = git_dir.join(link);
+        let is_file = link.ends_with("alternates") || link == "index";
+        if is_file {
+            write(&outside.join("target"), "precious");
+            fs::remove_file(&at).unwrap();
+            symlink(outside.join("target"), &at).unwrap();
+        } else {
+            write(&outside.join("target"), "precious");
+            let _ = fs::remove_dir_all(&at);
+            symlink(&outside, &at).unwrap();
+        }
+        // Gives the update something to write to the index.
+        world.write("b", link);
+        git(&world.repo(), &["add", "b"]);
+        world.sync();
+        let left: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["target"], "{link}");
+        assert_eq!(
+            fs::read_to_string(outside.join("target")).unwrap(),
+            "precious",
+            "{link}"
+        );
+    }
+}
+
+#[test]
+fn names_like_git_left_by_a_command_are_removed() {
+    let world = World::new();
+    world.sync();
+    let tree = world.copy().tree();
+    if tree.join(".GIT").exists() {
+        return; // The filesystem doesn't tell the two apart.
+    }
+    write(&tree.join(".GIT/deep/file"), "x");
+    write(&tree.join(".Git"), "x");
+    world.sync();
+    assert!(!tree.join(".GIT").exists() && !tree.join(".Git").exists());
+
+    // Also a repository, and one that is ignored.
+    git(&tree, &["init", "-q", "--bare", "other"]);
+    fs::create_dir(tree.join(".GIT")).unwrap();
+    fs::rename(tree.join("other"), tree.join(".GIT/.git")).unwrap();
+    write(&tree.join(".giT/x.log"), "x");
+    apply::hand_over(&world.copy()).unwrap();
+    world.sync();
+    assert!(!tree.join(".GIT").exists() && !tree.join(".giT/x.log").exists());
+}
+
+#[test]
+fn a_read_only_git_directory() {
+    let world = World::new();
+    world.sync();
+    let dir = world.copy().tree().join(".git");
+    for dir in [dir.join("objects"), dir] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    world.write("a", "changed");
+    world.sync();
+}

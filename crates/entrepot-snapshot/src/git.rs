@@ -5,7 +5,7 @@ use eyre::{Context as _, Result, bail, ensure};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::Write as _;
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
@@ -258,11 +258,7 @@ impl Repo {
         }
         // `git add -N` stages the empty file without storing it. Git knows that
         // object without being told.
-        let empty = [
-            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
-            "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
-        ];
-        objects.retain(|o| !empty.contains(&o.as_str()));
+        objects.retain(|o| EMPTY.iter().all(|(blob, _)| o != blob));
         Ok(objects)
     }
 
@@ -355,7 +351,63 @@ impl Repo {
     }
 }
 
-/// A line of `git ls-files -t --stage -z`: `<tag> <mode> <object> <stage>\t<path>`.
+/// The object names of the empty file and the empty directory, in both formats.
+const EMPTY: [(&str, &str); 2] = [
+    (
+        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    ),
+    (
+        "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
+        "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+    ),
+];
+
+/// The index as `git ls-files -v --stage -z` prints it, except that files added
+/// with `git add -N` get the tag `N`. Git lists those like staged empty files.
+pub(crate) fn index(git: impl Fn() -> Command) -> Result<Vec<u8>> {
+    let mut index = stdout(git().args(LIST_INDEX))?;
+    let empty = |e: &IndexEntry<'_>| {
+        EMPTY
+            .iter()
+            .find(|(blob, _)| e.stage == b"0" && e.object == blob.as_bytes())
+    };
+    let Some((_, tree)) = IndexEntry::all(&index).find_map(|e| empty(&e)) else {
+        return Ok(index);
+    };
+    // Compared with an empty directory, everything that is staged is new.
+    let staged = stdout(git().args([
+        "diff-index",
+        "--cached",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--ita-invisible-in-index",
+        tree,
+    ]))?;
+    let staged: HashSet<_> = split_nul(&staged).collect();
+    let mut at = 0;
+    let mut marks = Vec::new();
+    for line in index.split(|b| *b == 0) {
+        if let Some(entry) = IndexEntry::parse(line)
+            && empty(&entry).is_some()
+            && !staged.contains(entry.path)
+        {
+            match entry.tag {
+                b'H' => marks.push((at, b'N')),
+                b'h' => marks.push((at, b'n')),
+                _ => {}
+            }
+        }
+        at += line.len() + 1;
+    }
+    for (at, tag) in marks {
+        index[at] = tag;
+    }
+    Ok(index)
+}
+
+/// A line of [`index`]: `<tag> <mode> <object> <stage>\t<path>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IndexEntry<'a> {
     pub tag: u8,
@@ -388,12 +440,18 @@ impl<'a> IndexEntry<'a> {
 
     /// In a sparse checkout, a file that is left out of the worktree on purpose.
     pub fn is_sparse(&self) -> bool {
-        self.tag == b'S'
+        self.tag.eq_ignore_ascii_case(&b'S')
     }
 
-    pub fn as_path(&self) -> &'a Path {
-        Path::new(OsStr::from_bytes(self.path))
+    /// Added with `git add -N`: Git knows the file, but nothing is staged.
+    pub fn is_intent_to_add(&self) -> bool {
+        self.tag.eq_ignore_ascii_case(&b'N')
+    }
+
+    /// Git was told not to look for changes in this file.
+    pub fn is_assumed_unchanged(&self) -> bool {
+        self.tag.is_ascii_lowercase()
     }
 }
 
-pub(crate) const LIST_INDEX: [&str; 4] = ["ls-files", "-t", "--stage", "-z"];
+pub(crate) const LIST_INDEX: [&str; 4] = ["ls-files", "-v", "--stage", "-z"];

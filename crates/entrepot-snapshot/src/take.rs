@@ -120,7 +120,7 @@ struct Listing {
 impl Listing {
     fn read(repo: &Repo, options: &Options) -> Result<Self> {
         let mut listing = Self {
-            index: git::stdout(repo.git().args(git::LIST_INDEX))?,
+            index: git::index(|| repo.git())?,
             ..Self::default()
         };
         let untracked = git::stdout(repo.git().args(LIST_UNTRACKED))?;

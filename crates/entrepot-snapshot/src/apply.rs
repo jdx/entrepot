@@ -414,6 +414,10 @@ fn remove_extra(copy: &CopyDir, manifest: &Manifest, writer: &mut Writer<'_>) ->
     for _ in 0..100 {
         let mut again = false;
         for path in git::split_nul(&list(copy, &[])?) {
+            if remove_like_git(copy, path)? {
+                writer.applied.deleted += 1;
+                continue;
+            }
             if let Some(dir) = path.strip_suffix(b"/") {
                 let rel = RelPath::new(dir)?;
                 if manifest.has_below(dir) || manifest.get(dir).is_some() {
@@ -436,6 +440,17 @@ fn remove_extra(copy: &CopyDir, manifest: &Manifest, writer: &mut Writer<'_>) ->
     bail!("could not clear the repositories that a command left in the copy")
 }
 
+/// Delete what a command left under a name such as `.GIT`, if `path` is below
+/// that. No snapshot has such a path, because on some filesystems it is `.git`.
+fn remove_like_git(copy: &CopyDir, path: &[u8]) -> Result<bool> {
+    let first = path.split(|b| *b == b'/').next().unwrap_or_default();
+    let like_git = first != b".git" && first.eq_ignore_ascii_case(b".git");
+    if like_git {
+        remove_all(&copy.tree().join(OsStr::from_bytes(first)))?;
+    }
+    Ok(like_git)
+}
+
 /// Prepare a copy for another worktree of the same project: delete ignored
 /// files, except directories marked as caches, such as Cargo's `target`.
 ///
@@ -447,6 +462,9 @@ pub fn hand_over(copy: &CopyDir) -> Result<()> {
     }
     let ignored = list(copy, &["--ignored", "--directory"])?;
     for path in git::split_nul(&ignored) {
+        if remove_like_git(copy, path)? {
+            continue;
+        }
         let path = path.strip_suffix(b"/").unwrap_or(path);
         let full = copy.tree().join(RelPath::new(path)?.as_path());
         if !is_cache(&full) {
@@ -471,10 +489,25 @@ fn reset_git(root: &Path, git: &GitState, objects: &Path) -> Result<()> {
         remove_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+    // A link would lead the steps below, and Git, out of the copy.
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
-        if entry.file_name() != "index" && entry.file_name() != "objects" {
+        let kind = entry.file_type()?;
+        let keep = (entry.file_name() == "index" && kind.is_file())
+            || (entry.file_name() == "objects" && kind.is_dir());
+        if !keep {
             remove_all(&entry.path())?;
+        }
+    }
+    let own_objects = dir.join("objects");
+    if own_objects.is_dir() {
+        fs::set_permissions(&own_objects, fs::Permissions::from_mode(0o755))?;
+        for entry in fs::read_dir(&own_objects)? {
+            let entry = entry?;
+            if entry.file_name() == "info" || !entry.file_type()?.is_dir() {
+                remove_all(&entry.path())?;
+            }
         }
     }
     for sub in [
@@ -491,7 +524,12 @@ fn reset_git(root: &Path, git: &GitState, objects: &Path) -> Result<()> {
         "entrepot doesn't know Git's `{}` object format",
         git.object_format
     );
-    let mut config = String::from("[core]\n\tbare = false\n\tlogallrefupdates = true\n");
+    // All that the account's own settings could change is set here.
+    let mut config = String::from(
+        "[core]\n\tbare = false\n\tlogallrefupdates = true\n\
+         \texcludesFile = /dev/null\n\tattributesFile = /dev/null\n\
+         \tautocrlf = false\n\teol = native\n\tfilemode = true\n",
+    );
     if git.object_format == "sha1" {
         config += "\trepositoryformatversion = 0\n";
     } else {
@@ -548,7 +586,7 @@ fn reset_git(root: &Path, git: &GitState, objects: &Path) -> Result<()> {
 }
 
 fn reset_index(root: &Path, dir: &Path, wanted: &[u8]) -> Result<()> {
-    let mut current = git::stdout(git::plain(root).args(git::LIST_INDEX)).unwrap_or_else(|_| {
+    let mut current = git::index(|| git::plain(root)).unwrap_or_else(|_| {
         // Damaged by whatever ran here before.
         let _ = remove_all(&dir.join("index"));
         Vec::new()
@@ -563,8 +601,8 @@ fn reset_index(root: &Path, dir: &Path, wanted: &[u8]) -> Result<()> {
             remove_all(&dir.join("index"))?;
             current.clear();
         }
-        set_index(root, &current, wanted)?;
-        current = git::stdout(git::plain(root).args(git::LIST_INDEX))?;
+        set_index(root, dir, &current, wanted)?;
+        current = git::index(|| git::plain(root))?;
     }
     ensure!(
         same_index(&current, wanted),
@@ -575,7 +613,7 @@ fn reset_index(root: &Path, dir: &Path, wanted: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Compare all but the tags: they also say which files are missing.
+/// Compare all that matters. The tags can also say other things.
 fn same_index(a: &[u8], b: &[u8]) -> bool {
     let key = |e: IndexEntry<'_>| {
         (
@@ -583,13 +621,17 @@ fn same_index(a: &[u8], b: &[u8]) -> bool {
             e.object.to_vec(),
             e.stage.to_vec(),
             e.path.to_vec(),
-            e.is_sparse(),
+            (
+                e.is_sparse(),
+                e.is_intent_to_add(),
+                e.is_assumed_unchanged(),
+            ),
         )
     };
     IndexEntry::all(a).map(key).eq(IndexEntry::all(b).map(key))
 }
 
-fn set_index(root: &Path, current: &[u8], wanted: &[u8]) -> Result<()> {
+fn set_index(root: &Path, dir: &Path, current: &[u8], wanted: &[u8]) -> Result<()> {
     let old: HashSet<_> = git::split_nul(current).collect();
     let new: HashSet<_> = git::split_nul(wanted).collect();
     let mut input = Vec::new();
@@ -602,11 +644,18 @@ fn set_index(root: &Path, current: &[u8], wanted: &[u8]) -> Result<()> {
         input.extend(entry.path);
         input.push(0);
     }
-    let mut sparse = Vec::new();
+    let (mut sparse, mut assumed, mut intents) = (Vec::new(), Vec::new(), Vec::new());
     for entry in git::split_nul(wanted)
         .filter(|line| !old.contains(line))
         .filter_map(|line| IndexEntry::all(line).next())
     {
+        if entry.is_assumed_unchanged() {
+            assumed.extend([entry.path, b"\0"].concat());
+        }
+        if entry.is_intent_to_add() {
+            intents.push(entry);
+            continue;
+        }
         for part in [
             entry.mode,
             b" ",
@@ -620,19 +669,59 @@ fn set_index(root: &Path, current: &[u8], wanted: &[u8]) -> Result<()> {
             input.extend(part);
         }
         if entry.is_sparse() {
-            sparse.extend(entry.as_path().as_os_str().as_bytes());
-            sparse.push(0);
+            sparse.extend([entry.path, b"\0"].concat());
         }
     }
     git::feed(
         git::plain(root).args(["update-index", "-z", "--index-info"]),
         &input,
     )?;
-    if !sparse.is_empty() {
-        git::feed(
-            git::plain(root).args(["update-index", "-z", "--skip-worktree", "--stdin"]),
-            &sparse,
-        )?;
+    add_intents(root, dir, &intents)?;
+    for (flag, paths) in [("--skip-worktree", sparse), ("--assume-unchanged", assumed)] {
+        if !paths.is_empty() {
+            git::feed(
+                git::plain(root).args(["update-index", "-z", flag, "--stdin"]),
+                &paths,
+            )?;
+        }
     }
     Ok(())
+}
+
+/// Do what `git add -N` did in the worktree. Git takes the mode from a file,
+/// but the real one may be gone or changed, so this shows it stand-ins.
+fn add_intents(root: &Path, dir: &Path, entries: &[IndexEntry<'_>]) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    // In `.git`, where the next update removes it if this one is interrupted.
+    let stand_ins = dir.join("entrepot-stand-ins");
+    fs::create_dir(&stand_ins)?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = stand_ins.join(RelPath::new(entry.path)?.as_path());
+        fs::create_dir_all(path.parent().expect("it is below the directory"))?;
+        if entry.mode == b"120000" {
+            symlink("x", &path)?;
+        } else {
+            fs::write(&path, "")?;
+            let mode = if entry.mode == b"100755" {
+                0o755
+            } else {
+                0o644
+            };
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        }
+        paths.extend([entry.path, b"\0"].concat());
+    }
+    git::feed(
+        git::plain(root)
+            .env("GIT_DIR", dir)
+            .env("GIT_WORK_TREE", &stand_ins)
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .args(["-c", "core.filemode=true", "add", "-N", "-f"])
+            .args(["--pathspec-from-file=-", "--pathspec-file-nul"]),
+        &paths,
+    )?;
+    Ok(remove_all(&stand_ins)?)
 }

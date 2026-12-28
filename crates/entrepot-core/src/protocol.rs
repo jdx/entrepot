@@ -45,7 +45,8 @@ pub struct GitState {
     pub commit: Option<String>,
     /// Tags that can be reached from HEAD, as object and ref name.
     pub tags: Vec<(String, String)>,
-    /// `git ls-files -t --stage -z`: what is staged.
+    /// `git ls-files -v --stage -z`: what is staged. Files that were added with
+    /// `git add -N` have the tag `N`.
     pub index: Vec<u8>,
     /// Every object the worker must have, with everything it refers to.
     pub tips: Vec<String>,
