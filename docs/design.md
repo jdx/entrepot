@@ -32,7 +32,7 @@ Git decides *which* files belong to it. It doesn't provide the *content*: filter
 
 Left out and named as well: repositories inside the worktree that aren't submodules, sockets and other special files, and untracked links to absolute paths.
 
-**Git's view comes along.** The copy has HEAD, its history, the tags that can be reached from it and the same index. So `git describe --dirty`, `git status` and `git log` give the same answers. Not sent: other branches, remotes, hooks and personal settings. A remote's URL can contain a password.
+**Git's view comes along.** The copy has HEAD, its history, the tags that can be reached from it and the same index. So `git describe --dirty`, `git status` and `git log` give the same answers, except that repositories inside the worktree which were left out don't show up in `git status`. Not sent: other branches, remotes, hooks and personal settings. A remote's URL can contain a password.
 
 ## The copy
 
@@ -72,6 +72,8 @@ A command gets the worker account's basic variables, such as `HOME` and `PATH`, 
 
 If the project has a [mise](https://mise.jdx.dev) configuration and the worker has mise, tools are installed beforehand and the command runs under `mise exec`. Installing is a separate step, so that a failed download isn't reported as a failed command.
 
+System libraries aren't sent or installed. If a project needs one that the worker lacks, the build fails there and the message is the build's own, so set a worker up like the machines whose results it stands in for.
+
 ## Waiting
 
 A second run in the same worktree waits for the first, because both need the same copy. It keeps the snapshot from when it was started. Runs in other worktrees go on at the same time, up to `max_jobs`. They start in the order they arrived, and only while enough memory is available. entrepot says what a run is waiting for. It never skips the command.
@@ -96,7 +98,9 @@ Background processes that a command leaves behind don't delay its result. They m
 
 The command's exit code is passed through. If a signal ended it, the code is 128 plus the signal's number, as in a shell.
 
-**Exit code 125 with a message starting with `entrepot: error:` means that entrepot failed and the command has no result.** That includes a disk that fills up while a command runs. The command would fail with an error that looks like its own, so entrepot watches free space and reports this instead.
+**Exit code 125 with a message starting with `entrepot: error:` means that entrepot failed and the command has no result.** That includes a disk that fills up while a command runs. The command would fail with an error that looks like its own, so entrepot watches free space and reports this instead. It watches the disks that hold its own directory and the command's temporary directory, not others that a command may write to.
+
+A command can end with 125 too. entrepot then says so in the last line: `entrepot: the command itself ended with exit code 125`.
 
 A program that doesn't exist on the worker gives 127, and one that can't be executed 126.
 
@@ -104,9 +108,11 @@ A program that doesn't exist on the worker gives 127, and one that can't be exec
 
 After a run, when nobody is waiting for it, the worker deletes:
 
-1. copies unused for `max_idle_hours`, and files that were sent more than a day ago;
-2. copies until all of them fit in `max_size`;
+1. copies unused for `max_idle_hours`, files that were sent more than a day ago, and builds of entrepot not used for three days;
+2. copies until everything fits in `max_size`, including the Git objects and files that projects share;
 3. copies until `min_free` is free on the disk.
+
+Git objects aren't pruned one by one. A project's are deleted with everything else of it once it has no copies left: when it has been idle for `max_idle_hours`, or at once if space is needed.
 
 Copies whose worktree is gone go first, then those unused the longest. Copies in use are never deleted.
 

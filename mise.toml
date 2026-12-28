@@ -31,9 +31,8 @@ run = "hk fix --all"
 
 [tasks.render]
 description = "Regenerate the CLI specification and reference"
-depends = ["build"]
 run = [
-  "./target/debug/entrepot usage > entrepot.usage.kdl",
+  "cargo run --quiet --package entrepot -- usage > entrepot.usage.kdl",
   "usage generate markdown -f entrepot.usage.kdl --out-file docs/cli.md",
 ]
 
@@ -44,4 +43,6 @@ run = "git diff --exit-code -- entrepot.usage.kdl docs/cli.md"
 
 [tasks.ci]
 description = "Everything CI runs"
-depends = ["lint", "render:check", "test"]
+depends = ["lint", "test"]
+# Afterwards, since it writes files that the others read.
+run = [{ task = "render:check" }]
