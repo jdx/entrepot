@@ -56,17 +56,25 @@ pub fn run(store: &Store, config: &Config) -> Result<()> {
 
     let copies = by_usefulness(store.copies());
     let sizes: Vec<_> = copies.iter().map(|copy| copy.size()).collect();
-    let shared: u64 = store
+    let shared: Vec<_> = store
         .projects()
-        .iter()
-        .map(|p| disk::usage(&p.git()) + disk::usage(&p.blobs()))
-        .sum();
-    let mut total = shared + sizes.iter().sum::<u64>();
+        .into_iter()
+        .map(|p| (disk::usage(&p.git()) + disk::usage(&p.blobs()), p))
+        .collect();
+    let mut total = sizes.iter().sum::<u64>() + shared.iter().map(|(size, _)| size).sum::<u64>();
     for (copy, size) in copies.iter().zip(sizes) {
         if total <= config.max_size {
             break;
         }
         if copy.delete_if_idle()? {
+            total -= size;
+        }
+    }
+    for (size, project) in shared {
+        if total <= config.max_size {
+            break;
+        }
+        if project.delete_if_unused()? {
             total -= size;
         }
     }

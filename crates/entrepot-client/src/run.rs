@@ -142,6 +142,10 @@ fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Atte
     if code != 0 && code < 128 && !options.quiet {
         left_out.tell();
     }
+    if code == FAILED {
+        // Even when quiet: nothing else tells it from a failure of entrepot.
+        eprintln!("entrepot: the command itself ended with exit code {FAILED}");
+    }
     Ok(Attempt::Done(code))
 }
 

@@ -127,6 +127,17 @@ fn a_missing_program_is_the_commands_failure() {
 }
 
 #[test]
+fn a_command_that_ends_with_125_is_told_apart() {
+    let result = World::new().sh("echo 'entrepot: error: not really' >&2; exit 125");
+    assert_eq!(result.code, 125);
+    let last = result.stderr.lines().last();
+    assert_eq!(
+        last,
+        Some("entrepot: the command itself ended with exit code 125")
+    );
+}
+
+#[test]
 fn failures_of_entrepot_have_their_own_code_and_words() {
     let world = World::new();
     let fails = |flags: &[&str], expected: &str| {

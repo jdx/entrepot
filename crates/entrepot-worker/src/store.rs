@@ -159,6 +159,13 @@ impl Store {
             copy.delete_if_idle()?;
             self.empty_trash();
         }
+        for project in self.projects() {
+            if !disk::Space::of(&self.root)?.below(wanted) {
+                return Ok(true);
+            }
+            project.delete_if_unused()?;
+            self.empty_trash();
+        }
         Ok(!disk::Space::of(&self.root)?.below(wanted))
     }
 }
@@ -196,6 +203,18 @@ impl ProjectDir {
 
     pub fn blobs(&self) -> PathBuf {
         self.dir.join("blobs")
+    }
+
+    /// Delete what the copies shared, once there are none and no run needs it.
+    pub fn delete_if_unused(&self) -> Result<bool> {
+        let Some(_unused) = Lock::try_exclusive(&self.lock_path())? else {
+            return Ok(false);
+        };
+        if !self.copies().is_empty() {
+            return Ok(false);
+        }
+        self.store.discard(&self.dir)?;
+        Ok(true)
     }
 
     fn copy(&self, n: u32) -> Copy {

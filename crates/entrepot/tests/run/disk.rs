@@ -48,6 +48,33 @@ fn copies_beyond_the_limit_are_deleted_oldest_first() {
     assert_eq!(gone, 1);
 }
 
+#[test]
+fn what_a_project_leaves_behind_counts_too() {
+    let world = World::new();
+    // Its history alone is beyond the limit.
+    let noise: Vec<u8> = (0..400_000_u32)
+        .flat_map(|n| scramble(n).to_le_bytes())
+        .collect();
+    std::fs::write(world.repo().join("noise"), noise).unwrap();
+    world.git(&["add", "-A"]);
+    world.git(&["commit", "-qm", "noise"]);
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_size = '1MiB'\n");
+    assert_eq!(world.sh("true").code, 0);
+    let projects = world.root().join("projects");
+    eventually("nothing is left", || {
+        !busy(&world) && std::fs::read_dir(&projects).unwrap().count() == 0
+    });
+    // And it can start again from nothing.
+    assert_eq!(world.sh("git log -1 --format=%s").stdout, "noise\n");
+}
+
+/// Bytes that don't compress.
+fn scramble(n: u32) -> u64 {
+    let x = (u64::from(n) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^ (x >> 27)
+}
+
 /// Whether a run is still tidying up.
 fn busy(world: &World) -> bool {
     let root = world.root().display().to_string();
