@@ -399,7 +399,8 @@ fn nothing_stays_in_the_temporary_directory() {
     let world = World::new();
     let result = world.sh("echo x >$TMPDIR/file; mkdir -p $TMPDIR/a/b; echo $TMPDIR");
     let dir = std::path::PathBuf::from(result.stdout.trim_end());
-    assert!(dir.is_absolute() && dir != std::env::temp_dir());
+    // Beside those of other programs: what a sandbox allows depends on the place.
+    assert_eq!(dir.parent(), Some(&*std::env::temp_dir()));
     eventually("it is deleted", || !dir.exists());
 }
 

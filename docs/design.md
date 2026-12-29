@@ -65,7 +65,7 @@ projects/<project>/
 
 There is no daemon and nothing to install. One process serves one connection. Processes coordinate through file locks, which the kernel releases however a process ends.
 
-Commands get a temporary directory of their own, `/tmp/entrepot-<id>`, which is deleted afterwards. On macOS it is in `/private/tmp`, because the path of a Unix socket has to be short, and there is a file `entrepot-<id>.processes` beside it.
+Commands get a temporary directory of their own, `/tmp/entrepot-<id>`, which is deleted afterwards. On macOS it is `e-<id>` in the account's own temporary directory, with a file `e-<id>.processes` beside it. It isn't in `/private/tmp`, because sandboxes often let every program use that, so a test of one could give another result than it does without entrepot. The name is short because the path of a Unix socket has to be.
 
 ## The environment
 

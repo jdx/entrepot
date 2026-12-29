@@ -123,13 +123,41 @@ pub struct Memory {
 #[cfg(target_os = "macos")]
 pub fn memory() -> Option<Memory> {
     let total = crate::process::sysctl::<u64>(c"hw.memsize")?;
-    // What `memory_pressure` prints, in percent.
-    let level = crate::process::sysctl::<libc::c_int>(c"kern.memorystatus_level")?;
-    let level = u64::try_from(level).ok()?.min(100);
+    // SAFETY: an all-zero value of this plain C struct is valid.
+    let mut pages: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    #[allow(deprecated)] // only moved to another crate
+    // SAFETY: `pages` is writable for `count` numbers. The port of the machine is
+    // the same each time, so there is nothing to give back.
+    let result = unsafe {
+        libc::host_statistics64(
+            libc::mach_host_self(),
+            libc::HOST_VM_INFO64,
+            (&raw mut pages).cast(),
+            &raw mut count,
+        )
+    };
+    if result != libc::KERN_SUCCESS {
+        return None;
+    }
+    // SAFETY: no memory is involved.
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
     Some(Memory {
         total,
-        available: total / 100 * level,
+        available: (available_pages(&pages) * page).min(total),
     })
+}
+
+/// Pages that are free, or a copy of what is on the disk, or of no use to their
+/// owner. What programs use counts as taken even if they haven't touched it for
+/// a while. `kern.memorystatus_level` takes that for available.
+#[cfg(target_os = "macos")]
+fn available_pages(pages: &libc::vm_statistics64) -> u64 {
+    // The free ones include those read ahead from the disk, which are counted
+    // again as copies.
+    u64::from(pages.free_count.saturating_sub(pages.speculative_count))
+        + u64::from(pages.external_page_count)
+        + u64::from(pages.purgeable_count)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -155,5 +183,23 @@ mod tests {
         let memory = memory().unwrap();
         assert!(memory.total > GIB / 4, "{memory:?}");
         assert!(memory.available > 0 && memory.available <= memory.total);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn memory_that_programs_use_is_not_available() {
+        // SAFETY: an all-zero value of this plain C struct is valid.
+        let mut pages: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+        pages.free_count = 100;
+        pages.speculative_count = 30;
+        pages.external_page_count = 50;
+        pages.purgeable_count = 7;
+        assert_eq!(available_pages(&pages), 127);
+        pages.active_count = 1000;
+        pages.inactive_count = 1000;
+        pages.wire_count = 1000;
+        pages.internal_page_count = 1950;
+        pages.compressor_page_count = 1000;
+        assert_eq!(available_pages(&pages), 127);
     }
 }

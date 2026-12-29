@@ -66,17 +66,18 @@ fn cannot_start(error: &io::Error) -> Option<i32> {
     }
 }
 
-/// A directory for the command's temporary files. It has a short path because
-/// Unix sockets are often made in it, and their paths are limited to 107 bytes,
-/// or 103 on macOS.
+/// A directory for the command's temporary files. It is in the usual place, since
+/// what is allowed can depend on the place: sandboxes on macOS often let every
+/// program use `/private/tmp`. Its path is short because Unix sockets are often
+/// made in it, and their paths are limited to 107 bytes, or 103 on macOS, where
+/// the usual place takes 49 of them.
 pub fn temp_dir(id: &str) -> PathBuf {
-    let dir = if cfg!(target_os = "macos") {
-        // The usual one has a name of 49 bytes, and `/tmp` is a link.
-        PathBuf::from("/private/tmp")
+    let name = if cfg!(target_os = "macos") {
+        "e"
     } else {
-        std::env::temp_dir()
+        "entrepot"
     };
-    dir.join(format!("entrepot-{id}"))
+    std::env::temp_dir().join(format!("{name}-{id}"))
 }
 
 impl Job<'_> {

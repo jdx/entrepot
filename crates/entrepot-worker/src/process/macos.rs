@@ -11,7 +11,7 @@ use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -79,11 +79,18 @@ fn boot() -> Option<String> {
 }
 
 fn read_record(path: &Path) -> Option<HashSet<u64>> {
-    let options = File::options()
+    let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path);
-    let text = io::read_to_string(options.ok()?).ok()?;
+        .open(path)
+        .ok()?;
+    // Everybody can create files in that directory, and this names processes to
+    // kill.
+    // SAFETY: no memory is involved.
+    if file.metadata().ok()?.uid() != unsafe { libc::geteuid() } {
+        return None;
+    }
+    let text = io::read_to_string(file).ok()?;
     let mut lines = text.lines();
     (lines.next()? == boot()?).then(|| {
         lines
