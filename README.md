@@ -1,9 +1,11 @@
 # entrepot
 
-Run commands on another machine as if they ran here.
+> [!CAUTION]
+> ## This is a personal project. It isn't meant for others to use yet.
+>
+> Nothing is released, and anything may change or break without notice.
 
-> [!WARNING]
-> entrepot is experimental. Nothing is released yet, and everything may change.
+Run commands on another machine as if they ran here.
 
 ```sh
 entrepot run -- cargo test
