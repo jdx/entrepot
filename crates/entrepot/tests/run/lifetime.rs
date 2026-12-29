@@ -9,6 +9,7 @@ use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// A number of seconds that no other test uses, to recognise a `sleep` by.
@@ -46,7 +47,7 @@ const SOON: Duration = Duration::from_secs(20);
 /// and with a parent that is gone.
 fn hiding(sleep: &str) -> String {
     format!(
-        "sleep {sleep} & env -i setsid sleep {sleep} & (setsid sh -c 'sleep {sleep} & sleep {sleep}' &)
+        "sleep {sleep} & env -i PATH=$PATH setsid sleep {sleep} & (setsid sh -c 'sleep {sleep} & sleep {sleep}' &)
          echo ready; sleep {sleep}"
     )
 }
@@ -63,6 +64,20 @@ fn an_interrupt_ends_the_command() {
         assert_eq!(finish(child).code, 128 + number);
         eventually("all processes end", || world.alive(&sleep).is_empty());
     }
+}
+
+/// Linux has nothing to find these by.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_a_killed_worker_left_is_ended_even_when_it_hides() {
+    let world = World::new();
+    let sleep = unique();
+    let child = world.start_ready(&hiding(&sleep));
+    eventually("all processes run", || world.alive(&sleep).len() >= 5);
+    signal(server(&world), libc::SIGKILL);
+    assert_eq!(finish(child).code, 125);
+    assert_eq!(world.sh("echo fine").stdout, "fine\n");
+    eventually("all processes end", || world.alive(&sleep).is_empty());
 }
 
 #[test]
@@ -159,7 +174,18 @@ fn start_blocked(world: &World, before: &str) -> std::process::Child {
     child
 }
 
+/// Whether as much is in the pipe that this is the reading end of as fits into
+/// the smallest one. macOS doesn't tell how large it is.
+#[cfg(target_os = "macos")]
+fn is_full(pipe: &std::process::ChildStdout) -> bool {
+    let mut unread: libc::c_int = 0;
+    // SAFETY: `unread` is writable for the call.
+    let result = unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &raw mut unread) };
+    result == 0 && unread >= 16 * 1024
+}
+
 /// Whether nothing more fits into the pipe that this is the reading end of.
+#[cfg(not(target_os = "macos"))]
 fn is_full(pipe: &std::process::ChildStdout) -> bool {
     // Only a writing end can tell, and this opens another one.
     let writer = fs::OpenOptions::new()
@@ -287,13 +313,12 @@ fn what_is_stopped_is_killed_even_when_it_cannot_be_recognized_any_more() {
     assert_eq!(finish(child).code, 125);
     assert_eq!(world.sh("echo fine").stdout, "fine\n");
     let left = world.alive(&word);
-    let state = |pid: &i32| {
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        stat.rsplit(") ")
-            .next()
-            .and_then(|rest| rest.chars().next())
+    let stopped = |pid: &&i32| {
+        let mut ps = Command::new("ps");
+        let out = ps.args(["-o", "stat=", "-p", &pid.to_string()]).output();
+        out.unwrap().stdout.trim_ascii_start().starts_with(b"T")
     };
-    let stopped = left.iter().filter(|pid| state(pid) == Some('T')).count();
+    let stopped = left.iter().filter(stopped).count();
     // Those that it never saw with a marker can't be found.
     for pid in left {
         signal(pid as u32, libc::SIGKILL);
@@ -374,7 +399,14 @@ fn nothing_stays_in_the_temporary_directory() {
     let world = World::new();
     let result = world.sh("echo x >$TMPDIR/file; mkdir -p $TMPDIR/a/b; echo $TMPDIR");
     let dir = std::path::PathBuf::from(result.stdout.trim_end());
-    assert!(dir.is_absolute() && dir != std::env::temp_dir());
+    // Beside those of other programs: what a sandbox allows depends on the place.
+    // The worker doesn't get this test's TMPDIR.
+    let usual = if cfg!(target_os = "macos") {
+        world.sh("getconf DARWIN_USER_TEMP_DIR").stdout
+    } else {
+        "/tmp".into()
+    };
+    assert_eq!(dir.parent(), Some(std::path::Path::new(usual.trim_end())));
     eventually("it is deleted", || !dir.exists());
 }
 
@@ -640,7 +672,7 @@ fn keep_changing(world: &mut World, rest: &str) {
     fs::remove_dir_all(&done).unwrap();
     world.write("repo/file", "0\n");
     let text = format!(
-        "#!/bin/sh\necho >>\"$0.count\"; n=$(wc -l <\"$0.count\")\n\
+        "#!/bin/sh\necho >>\"$0.count\"; n=$(grep -c '' \"$0.count\")\n\
          until ls '{done}' 2>/dev/null | grep -qv tmp; do sleep 0.02; done\n\
          rm -r '{done}'; echo \"$n\" >'{file}'\n{rest}\nexec \"$@\"\n",
         done = done.display(),

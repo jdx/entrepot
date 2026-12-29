@@ -4,6 +4,7 @@
 use crate::config::{Config, Shared};
 use crate::disk::{self, Space};
 use crate::job;
+use crate::process;
 use crate::queue::{self, Ticket};
 use crate::store::{Lock, ProjectDir, Store, by_usefulness, modified};
 use crate::unexplained;
@@ -242,7 +243,7 @@ fn tidy(store: &Store, command: &[impl AsRef<str>], env: &[(OsString, OsString)]
         .args(command[1..].iter().map(AsRef::as_ref))
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
-        .env(job::MARKER, &id)
+        .env(process::MARKER, &id)
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -255,9 +256,13 @@ fn tidy(store: &Store, command: &[impl AsRef<str>], env: &[(OsString, OsString)]
             _ => Ok(()),
         });
     }
+    process::watch(&id);
     let mut child = match child.spawn() {
         Ok(child) => child,
-        Err(e) => return e.kind() == io::ErrorKind::NotFound,
+        Err(e) => {
+            process::forget(&id);
+            return e.kind() == io::ErrorKind::NotFound;
+        }
     };
     let start = Instant::now();
     let done = loop {
@@ -271,7 +276,7 @@ fn tidy(store: &Store, command: &[impl AsRef<str>], env: &[(OsString, OsString)]
     };
     // Also what it left in the background.
     job::clear(&id);
-    if !job::processes(&id).is_empty() {
+    if !process::processes(&id).is_empty() {
         // The kernel can't end it now, as when a disk is broken. Waiting could
         // take forever. The ticket stays, so that the next run tries again.
         std::mem::forget(ticket);

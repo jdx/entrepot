@@ -146,6 +146,9 @@ fn many_runs_leave_only_what_is_meant_to_stay() {
     assert!(temporary.lines().count() > RUNS as usize / 3);
     for dir in temporary.lines() {
         assert!(!Path::new(dir).exists(), "{dir}");
+        // What only macOS has.
+        let record = Path::new(dir).with_extension("processes");
+        assert!(!record.exists(), "{}", record.display());
     }
     let expected = [".cache", ".config", "tmpdirs"].map(str::to_owned);
     assert_eq!(names(&home), expected.into());

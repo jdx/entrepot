@@ -730,7 +730,8 @@ mod tests {
         let (_dir, project) = project();
         let copy = choose(&project, "a", &["a"]).copy;
         // Together they are longer than any path that can be looked at.
-        let deep: PathBuf = std::iter::repeat_n("d".repeat(200), 15).collect();
+        let parts = libc::PATH_MAX as usize / 200 * 3 / 4;
+        let deep: PathBuf = std::iter::repeat_n("d".repeat(200), parts).collect();
         for name in ["a", "b"] {
             fs::create_dir_all(copy.dir.join(name).join(&deep)).unwrap();
         }

@@ -5,6 +5,7 @@ use crate::disk::Space;
 use crate::growth::{self, Growth};
 use crate::job::{self, Job, Outcome};
 use crate::link::{DataReader, Incoming, Link, Stop, next};
+use crate::process;
 use crate::queue::{Ticket, Turn};
 use crate::store::{Copy, Lock, Origin, ProjectDir, Store};
 use crate::{disk, housekeeping};
@@ -45,7 +46,7 @@ pub fn serve(root: &Path) -> Result<()> {
     // happened before now is older than the list.
     let began = SystemTime::now();
     output.write_all(MAGIC)?;
-    job::adopt_orphans();
+    process::adopt_orphans();
     let (link, rx) = Link::start(input, output);
     let result = Server::new(root, &link, &rx, began).and_then(|server| server.serve());
     if let Err(error) = result {
@@ -226,7 +227,7 @@ impl<'a> Server<'a> {
             job::clear(&ticket.job);
         }
         let stopped = self.link.is_stopped();
-        let leftovers = !job::processes(&ticket.job).is_empty();
+        let leftovers = !process::processes(&ticket.job).is_empty();
         let mut lock = Some(chosen.lock);
         if !leftovers {
             let _ = copy.touch();
@@ -243,7 +244,7 @@ impl<'a> Server<'a> {
             while !(gone || stopped)
                 && start.elapsed() < LEFTOVERS
                 && !copy.is_wanted()
-                && !job::processes(&ticket.job).is_empty()
+                && !process::processes(&ticket.job).is_empty()
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
