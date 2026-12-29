@@ -2,7 +2,7 @@
 //! reserved, and a limit while it runs.
 
 use crate::config::Config;
-use crate::disk::{Contents, Measured, Walk};
+use crate::disk::{Contents, Incomplete, Measured, Walk};
 use crate::queue::Ticket;
 use crate::store::{Copy, ProjectDir};
 use entrepot_core::size::Size;
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const PAUSE: Duration = if cfg!(debug_assertions) {
     Duration::from_millis(100)
@@ -84,6 +84,9 @@ pub struct Growth<'a> {
     /// The size at the start, once it is known. 0 for a new copy, so that all of
     /// it counts.
     before: Option<u64>,
+    /// Set if `before` is too small. What it lacks must not look new when the
+    /// command moves it to where it can be seen.
+    incomplete: Option<Arc<Incomplete>>,
     most: u64,
     next: Instant,
     measuring: Option<Measuring>,
@@ -106,6 +109,7 @@ impl<'a> Growth<'a> {
             reserved,
             limit: config.max_run_size,
             before: new.then_some(0),
+            incomplete: None,
             most: 0,
             next: Instant::now() + PAUSE,
             measuring: None,
@@ -122,12 +126,17 @@ impl<'a> Growth<'a> {
         if self.before.is_some() {
             return Ok(());
         }
+        let begin = SystemTime::now();
         let measuring = Measuring::start(self.dirs.clone(), Walk::opening());
         loop {
             match measuring.result.recv_timeout(Duration::from_millis(50)) {
                 Ok(measured) => {
                     self.before = Some(measured.bytes);
                     self.contents = measured.contents;
+                    let counted = measured.counted;
+                    self.incomplete = measured
+                        .partial
+                        .then(|| Arc::new(Incomplete { begin, counted }));
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     check()?;
@@ -143,7 +152,8 @@ impl<'a> Growth<'a> {
     pub fn check(&mut self) -> Option<String> {
         let Some(measuring) = &self.measuring else {
             if Instant::now() >= self.next {
-                let walk = Walk::knowing(std::mem::take(&mut self.contents));
+                let mut walk = Walk::knowing(std::mem::take(&mut self.contents));
+                walk.earlier = self.incomplete.clone();
                 self.measuring = Some(Measuring::start(self.dirs.clone(), walk));
             }
             return None;
@@ -186,7 +196,9 @@ impl<'a> Growth<'a> {
     /// Remember for next time what the run added. Older runs count for less and
     /// less.
     pub fn finish(mut self, project: &ProjectDir, copy: &Copy) {
-        self.add(copy.size());
+        if self.incomplete.is_none() {
+            self.add(copy.size());
+        }
         let earlier = earlier(project).unwrap_or(0);
         let most = self.most.max(earlier - earlier / 20);
         let _ = write_atomic(&project.dir.join("growth"), most.to_string().as_bytes());

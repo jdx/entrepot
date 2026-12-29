@@ -164,8 +164,10 @@ fn shrink(store: &Store, config: &Config) -> Result<u64> {
 
 /// What is known about a shared directory is in files of this name.
 fn shared_name(shared: &Shared) -> String {
+    // Different names must stay different.
+    let name = shared.name.replace('%', "%25").replace('/', "%2F");
     // A name that ends in `.tmp` would look like a file that is being written.
-    format!("shared-{}.dir", shared.name.replace('/', "-"))
+    format!("shared-{name}.dir")
 }
 
 /// Delete what is known about shared directories that aren't in the settings any
@@ -354,6 +356,29 @@ mod tests {
         let left = shrink(&store, &config(u64::MAX, u64::MAX)).unwrap();
         assert!(!project.dir.join("1").exists());
         assert!(left < 100 * KIB, "{left}");
+    }
+
+    #[test]
+    fn shared_directories_with_similar_names_are_told_apart() {
+        let (dir, store, _project) = project();
+        let mut config = config(u64::MAX, 0);
+        let limits = [("a-b", 0), ("a/b", u64::MAX), ("a%2Fb", 0), ("a%b", 0)];
+        for (name, max_size) in limits {
+            config.shared.push(Shared {
+                name: name.into(),
+                path: dir.path().to_owned(),
+                max_size,
+                clean: vec![],
+            });
+        }
+        for shared in &config.shared {
+            check_shared(&store, shared, &[]);
+        }
+        forget(&store, &config);
+        assert_eq!(store.notes().len(), 3);
+        for shared in &config.shared {
+            assert!(store.root.join(shared_name(shared)).exists());
+        }
     }
 
     #[test]

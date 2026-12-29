@@ -465,8 +465,11 @@ pub fn kill_all(id: &str) {
             std::thread::sleep(Duration::from_millis(1));
             continue;
         }
-        for pid in told.keys() {
-            send(*pid, libc::SIGKILL);
+        for (pid, started) in &told {
+            // Its number may have gone to another process meanwhile.
+            if stat(*pid).is_some_and(|now| now.started == *started) {
+                send(*pid, libc::SIGKILL);
+            }
         }
         std::thread::sleep(Duration::from_millis(10));
     }

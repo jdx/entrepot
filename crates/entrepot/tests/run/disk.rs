@@ -332,6 +332,49 @@ fn a_wrong_guess_of_the_space_needed_does_not_stop_a_run() {
 }
 
 #[test]
+fn what_could_not_be_measured_before_a_run_does_not_count_as_added() {
+    // Too deep for a path from the top. Directories of another user, which would
+    // do as well, need root.
+    let down = "top=$PWD; mkdir -p deep.ignored; cd deep.ignored; \
+                for i in $(seq 24); do n=$(printf %0200d $i); mkdir -p $n; cd -P $n; done";
+    let cases = [
+        ("mv a $top/a.ignored; mv b $top/b.ignored; sleep 2", false),
+        ("head -c 25M /dev/zero >$top/c.ignored; sleep 20", true),
+        (
+            "mv a $top/a.ignored; head -c 25M /dev/zero >$top/c.ignored; sleep 20",
+            true,
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (script, stopped) in cases {
+            scope.spawn(move || {
+                let world = World::new();
+                world.worker_config(
+                    "min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'",
+                );
+                for file in ["a", "b"] {
+                    let result = world.sh(&format!("{down}; head -c 15M /dev/zero >{file}"));
+                    assert_eq!(result.code, 0, "{}", result.stderr);
+                    eventually("it settles", || !busy(&world));
+                }
+                let result = world.sh(&format!("{down}; ls; {script}; echo done"));
+                let expected = if stopped {
+                    (125, "a\nb\n")
+                } else {
+                    (0, "a\nb\ndone\n")
+                };
+                assert_eq!(
+                    (result.code, &*result.stdout),
+                    expected,
+                    "{script}: {}",
+                    result.stderr
+                );
+            });
+        }
+    });
+}
+
+#[test]
 fn directories_of_other_tools_are_watched() {
     let world = World::new();
     world.worker_config(

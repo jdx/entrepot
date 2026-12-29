@@ -9,6 +9,7 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Space {
@@ -75,6 +76,24 @@ pub struct Measured {
     pub partial: bool,
     /// Only if the [`Walk`] remembers it.
     pub contents: Contents,
+    /// All that counted, likewise.
+    pub counted: HashSet<Id>,
+}
+
+/// An earlier measurement that could not look everywhere.
+#[derive(Debug)]
+pub struct Incomplete {
+    pub begin: SystemTime,
+    pub counted: HashSet<Id>,
+}
+
+impl Incomplete {
+    /// Whether this was there already, where that measurement couldn't see it.
+    fn missed(&self, id: Id, meta: &fs::Metadata) -> bool {
+        // The clock of the filesystem is a few milliseconds behind.
+        let old = |created| created + Duration::from_millis(20) < self.begin;
+        !self.counted.contains(&id) && meta.created().is_ok_and(old)
+    }
 }
 
 /// What a directory takes on disk. With `open`, directories that a command
@@ -93,6 +112,8 @@ pub struct Walk {
     open: bool,
     /// What closed directories contained, if it is to be remembered.
     known: Option<Contents>,
+    /// What this one missed counts nothing now either.
+    pub earlier: Option<Arc<Incomplete>>,
     /// Ends it early. What was opened is closed again.
     pub stop: Arc<AtomicBool>,
     /// What has counted. Without `known`, only what could be found again: files
@@ -131,6 +152,9 @@ impl Walk {
         for dir in std::mem::take(&mut self.closed) {
             self.add_known(dir);
         }
+        if self.known.is_some() {
+            self.measured.counted = self.counted;
+        }
         self.measured
     }
 
@@ -150,7 +174,12 @@ impl Walk {
             }
         };
         let id = (meta.dev(), meta.ino());
-        let size = meta.blocks() * 512;
+        let missed = |earlier: &Arc<Incomplete>| earlier.missed(id, &meta);
+        let size = if self.earlier.as_ref().is_some_and(missed) {
+            0
+        } else {
+            meta.blocks() * 512
+        };
         let found = Ok(Some((id, size)));
         let again = self.known.is_some() || (!meta.is_dir() && meta.nlink() > 1);
         if again && !self.counted.insert(id) {
