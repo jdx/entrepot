@@ -377,17 +377,69 @@ struct Shared {
 }
 
 /// Wait until nobody can write to `pipe` any more, whether or not everything in
-/// it has been read.
-fn wait_until_closed(pipe: &OwnedFd) {
+/// it has been read. False if that can't be found out.
+#[cfg(not(target_os = "macos"))]
+fn wait_until_closed(pipe: &OwnedFd) -> bool {
     let mut poll = libc::pollfd {
         fd: pipe.as_raw_fd(),
         events: 0,
         revents: 0,
     };
-    // SAFETY: `poll` is one valid entry.
-    while unsafe { libc::poll(&mut poll, 1, -1) } < 0
-        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-    {}
+    loop {
+        // SAFETY: `poll` is one valid entry.
+        if unsafe { libc::poll(&mut poll, 1, -1) } >= 0 {
+            return true;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+/// Wait until nobody can write to `pipe` any more, whether or not everything in
+/// it has been read. False if that can't be found out. Here `poll` doesn't tell
+/// while there is something to read.
+#[cfg(target_os = "macos")]
+fn wait_until_closed(pipe: &OwnedFd) -> bool {
+    // SAFETY: no memory is involved, and the result is checked.
+    let queue = match unsafe { libc::kqueue() } {
+        -1 => return false,
+        // SAFETY: it was just opened, and nothing else has it.
+        fd => unsafe { OwnedFd::from_raw_fd(fd) },
+    };
+    // SAFETY: an all-zero `kevent` is a valid value of that plain C struct.
+    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+    event.ident = pipe.as_raw_fd() as usize;
+    event.filter = libc::EVFILT_READ;
+    // Tell once for each change, not again and again for what is still unread.
+    event.flags = libc::EV_ADD | libc::EV_CLEAR;
+    let mut changes = 1;
+    loop {
+        let change = event;
+        // SAFETY: `change` and `event` are one valid entry each, and there is
+        // no timeout.
+        let count = unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                &raw const change,
+                changes,
+                &raw mut event,
+                1,
+                std::ptr::null(),
+            )
+        };
+        if count > 0 {
+            if event.flags & libc::EV_ERROR != 0 {
+                return false;
+            }
+            if event.flags & libc::EV_EOF != 0 {
+                return true;
+            }
+            changes = 0;
+        } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
 }
 
 struct Session<'a> {
@@ -418,8 +470,9 @@ impl<'a> Session<'a> {
         if let Ok(pipe) = connection.stdout.get_ref().as_fd().try_clone_to_owned() {
             let watch = Arc::clone(&shared);
             std::thread::spawn(move || {
-                wait_until_closed(&pipe);
-                *watch.closed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                if wait_until_closed(&pipe) {
+                    *watch.closed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                }
             });
         }
         let beat = Arc::clone(&shared);

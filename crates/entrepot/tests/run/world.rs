@@ -1,7 +1,7 @@
 use entrepot_core::protocol::SILENCE;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
@@ -54,6 +54,13 @@ impl World {
         }
         let ssh = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run/ssh.sh");
         symlink(ssh, path("bin/ssh")).unwrap();
+        if cfg!(target_os = "macos") {
+            // Linux has a program for this.
+            let setsid = "#!/usr/bin/perl\nuse POSIX;\nPOSIX::setsid() or die;\nexec { $ARGV[0] } @ARGV;\nexit 127;\n";
+            world.write("setsid/setsid", setsid);
+            let executable = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(path("setsid/setsid"), executable).unwrap();
+        }
         world.write("home/.config/entrepot/config.toml", "worker = 'oak'\n");
         // Whatever machine runs the tests, it can have little of anything.
         world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_jobs = 4\n");
@@ -118,6 +125,7 @@ impl World {
         let mut command = Command::new(env!("CARGO_BIN_EXE_entrepot"));
         let path = std::env::var("PATH").unwrap();
         let bin = self.dir.path().join("bin");
+        let tools = self.dir.path().join("setsid").display().to_string();
         // The toolchain itself: rustup's proxies need the real home.
         let cargo = std::env::var_os("CARGO").map(PathBuf::from).unwrap();
         command
@@ -125,13 +133,16 @@ impl World {
             .current_dir(self.repo())
             .env_clear()
             .env("HOME", self.dir.path().join("home"))
-            .env("PATH", format!("{}:{path}", bin.display()))
+            .env("PATH", format!("{}:{path}:{tools}", bin.display()))
             .env("XDG_RUNTIME_DIR", self.runtime.path())
             .env("WRAPPER", &self.wrapper)
             .env("WORKER_HOME", self.dir.path().join("worker"))
             .env(
                 "WORKER_PATH",
-                format!("{}:/usr/bin:/bin", cargo.parent().unwrap().display()),
+                format!(
+                    "{}:/usr/bin:/bin:{tools}",
+                    cargo.parent().unwrap().display()
+                ),
             )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -225,18 +236,24 @@ pub fn wait_ready(child: &mut Child) {
 /// The processes on the worker that serve this world.
 pub fn servers(world: &World) -> Vec<i32> {
     let root = world.root().display().to_string();
-    processes(|c| c.contains(&root) && c.contains("worker\0--root"))
+    processes(|c| c.contains(&root) && c.contains("worker --root"))
 }
 
+/// Processes by their command line, with spaces between the arguments.
 pub fn processes(matches: impl Fn(&str) -> bool) -> Vec<i32> {
+    let out = Command::new("ps")
+        .args(["-axww", "-o", "pid=,stat=,command="])
+        .output()
+        .unwrap();
     let mut found = Vec::new();
-    for entry in fs::read_dir("/proc").unwrap().flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some((pid, rest)) = line.trim_start().split_once(' ') else {
             continue;
         };
-        let cmdline = fs::read(entry.path().join("cmdline")).unwrap_or_default();
-        if matches(&String::from_utf8_lossy(&cmdline)) {
-            found.push(pid);
+        let (state, command) = rest.trim_start().split_once(' ').unwrap_or_default();
+        // One that has ended and that nobody has collected.
+        if !state.starts_with('Z') && matches(command) {
+            found.push(pid.parse().unwrap());
         }
     }
     found

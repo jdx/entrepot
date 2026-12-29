@@ -246,7 +246,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("in")).unwrap();
         assert!(same(dir.path(), &dir.path().join("in")));
-        assert!(!same(dir.path(), Path::new("/proc")));
+        assert!(!same(dir.path(), Path::new("/dev")));
         assert!(!same(dir.path(), &dir.path().join("missing")));
     }
 

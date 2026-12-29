@@ -1,10 +1,10 @@
 //! Running one command, and making sure that nothing of it outlives the run.
 
 use crate::link::{Link, Stop};
+use crate::process::{self, MARKER, kill_all};
 use entrepot_core::protocol::{CHUNK, Exit, Stream};
 use entrepot_snapshot::remove_all;
 use jdx_err::Result;
-use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write as _};
@@ -16,8 +16,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-/// In the environment of everything a run starts, to find it again.
-pub const MARKER: &str = "ENTREPOT_JOB";
 /// How long a command gets to clean up after it was asked to stop.
 const GRACE: Duration = Duration::from_secs(5);
 /// How long to go on reading output that background processes hold open.
@@ -68,20 +66,18 @@ fn cannot_start(error: &io::Error) -> Option<i32> {
     }
 }
 
-/// A directory for the command's temporary files. It has a short path because
-/// Unix sockets are often made in it, and their paths are limited to 107 bytes.
+/// A directory for the command's temporary files. It is in the usual place, since
+/// what is allowed can depend on the place: sandboxes on macOS often let every
+/// program use `/private/tmp`. Its path is short because Unix sockets are often
+/// made in it, and their paths are limited to 107 bytes, or 103 on macOS, where
+/// the usual place takes 49 of them.
 pub fn temp_dir(id: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("entrepot-{id}"))
-}
-
-/// Become the parent of processes whose own parent ends, so that [`processes`]
-/// finds them.
-pub fn adopt_orphans() {
-    #[cfg(target_os = "linux")]
-    // SAFETY: this only sets a flag of the current process.
-    unsafe {
-        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
-    }
+    let name = if cfg!(target_os = "macos") {
+        "e"
+    } else {
+        "entrepot"
+    };
+    std::env::temp_dir().join(format!("{name}-{id}"))
 }
 
 impl Job<'_> {
@@ -122,6 +118,7 @@ impl Job<'_> {
 
     /// Run a preparatory command and return its output, however it ends.
     pub fn capture(&self, link: &Link) -> Result<(bool, String)> {
+        process::watch(self.id);
         let mut child = self.command().spawn()?;
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
@@ -158,6 +155,7 @@ impl Job<'_> {
         link: &Arc<Link>,
         guard: &mut dyn FnMut() -> Result<Option<String>>,
     ) -> Result<Outcome> {
+        process::watch(self.id);
         let mut child = match self.command().spawn() {
             Ok(child) => child,
             Err(e) => {
@@ -334,149 +332,9 @@ fn waiting_in(pipe: &fs::File) -> usize {
     usize::try_from(bytes).unwrap_or(0)
 }
 
-/// Every process of a run: those with its marker, those in their sessions, and
-/// all descendants, since programs may clear the environment.
-pub fn processes(id: &str) -> Vec<libc::pid_t> {
-    let own = std::process::id() as libc::pid_t;
-    let marker = format!("{MARKER}={id}");
-    let mut parents = HashMap::new();
-    let mut sessions = HashMap::new();
-    let mut found = HashSet::new();
-    let entries = fs::read_dir("/proc").into_iter().flatten().flatten();
-    let mut pids: Vec<libc::pid_t> = entries
-        .filter_map(|e| e.file_name().to_str()?.parse().ok())
-        .collect();
-    // The newest first. They may end, and start others, before all have been
-    // looked at.
-    pids.sort_unstable_by(|a, b| b.cmp(a));
-    for pid in pids {
-        let Some(stat) = stat(pid) else {
-            continue;
-        };
-        if stat.dead() || pid == own {
-            continue;
-        }
-        parents.insert(pid, stat.parent);
-        sessions.insert(pid, stat.session);
-        let environ = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-        if environ.split(|b| *b == 0).any(|v| v == marker.as_bytes()) {
-            found.insert(pid);
-        }
-    }
-    let marked: HashSet<_> = found.iter().filter_map(|pid| sessions.get(pid)).collect();
-    let in_sessions: Vec<_> = sessions
-        .iter()
-        .filter(|(_, session)| marked.contains(session))
-        .map(|(pid, _)| *pid)
-        .collect();
-    found.extend(in_sessions);
-    loop {
-        let more: Vec<_> = parents
-            .iter()
-            .filter(|(pid, parent)| {
-                !found.contains(pid) && (**parent == own || found.contains(parent))
-            })
-            .map(|(pid, _)| *pid)
-            .collect();
-        if more.is_empty() {
-            return found.into_iter().collect();
-        }
-        found.extend(more);
-    }
-}
-
-/// From `/proc/<pid>/stat`.
-struct ProcessStat {
-    state: char,
-    parent: libc::pid_t,
-    session: libc::pid_t,
-    /// With the number, this tells a process from a later one that has the same
-    /// number.
-    started: u64,
-}
-
-impl ProcessStat {
-    /// Whether it runs none of its own code any more, after a `SIGSTOP`.
-    fn halted(&self) -> bool {
-        // `D` waits in the kernel, and stops before it gets back out of it.
-        matches!(self.state, 'T' | 't' | 'D') || self.dead()
-    }
-
-    fn dead(&self) -> bool {
-        matches!(self.state, 'Z' | 'X')
-    }
-}
-
-fn stat(pid: libc::pid_t) -> Option<ProcessStat> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The name before it is in parentheses and can contain anything.
-    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
-    Some(ProcessStat {
-        state: fields.next()?.chars().next()?,
-        parent: fields.next()?.parse().ok()?,
-        session: fields.nth(1)?.parse().ok()?,
-        started: fields.nth(15)?.parse().ok()?,
-    })
-}
-
-/// Kill all of a run's processes, including any they start meanwhile. Gives up
-/// on one that the kernel can't end, such as one waiting for a broken disk.
-pub fn kill_all(id: &str) {
-    // SAFETY: no memory is involved.
-    let send = |pid, signal| unsafe { libc::kill(pid, signal) };
-    let start = Instant::now();
-    // Those that were told to stop, with their start. One of them can have
-    // started another program since it was found, so that nothing tells any more
-    // that it belongs to the run.
-    let mut told = HashMap::new();
-    let (mut any, mut empty) = (false, 0);
-    while start.elapsed() < Duration::from_secs(5) {
-        // Stop all of them first. Else a shell whose program is killed before it
-        // would go on with the next line of its script.
-        let mut running = false;
-        let found = processes(id);
-        for &pid in &found {
-            if let Some(stat) = stat(pid)
-                && told.insert(pid, stat.started) != Some(stat.started)
-            {
-                send(pid, libc::SIGSTOP);
-                running = true;
-            }
-        }
-        told.retain(|pid, started| {
-            let now = stat(*pid).filter(|now| now.started == *started && !now.dead());
-            running |= now.as_ref().is_some_and(|now| !now.halted());
-            now.is_some()
-        });
-        if told.is_empty() && found.is_empty() {
-            // One look can miss a process that is just starting another program,
-            // or that ended after it had started the next one. So where there
-            // were some, it takes several.
-            empty += 1;
-            if !any || empty == 4 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-            continue;
-        }
-        (any, empty) = (true, 0);
-        if running && start.elapsed() < Duration::from_secs(1) {
-            // It takes a moment, and they may have started others before that.
-            std::thread::sleep(Duration::from_millis(1));
-            continue;
-        }
-        for (pid, started) in &told {
-            // Its number may have gone to another process meanwhile.
-            if stat(*pid).is_some_and(|now| now.started == *started) {
-                send(*pid, libc::SIGKILL);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 /// Remove what is left of a run.
 pub fn clear(id: &str) {
     kill_all(id);
+    process::forget(id);
     let _ = remove_all(&temp_dir(id));
 }
