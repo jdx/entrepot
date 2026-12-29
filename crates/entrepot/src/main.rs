@@ -1,6 +1,6 @@
 //! Run commands on another machine as if they ran here.
 
-use entrepot_client::{FAILED, RunOptions, config};
+use entrepot_client::{FAILED, RunOptions, config, say};
 use jdx_err::{PanicHook, Renderer, Report, Result};
 use std::ffi::OsString;
 use std::io;
@@ -120,13 +120,15 @@ fn main() -> ExitCode {
         Ok(args) => match dispatch(args.command) {
             Ok(0) => Ok(()),
             Ok(code) => Err(Report::exit(code)),
-            Err(err) if err.is_broken_pipe() || err.is_cancelled() => {
-                Err(Report::msg(format!("{err:#}")).exit_code(FAILED))
+            Err(err) => {
+                say(&renderer.render(&err));
+                Err(Report::exit(FAILED))
             }
-            Err(err) => Err(err.exit_code(FAILED)),
         },
         Err(message) => {
-            Err(Report::msg(message.trim_start_matches("error: ").trim_end()).exit_code(FAILED))
+            let err = Report::msg(message.trim_start_matches("error: ").trim_end());
+            say(&renderer.render(&err));
+            Err(Report::exit(FAILED))
         }
     };
     renderer.handle_exit(result)
