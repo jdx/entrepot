@@ -13,7 +13,7 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 pub struct Connection {
@@ -128,13 +128,20 @@ impl Patience {
                     Some(since) if since.elapsed() <= STARTUP => {}
                     // The main thread is stuck, so end it all here.
                     Some(_) => {
-                        say(&format!(
+                        let message = format!(
                             "entrepot: error: worker `{worker}` did not get ready, so the command has no result{}",
                             errors.tail()
-                        ));
+                        );
                         // SAFETY: no memory is involved. Nobody has waited for
                         // it yet, so no other process has its number.
                         unsafe { libc::kill(ssh, libc::SIGKILL) };
+                        // Writing it takes forever if nobody reads.
+                        let (said, wait) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            say(&message);
+                            let _ = said.send(());
+                        });
+                        let _ = wait.recv_timeout(Duration::from_secs(1));
                         std::process::exit(FAILED);
                     }
                 }

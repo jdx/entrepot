@@ -10,7 +10,7 @@
 //! edit was made there would otherwise look newer than the edit.
 
 use crate::git::{self, IndexEntry};
-use crate::tree::{self, Stat, lstat, remove_all};
+use crate::tree::{self, Stat, lstat, remove_all, remove_unless_own};
 use entrepot_core::protocol::GitState;
 use entrepot_core::{Entry, Hash, Kind, Manifest, RelPath, write_atomic};
 use eyre::{Context as _, Result, bail, ensure};
@@ -205,7 +205,8 @@ pub fn finished(copy: &CopyDir) -> Result<()> {
 }
 
 fn load_state(copy: &CopyDir) -> State {
-    fs::read(copy.state())
+    remove_unless_own(&copy.state())
+        .and_then(|()| fs::read(copy.state()))
         .ok()
         .and_then(|bytes| postcard::from_bytes::<State>(&bytes).ok())
         .filter(|state| state.version == STATE_VERSION)
@@ -456,6 +457,8 @@ fn remove_unless_file(full: &Path, meta: &fs::Metadata) -> io::Result<()> {
 /// Create the empty repository for [`list`], with the snapshot's ignore rules.
 fn prepare_scan(copy: &CopyDir, excludes: &[u8]) -> Result<()> {
     let scan = copy.scan();
+    // A command can have put links in it.
+    remove_all(&scan)?;
     for dir in ["objects", "refs", "info"] {
         fs::create_dir_all(scan.join(dir))?;
     }
@@ -526,6 +529,20 @@ fn remove_like_git(copy: &CopyDir, path: &[u8]) -> Result<bool> {
     Ok(like_git)
 }
 
+/// Whether the repository of [`prepare_scan`] is there, without links.
+fn has_scan(copy: &CopyDir) -> Result<bool> {
+    let scan = copy.scan();
+    if !usable_dir(&scan)? || !usable_dir(&scan.join("info"))? {
+        return Ok(false);
+    }
+    for file in ["HEAD", "config", "info/exclude"] {
+        if !lstat(&scan.join(file))?.is_some_and(|meta| meta.is_file()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Undo what a command did to the directories above the worktree, before
 /// anything else is done to the copy. Through a link there, everything would
 /// happen outside the copy.
@@ -549,7 +566,7 @@ pub fn prepare(copy: &CopyDir) -> Result<()> {
 /// ignored files belong to the worktree that made them.
 pub fn hand_over(copy: &CopyDir) -> Result<()> {
     prepare(copy)?;
-    if !copy.scan().is_dir() || !usable_dir(&copy.tree())? {
+    if !has_scan(copy)? || !usable_dir(&copy.tree())? {
         return remove_all(&copy.tree()).wrap_err("could not clear the copy");
     }
     let ignored = list(copy, &["--ignored", "--directory"])?;

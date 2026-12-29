@@ -1,10 +1,11 @@
 //! Commands end when they should, whatever happens to either side.
 
 use crate::world::{World, eventually, finish, processes, read_until, signal};
-use entrepot_core::protocol::{FromWorker, SILENCE, STARTUP, Sender};
+use entrepot_core::protocol::{FromWorker, MAGIC, SILENCE, STARTUP, Sender};
 use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
@@ -450,21 +451,36 @@ fn an_interrupt_while_the_history_is_sent_is_not_a_failure() {
     assert!(!result.stderr.contains("error"), "{}", result.stderr);
 }
 
+/// Runs on the worker in place of the command it gets: changes a file each time
+/// the snapshot is done, so that the run starts over. Then it does `rest`, where
+/// `$n` counts the attempts.
+fn keep_changing(world: &mut World, rest: &str) {
+    // What was there before must not look like the end of the snapshot, and the
+    // worker must not have the file already.
+    world.sh("true");
+    let done = world.dir.path().join("home/.cache/entrepot/worktrees");
+    fs::remove_dir_all(&done).unwrap();
+    world.write("repo/file", "0\n");
+    let text = format!(
+        "#!/bin/sh\necho >>\"$0.count\"; n=$(wc -l <\"$0.count\")\n\
+         until ls '{done}' 2>/dev/null | grep -qv tmp; do sleep 0.02; done\n\
+         rm -r '{done}'; echo \"$n\" >'{file}'\n{rest}\nexec \"$@\"\n",
+        done = done.display(),
+        file = world.repo().join("file").display(),
+    );
+    world.wrapper = script(world, "changing", &text);
+}
+
 #[test]
 fn an_interrupt_ends_all_attempts() {
     let mut world = World::new();
-    // The file changes after the snapshot, so that the run starts over.
-    world.wrapper = script(
-        &world,
-        "slow-start",
-        &format!(
-            "#!/bin/sh\nif [ -e \"$0.again\" ]; then\n>\"$0.now\"; sleep 1.5\nelse\n>\"$0.again\"; sleep 2; echo changed >'{}'\nfi\nexec \"$@\"\n",
-            world.repo().join("file").display()
-        ),
+    keep_changing(
+        &mut world,
+        "if [ \"$n\" -eq 2 ]; then >\"$0.now\"; sleep 1.5; fi",
     );
     let child = world.start("echo never");
     eventually("the second attempt", || {
-        world.dir.path().join("slow-start.now").exists()
+        world.dir.path().join("changing.now").exists()
     });
     signal(child.id(), libc::SIGINT);
     let result = finish(child);
@@ -474,6 +490,58 @@ fn an_interrupt_ends_all_attempts() {
         "{}",
         result.stderr
     );
+}
+
+#[test]
+fn an_interrupt_in_the_last_attempt_is_not_a_failure() {
+    let mut world = World::new();
+    // What the worker says about the fifth request arrives late.
+    let rest = format!(
+        "if [ \"$n\" -eq 5 ]; then\n\
+         tee \"$0.sent\" | \"$@\" | {{ head -c {}; until [ -e \"$0.go\" ]; do sleep 0.02; done; cat; }}\n\
+         exit\nfi",
+        MAGIC.len()
+    );
+    keep_changing(&mut world, &rest);
+    let marker = unique();
+    let child = world.start(&format!("echo {marker}"));
+    eventually("the last request is sent", || {
+        let sent = fs::read(world.dir.path().join("changing.sent")).unwrap_or_default();
+        String::from_utf8_lossy(&sent).contains(&marker)
+    });
+    // Until it has asked for the file.
+    std::thread::sleep(Duration::from_millis(500));
+    signal(child.id(), libc::SIGINT);
+    std::thread::sleep(Duration::from_millis(200));
+    world.write("changing.go", "");
+    let result = finish(child);
+    assert_eq!(result.code, 130, "{}", result.stderr);
+}
+
+#[test]
+fn a_worker_that_never_gets_ready_ends_the_run_even_if_nobody_reads() {
+    let mut world = World::new();
+    world.wrapper = script(&world, "stuck", "#!/bin/sh\nexec sleep 120\n");
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    // SAFETY: the pipe is open and stays so.
+    unsafe {
+        let flags = libc::fcntl(writer.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+    while writer.write(&[0; 1024]).is_ok() {}
+    while writer.write(&[0]).is_ok() {}
+    let mut command = world.entrepot(&["run", "--", "true"]);
+    let mut child = command.stderr(writer).spawn().unwrap();
+    let begin = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if begin.elapsed() > STARTUP + Duration::from_secs(10) {
+            child.kill().unwrap();
+            panic!("still running");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(child.wait().unwrap().code(), Some(125));
+    drop(reader);
 }
 
 #[test]

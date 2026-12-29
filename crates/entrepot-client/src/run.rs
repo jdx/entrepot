@@ -46,16 +46,17 @@ pub fn run(worker: &Worker, options: &RunOptions) -> Result<i32> {
     ensure!(!options.command.is_empty(), "there is no command to run");
     let dir = std::env::current_dir().wrap_err("could not find the current directory")?;
     for attempt in 1.. {
-        match attempt_run(worker, options, &dir)? {
+        let path = match attempt_run(worker, options, &dir)? {
             Attempt::Done(code) => return Ok(code),
-            Attempt::Changed(path) if attempt == ATTEMPTS => {
-                bail!("`{path}` keeps changing while the worktree is being sent")
-            }
-            Attempt::Changed(_) => {}
-        }
+            Attempt::Changed(path) => path,
+        };
         if let Some(code) = interrupted() {
             return Ok(code);
         }
+        ensure!(
+            attempt < ATTEMPTS,
+            "`{path}` keeps changing while the worktree is being sent"
+        );
     }
     unreachable!()
 }

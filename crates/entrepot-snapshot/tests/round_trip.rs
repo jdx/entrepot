@@ -1454,6 +1454,58 @@ fn a_link_in_place_of_the_copy_is_not_written_through() {
 }
 
 #[test]
+fn files_of_the_copy_that_a_command_replaced_are_made_again() {
+    let world = World::new();
+    world.write(".gitignore", "*.ignored\n");
+    world.sync();
+    let dir = world.copy().dir;
+    let outside = world.dir.path().join("outside");
+    let files = ["HEAD", "config", "info/exclude", "state"];
+    for file in files {
+        write(&outside.join(file), "theirs");
+    }
+    let unchanged = |what: &str| {
+        for file in files {
+            let text = fs::read_to_string(outside.join(file)).unwrap();
+            assert_eq!(text, "theirs", "{what}: {file}");
+        }
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 4, "{what}");
+    };
+    let whole = || symlink(&outside, dir.join("scan.git")).unwrap();
+    let parts = || {
+        fs::create_dir_all(dir.join("scan.git/info")).unwrap();
+        for file in &files[..3] {
+            symlink(outside.join(file), dir.join("scan.git").join(file)).unwrap();
+        }
+    };
+    let replace: [(&str, &dyn Fn()); 2] = [("whole", &whole), ("parts", &parts)];
+    for (what, replace) in replace {
+        for hand_over in [false, true] {
+            remove_all(&dir.join("scan.git")).unwrap();
+            replace();
+            fs::remove_file(dir.join("state")).unwrap();
+            symlink(outside.join("state"), dir.join("state")).unwrap();
+            write(&world.copy().tree().join("b.ignored"), "from before");
+            apply::finished(&world.copy()).unwrap();
+            if hand_over {
+                apply::hand_over(&world.copy()).unwrap();
+                assert_eq!(world.read_copy("b.ignored"), None, "{what}");
+            }
+            world.write("a", &format!("{what} {hand_over}"));
+            world.apply(&world.take());
+            assert_eq!(world.read_copy("a"), Some(format!("{what} {hand_over}")));
+            unchanged(what);
+        }
+    }
+    // Reading it would wait forever.
+    fs::remove_file(dir.join("state")).unwrap();
+    let made = Command::new("mkfifo").arg(dir.join("state")).status();
+    assert!(made.unwrap().success());
+    apply::finished(&world.copy()).unwrap();
+    world.apply(&world.take());
+}
+
+#[test]
 fn git_storage_appears_complete() {
     let world = World::new();
     let state = world.take().git;

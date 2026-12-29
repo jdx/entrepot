@@ -17,7 +17,7 @@
 use crate::disk;
 use entrepot_core::protocol::Project;
 use entrepot_core::write_atomic;
-use entrepot_snapshot::{CopyDir, remove_all, usable_dir};
+use entrepot_snapshot::{CopyDir, remove_all, remove_unless_own, usable_dir};
 use eyre::{Context as _, Result, ensure};
 use std::fs::{self, File, TryLockError};
 use std::io;
@@ -388,14 +388,19 @@ impl Copy {
     }
 
     /// Where something is noted about the copy. All use of the notes goes
-    /// through here: a command can put a link in place of the copy, and what
-    /// that points to isn't entrepot's.
+    /// through here: a command can put a link in place of the copy or of a
+    /// note, and what that points to isn't entrepot's.
     fn note(&self, name: &str) -> io::Result<PathBuf> {
-        if self.usable() {
-            Ok(self.dir.join(name))
-        } else {
-            Err(io::ErrorKind::NotADirectory.into())
+        if !self.usable() {
+            return Err(io::ErrorKind::NotADirectory.into());
         }
+        let file = self.dir.join(name);
+        remove_unless_own(&file)?;
+        Ok(file)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.note(name).is_ok_and(|file| file.exists())
     }
 
     pub fn read(&self, name: &str) -> Option<String> {
@@ -424,12 +429,12 @@ impl Copy {
 
     /// Whether it still has everything of the worktree that had it before.
     fn is_inherited(&self) -> bool {
-        self.read("inherited").is_some()
+        self.has("inherited")
     }
 
     /// Whether another run waits for it.
     pub fn is_wanted(&self) -> bool {
-        self.read("wanted").is_some()
+        self.has("wanted")
     }
 
     /// Only what the new worktree may have is left.
@@ -651,6 +656,47 @@ mod tests {
         choose(&project, "b", &["a", "b"]);
         assert!(!fs::symlink_metadata(&link).is_ok_and(|meta| meta.is_symlink()));
         assert_eq!(count(), before);
+    }
+
+    #[test]
+    fn notes_that_a_command_replaced_are_not_used() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let (dir, project) = project();
+        let theirs = dir.path().join("theirs");
+        fs::write(&theirs, "theirs").unwrap();
+        let long_ago = SystemTime::now() - Duration::from_secs(1000);
+        let file = File::options().write(true).open(&theirs).unwrap();
+        file.set_modified(long_ago).unwrap();
+        let replace: [&dyn Fn(&Path); 4] = [
+            &|at| std::os::unix::fs::symlink(&theirs, at).unwrap(),
+            &|at| fs::hard_link(&theirs, at).unwrap(),
+            &|at| fs::create_dir_all(at.join("in")).unwrap(),
+            // Reading it would wait forever.
+            &|at| {
+                let name = std::ffi::CString::new(at.as_os_str().as_bytes()).unwrap();
+                // SAFETY: it is a string that ends with a zero byte.
+                assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            },
+        ];
+        for replace in replace {
+            let copy = choose(&project, "a", &["a"]).copy;
+            for name in ["owner", "used", "wanted", "inherited", "size", "tools"] {
+                let at = copy.dir.join(name);
+                let _ = fs::remove_file(&at);
+                replace(&at);
+            }
+            // What the end of a run does, and then the next one.
+            assert!(!copy.is_wanted());
+            copy.touch().unwrap();
+            copy.size();
+            assert_eq!(copy.read("tools"), None);
+            copy.write("tools", "x").unwrap();
+            let again = choose(&project, "a", &["a"]);
+            assert_eq!(again.copy.owner().as_deref(), Some("a"));
+            again.copy.handed_over().unwrap();
+            assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
+            assert_eq!(modified(&theirs), Some(long_ago));
+        }
     }
 
     #[test]

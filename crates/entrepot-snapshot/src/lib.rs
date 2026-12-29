@@ -10,4 +10,4 @@ mod tree;
 pub use apply::{Applied, BadContent, CopyDir, apply, usable_dir};
 pub use objects::Objects;
 pub use take::{Options, Snapshot, Unstable, take};
-pub use tree::remove_all;
+pub use tree::{remove_all, remove_unless_own};
