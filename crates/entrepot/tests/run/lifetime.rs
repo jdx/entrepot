@@ -20,6 +20,24 @@ fn unique() -> String {
     format!("60.{}{n:02}", std::process::id())
 }
 
+/// A process that is stopped until this is dropped, also when the test fails.
+struct Stopped(u32);
+
+impl Stopped {
+    fn new(pid: u32) -> Self {
+        signal(pid, libc::SIGSTOP);
+        Self(pid)
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        // It may be gone, and a panic here would hide the first one.
+        // SAFETY: no memory is involved.
+        unsafe { libc::kill(self.0 as i32, libc::SIGCONT) };
+    }
+}
+
 /// Much less than what would go on otherwise, and much more than it takes, since
 /// machines that run tests can be slow for a while.
 const SOON: Duration = Duration::from_secs(20);
@@ -125,7 +143,7 @@ fn a_worker_that_goes_silent_is_reported() {
     let sleep = unique();
     let child = world.start_ready(&hiding(&sleep));
     let server = server(&world);
-    signal(server, libc::SIGSTOP);
+    let stopped = Stopped::new(server);
     let result = finish(child);
     assert_eq!(result.code, 125);
     assert!(
@@ -133,7 +151,7 @@ fn a_worker_that_goes_silent_is_reported() {
         "{}",
         result.stderr
     );
-    signal(server, libc::SIGCONT);
+    drop(stopped);
     eventually("all processes end", || world.alive(&sleep).is_empty());
 }
 
@@ -527,12 +545,12 @@ fn an_interrupt_in_the_last_attempt_is_not_a_failure() {
     });
     // So that it can't answer the interrupt first.
     let server = server(&world);
-    signal(server, libc::SIGSTOP);
+    let stopped = Stopped::new(server);
     signal(child.id(), libc::SIGINT);
     std::thread::sleep(Duration::from_millis(200));
     world.write("changing.go", "");
     let result = finish(child);
-    signal(server, libc::SIGCONT);
+    drop(stopped);
     assert_eq!(result.code, 130, "{}", result.stderr);
 }
 

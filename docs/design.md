@@ -92,6 +92,8 @@ Commands run at a lower priority than other work on the machine.
 | The worker's process is killed | The run here fails with 125. The next run ends what is left of it |
 | The output's reader goes away, as with `\| head` | The command's pipe is closed too |
 
+Before the command is sent, there is nothing to pass a signal to, and it just ends `entrepot`. Git may be listing files here at that moment. Ctrl-C in a terminal reaches it too. After a signal to `entrepot` alone, it ends when it is done or when it next writes to the closed pipe.
+
 Killing covers all processes of a run, including those in sessions of their own, those that lost their parent and those that cleared their environment.
 
 Background processes that a command leaves behind don't delay its result. They may go on for ten minutes, or until the copy is needed. Build tools use this to tidy their caches.
