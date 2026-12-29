@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
@@ -73,14 +73,21 @@ fn interrupted() -> Option<i32> {
     }
 }
 
+/// When the last signal arrived.
+static INTERRUPTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
 /// Like [`interrupted`], for when the connection has just closed. Whoever stops
-/// a whole tree of processes may get to `ssh` a moment before they get to us.
+/// a whole tree of processes may get to `ssh` a moment before they get to us. A
+/// signal from longer ago isn't why it closed.
 fn interrupted_just_now() -> Option<i32> {
-    let begin = Instant::now();
+    let closed = Instant::now();
     loop {
-        let code = interrupted();
-        if code.is_some() || begin.elapsed() > Duration::from_millis(500) {
-            return code;
+        let at = *INTERRUPTED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if at.is_some_and(|at| closed.saturating_duration_since(at) < Duration::from_secs(1)) {
+            return interrupted();
+        }
+        if closed.elapsed() > Duration::from_millis(500) {
+            return None;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -446,6 +453,7 @@ impl<'a> Session<'a> {
         let shared = Arc::clone(&self.shared);
         std::thread::spawn(move || {
             for (count, signal) in signals.forever().enumerate() {
+                *INTERRUPTED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 let code = 128 + signal;
                 if count >= 2 {
                     std::process::exit(code);

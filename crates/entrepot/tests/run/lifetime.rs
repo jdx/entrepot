@@ -142,6 +142,21 @@ fn an_interrupt_that_also_closes_the_connection_is_still_an_interrupt() {
 }
 
 #[test]
+fn an_old_interrupt_does_not_hide_a_lost_connection() {
+    let world = World::new();
+    let sleep = unique();
+    let child = world.start_ready(&format!("trap '' INT; echo ready; sleep {sleep}"));
+    signal(child.id(), libc::SIGINT);
+    std::thread::sleep(Duration::from_millis(1500));
+    signal(server(&world), libc::SIGKILL);
+    let result = finish(child);
+    assert_eq!(result.code, 125, "{}", result.stderr);
+    assert!(result.stderr.contains("lost the connection"));
+    assert_eq!(world.sh("echo fine").stdout, "fine\n");
+    eventually("it ends", || world.alive(&sleep).is_empty());
+}
+
+#[test]
 fn a_connection_that_goes_silent_ends_the_command() {
     // Nothing closes here, as when a cable is pulled.
     let world = World::new();

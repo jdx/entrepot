@@ -278,7 +278,8 @@ pub fn receive<M: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> Result<O
     let mut payload = Vec::new();
     reader.take(u64::from(len)).read_to_end(&mut payload)?;
     if payload.len() != len as usize {
-        bail!("the connection ended in the middle of a message");
+        let message = "the connection ended in the middle of a message";
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, message).into());
     }
     Ok(Some(match header[0] {
         TAG_MESSAGE => {
@@ -324,7 +325,9 @@ mod tests {
         let mut bytes = Vec::new();
         Sender::new(&mut bytes).data(b"abcdef").unwrap();
         for cut in 1..bytes.len() {
-            assert!(receive::<ToWorker>(&mut &bytes[..cut]).is_err(), "{cut}");
+            let error = receive::<ToWorker>(&mut &bytes[..cut]).unwrap_err();
+            // Not a mistake in the protocol.
+            assert!(error.is::<io::Error>(), "{cut}");
         }
         assert!(receive::<ToWorker>(&mut &bytes[..0]).unwrap().is_none());
     }
