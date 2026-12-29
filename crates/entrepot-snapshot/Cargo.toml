@@ -15,6 +15,7 @@ workspace = true
 blake3.workspace = true
 entrepot-core.workspace = true
 eyre.workspace = true
+libc.workspace = true
 postcard.workspace = true
 serde.workspace = true
 

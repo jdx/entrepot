@@ -20,7 +20,9 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink,
+};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -108,11 +110,13 @@ pub fn apply(
         blobs: source.blobs,
         real_dirs: HashSet::new(),
         applied: Applied::default(),
+        recorded: false,
         latest: 0,
         behind: false,
     };
     writer.make_root()?;
     let old = load_state(copy);
+    writer.recorded = old.version == STATE_VERSION;
     writer.latest = old.latest;
     writer.behind = tree::now() <= old.latest;
     let known: HashMap<&RelPath, &(Entry, Stat)> =
@@ -204,6 +208,8 @@ struct Writer<'a> {
     /// Directories known to be directories and not links to elsewhere.
     real_dirs: HashSet<PathBuf>,
     applied: Applied,
+    /// Whether it is known what the last update wrote.
+    recorded: bool,
     latest: i64,
     /// The clock is behind times already in use, so they have to be set.
     behind: bool,
@@ -304,7 +310,7 @@ impl Writer<'_> {
             {
                 return Ok(stat);
             }
-            if self.already_right(entry, &full, &meta)? {
+            if self.may_stay(entry, &stat, known) && self.already_right(entry, &full, &meta)? {
                 return Ok(Stat::of(&fs::symlink_metadata(&full)?));
             }
             remove_unless_file(&full, &meta)?;
@@ -328,6 +334,22 @@ impl Writer<'_> {
         Ok(Stat::of(&fs::symlink_metadata(&full)?))
     }
 
+    /// Whether the modification time of a file that has the right content is one
+    /// that builds in the copy know. A command can put the content of the next
+    /// snapshot there itself, with an old time as `cp -p` does. What was built
+    /// from the file before would then seem to be up to date.
+    fn may_stay(&self, entry: &Entry, stat: &Stat, known: Option<&(Entry, Stat)>) -> bool {
+        let Kind::File { hash, .. } = &entry.kind else {
+            return true;
+        };
+        // Without a record, all is as new or as old as it seems.
+        !self.recorded
+            || known.is_some_and(|(old, old_stat)| {
+                matches!(&old.kind, Kind::File { hash: before, .. } if before == hash)
+                    && old_stat.mtime == stat.mtime
+            })
+    }
+
     /// Whether what is there already has the right content, so that its
     /// modification time can stay. A wrong mode is put right on the way.
     fn already_right(&self, entry: &Entry, full: &Path, meta: &fs::Metadata) -> Result<bool> {
@@ -337,7 +359,8 @@ impl Writer<'_> {
                 meta.is_symlink() && fs::read_link(full)?.as_os_str().as_bytes() == target
             }
             Kind::File { hash, size, mode } => {
-                if !meta.is_file() || meta.len() != *size {
+                // One with another name may also be a file outside the copy.
+                if !meta.is_file() || meta.len() != *size || meta.nlink() != 1 {
                     return Ok(false);
                 }
                 let Ok(mut file) = File::open(full) else {
@@ -564,7 +587,7 @@ fn reset_git(root: &Path, git: &GitState, objects: &Path) -> Result<()> {
         "[core]\n\tbare = false\n\tlogallrefupdates = true\n\
          \texcludesFile = /dev/null\n\tattributesFile = /dev/null\n\
          \tautocrlf = false\n\teol = native\n\tfilemode = true\n\
-         \tsymlinks = true\n",
+         \tignorecase = false\n\tsymlinks = true\n",
     );
     if git.object_format == "sha1" {
         config += "\trepositoryformatversion = 0\n";

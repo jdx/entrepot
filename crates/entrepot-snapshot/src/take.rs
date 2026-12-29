@@ -9,12 +9,13 @@ use entrepot_core::protocol::GitState;
 use entrepot_core::{Entry, Hash, Kind, Manifest, RelPath, write_atomic};
 use eyre::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -325,26 +326,55 @@ fn left_out(repo: &Repo, options: &Options, listing: Listing) -> Result<Vec<Stri
             }
         }
     };
-    add(&git::stdout(repo.git().args(LIST_IGNORED))?, b"");
+    let tells_case_apart = tree::lstat(&repo.git_dir.join("head"))?.is_none();
+    let mut list = |git: &dyn Fn() -> Command, prefix: &[u8]| -> Result<()> {
+        add(&git::stdout(git().args(LIST_IGNORED))?, prefix);
+        if tells_case_apart {
+            for path in hidden_by_case(git)? {
+                add(&[b"!! ", path.as_slice()].concat(), prefix);
+            }
+        }
+        Ok(())
+    };
+    list(&|| repo.git(), b"")?;
     for module in listing.submodules {
         let dir = repo.root.join(module.as_path());
-        let status = git::stdout(git::command(&dir).args(LIST_IGNORED))?;
-        add(&status, &[module.as_bytes(), b"/"].concat());
+        let prefix = [module.as_bytes(), b"/"].concat();
+        list(&|| git::command(&dir), &prefix)?;
     }
     left_out.sort();
     left_out.dedup();
     Ok(left_out)
 }
 
+/// `core.ignorecase` is for filesystems that don't tell `a` from `A`. Elsewhere
+/// it keeps Git from listing one of them.
+fn hidden_by_case(git: &dyn Fn() -> Command) -> Result<Vec<Vec<u8>>> {
+    let setting = ["config", "--type=bool", "--get", "core.ignorecase"];
+    if git::output(git().args(setting))?.stdout != b"true\n" {
+        return Ok(vec![]);
+    }
+    let listed = git::stdout(git().args(LIST_UNTRACKED))?;
+    let listed: HashSet<_> = git::split_nul(&listed).collect();
+    let all = ["-c", "core.ignorecase=false"];
+    let all = git::stdout(git().args(all).args(LIST_UNTRACKED))?;
+    Ok(git::split_nul(&all)
+        .filter(|path| !listed.contains(path))
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
 /// `git ls-files --ignored` can't do this: it either misses ignored files in
 /// directories that are untracked, or lists every file of a build directory.
-const LIST_IGNORED: [&str; 6] = [
+const LIST_IGNORED: [&str; 7] = [
     "status",
     "--porcelain",
     "-z",
     "--ignored=matching",
     "--untracked-files=all",
     "--ignore-submodules=all",
+    // The old name of a renamed file would be an entry of its own.
+    "--no-renames",
 ];
 
 /// Hash every file, or return the path of one that changed since it was listed.
@@ -425,7 +455,7 @@ fn replaced(e: &std::io::Error) -> bool {
 
 /// None when the file is no longer the one that `stat` describes.
 fn hash_file(path: &Path, stat: &Stat) -> Result<Option<Hash>> {
-    let mut file = match File::open(path) {
+    let mut file = match tree::open(path) {
         Ok(file) => file,
         Err(e) if replaced(&e) => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -480,7 +510,7 @@ impl HashCache {
 /// Open a file of the snapshot to send it. None when it changed since, by its
 /// size; the receiver checks the hash.
 pub fn open(root: &Path, path: &RelPath, size: u64) -> Result<Option<File>> {
-    match File::open(root.join(path.as_path())) {
+    match tree::open(&root.join(path.as_path())) {
         Ok(file) => {
             let meta = file.metadata()?;
             Ok((meta.is_file() && meta.size() == size).then_some(file))
@@ -510,6 +540,16 @@ mod tests {
         assert_eq!(hash_file(&file, &was).unwrap(), None);
         fs::create_dir(&file).unwrap();
         assert_eq!(hash_file(&file, &was).unwrap(), None);
+        // Opening this waits for a writer, and nobody is going to write.
+        fs::remove_dir(&file).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(made.unwrap().success());
+        assert_eq!(hash_file(&file, &was).unwrap(), None);
+        assert!(
+            open(dir.path(), &RelPath::new("a").unwrap(), 1)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

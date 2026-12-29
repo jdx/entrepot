@@ -2,7 +2,7 @@
 
 use entrepot_core::protocol::GitState;
 use eyre::{Context as _, Result, bail, ensure};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStringExt as _;
@@ -293,20 +293,41 @@ impl Repo {
         Ok(excludes)
     }
 
+    /// The settings that the copy needs too, in a spelling that is safe to write
+    /// to its configuration.
     fn config(&self) -> Result<Vec<(String, String)>> {
         let out = output(self.git().args([
             "config",
             "-z",
             "--get-regexp",
-            r"^core\.(autocrlf|eol|filemode|symlinks)$",
+            r"^core\.(autocrlf|eol|filemode|ignorecase|symlinks)$",
         ]))?;
-        Ok(split_nul(&out.stdout)
-            .filter_map(|entry| {
-                let entry = String::from_utf8_lossy(entry);
-                let (name, value) = entry.split_once('\n')?;
-                Some((name.to_owned(), value.to_owned()))
+        // The last one counts. One without a value means true.
+        let found: BTreeMap<_, _> = split_nul(&out.stdout)
+            .map(|entry| {
+                let entry = String::from_utf8_lossy(entry).to_lowercase();
+                match entry.split_once('\n') {
+                    Some((name, value)) => (name.to_owned(), value.to_owned()),
+                    None => (entry, "true".to_owned()),
+                }
             })
-            .collect())
+            .collect();
+        let mut config = Vec::new();
+        for (name, value) in found {
+            let value = match (name.as_str(), value.as_str()) {
+                (_, "true" | "false") | ("core.autocrlf", "input") => value,
+                ("core.eol", "lf" | "crlf" | "native") => value,
+                // Git ignores others.
+                ("core.eol", _) => continue,
+                // Numbers and words such as `off`.
+                _ => {
+                    let value = stdout(self.git().args(["config", "--type=bool", "--get", &name]))?;
+                    String::from_utf8_lossy(value.trim_ascii_end()).into_owned()
+                }
+            };
+            config.push((name, value));
+        }
+        Ok(config)
     }
 
     /// Start writing a pack with `tips` and all they refer to, without what

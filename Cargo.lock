@@ -114,6 +114,7 @@ dependencies = [
  "blake3",
  "entrepot-core",
  "eyre",
+ "libc",
  "postcard",
  "serde",
  "tempfile",

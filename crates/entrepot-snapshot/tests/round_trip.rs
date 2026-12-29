@@ -16,9 +16,21 @@ struct World {
     include: Vec<PathBuf>,
 }
 
+/// Git without what a Git hook that runs these tests has set. It would point
+/// them at the repository that is being committed to.
+fn git_in(dir: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.current_dir(dir);
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            git.env_remove(name);
+        }
+    }
+    git
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
+    let out = git_in(dir)
         .args(["-c", "protocol.file.allow=always"])
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -879,8 +891,7 @@ fn settings_of_the_other_account_do_not_count() {
     )
     .unwrap();
     let as_there = |args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(world.copy().tree())
+        let out = git_in(&world.copy().tree())
             .args(args)
             .env("HOME", &home)
             .env_remove("XDG_CONFIG_HOME")
@@ -1128,4 +1139,119 @@ fn git_settings_in_the_worker_s_environment_do_not_count() {
     }
     world.apply(&snapshot);
     assert_eq!(world.read_copy("left"), None);
+}
+
+#[test]
+fn content_that_a_command_put_there_first_still_counts_as_new() {
+    let world = World::new();
+    world.sync();
+    let tree = world.copy().tree();
+    write(&tree.join("target/output"), "built from `a` = one");
+    // The command leaves what the next snapshot has, with an old time, as
+    // `cp -p` does. Nothing was built from it.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    for path in ["a", "new"] {
+        write(&tree.join(path), "two\n");
+        let file = fs::File::options()
+            .write(true)
+            .open(tree.join(path))
+            .unwrap();
+        file.set_modified(old).unwrap();
+        world.write(path, "two\n");
+    }
+    world.sync();
+    for path in ["a", "new"] {
+        assert!(world.mtime(path) > world.mtime("target/output"), "{path}");
+    }
+}
+
+#[test]
+fn a_file_outside_the_copy_keeps_its_mode() {
+    let world = World::new();
+    world.sync();
+    let outside = world.dir.path().join("outside");
+    let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+    write(&outside, "one\n");
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+    let copy = world.copy().tree().join("a");
+    for lost in [false, true] {
+        fs::remove_file(&copy).unwrap();
+        fs::hard_link(&outside, &copy).unwrap();
+        if lost {
+            fs::remove_file(world.copy().dir.join("state")).unwrap();
+        }
+        world.sync();
+        assert_eq!(mode(&outside), 0o600);
+    }
+}
+
+#[test]
+fn settings_in_any_spelling_that_git_knows() {
+    let world = World::new();
+    for (line, expected) in [
+        ("filemode = -1", "true"),
+        ("filemode", "true"),
+        ("filemode = off", "false"),
+        ("filemode = off\n\tfilemode = Yes", "true"),
+    ] {
+        let config = world.repo().join(".git/config");
+        let before = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{before}[core]\n\t{line}\n")).unwrap();
+        world.sync();
+        let found = git(
+            &world.copy().tree(),
+            &["config", "--type=bool", "core.filemode"],
+        );
+        assert_eq!(found.trim(), expected, "{line}");
+        fs::write(&config, before).unwrap();
+    }
+}
+
+#[test]
+fn names_that_differ_only_in_case() {
+    let world = World::new();
+    world.write("A", "x");
+    world.commit("second");
+    git(&world.repo(), &["config", "core.ignorecase", "true"]);
+    world.sync();
+    let tree = world.copy().tree();
+    let setting = |dir: &Path| git(dir, &["config", "core.ignorecase"]);
+    assert_eq!(setting(&tree), "true\n");
+    // The setting hides this one from Git, but not from a command.
+    write(&tree.join("SRC/lib.rs"), "left by a command");
+    world.sync();
+    assert!(!tree.join("SRC").exists());
+
+    // It hides files here, too. They are not silently missing.
+    write(&world.repo().join("sub/f"), "x");
+    world.commit("third");
+    for path in ["B", "b", "SUB/f", "SUB/x.log"] {
+        world.write(path, "x");
+    }
+    let snapshot = world.take();
+    let sent = |path: &str| snapshot.manifest.get(path.as_bytes()).is_some();
+    for path in ["b", "B", "SUB/f"] {
+        assert_ne!(
+            sent(path),
+            snapshot.left_out.contains(&path.to_owned()),
+            "{path}"
+        );
+    }
+    assert!(!sent("SUB/f") && !sent("SUB/x.log"));
+
+    git(&world.repo(), &["config", "--unset", "core.ignorecase"]);
+    world.sync();
+    assert_eq!(world.read_copy("SUB/f").as_deref(), Some("x"));
+    assert_eq!(setting(&tree), "false\n");
+}
+
+#[test]
+fn a_renamed_file_is_not_named_as_left_out() {
+    let world = World::new();
+    let content = "long enough for Git to see that it is the same\n".repeat(5);
+    world.write("!! secret", &content);
+    world.commit("second");
+    git(&world.repo(), &["mv", "!! secret", "renamed"]);
+    assert_eq!(world.take().left_out, [] as [&str; 0]);
+    world.sync();
 }

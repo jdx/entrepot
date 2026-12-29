@@ -28,7 +28,7 @@ It contains every file that Git tracks or would offer to add, with the bytes tha
 
 Git decides *which* files belong to it. It doesn't provide the *content*: filters and line-ending conversion would make that differ from what a local command reads.
 
-**Ignored files are left out and named,** because they are often secrets such as `.env`. entrepot prints their names when the list changes and again whenever a command fails, since a missing file may be the reason. `--include` sends one anyway.
+**Ignored files are left out and named,** because they are often secrets such as `.env`. entrepot prints their names when the list changes and again whenever a command fails, since a missing file may be the reason. `--include` sends one anyway. Files that Git hides because of `core.ignorecase` are named too.
 
 Left out and named as well: repositories inside the worktree that aren't submodules, sockets and other special files, and untracked links to absolute paths.
 
@@ -41,7 +41,7 @@ Each worktree has one copy on the worker, and it stays there between runs togeth
 Bringing a copy up to date follows these rules:
 
 - **A file that didn't change keeps its modification time,** or build tools would rebuild everything.
-- **A file that did change gets the time it was written on the worker,** never its time on the other machine. Suppose you edit a file at 10:00 while the worker is still building the version from 9:59, and that build ends at 10:05. With the original time, the edit would look older than the build, and the next check would pass without compiling it. The time is also kept ahead of earlier runs if the worker's clock is set back.
+- **A file that did change gets the time it was written on the worker,** never its time on the other machine. Suppose you edit a file at 10:00 while the worker is still building the version from 9:59, and that build ends at 10:05. With the original time, the edit would look older than the build, and the next check would pass without compiling it. The time is also kept ahead of earlier runs if the worker's clock is set back. It gets a new time even if a command already put the same content there.
 - **Nothing is assumed about what a command left behind.** A file counts as unchanged only while its size, times and inode are exactly as entrepot recorded them. Changed files are put back. Files that aren't in the snapshot and aren't ignored are deleted. In the copy's `.git`, only the index stays; Git objects that a command made are deleted, and links are removed rather than followed, so an update never writes outside the copy.
 - **Ignored files that a command made stay,** as they would locally.
 - **Content is hashed again as it is written,** and paths never lead through a link out of the copy.
