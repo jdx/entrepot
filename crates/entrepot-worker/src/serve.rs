@@ -129,7 +129,14 @@ impl<'a> Server<'a> {
         ensure!(!request.command.argv.is_empty(), "there is no command");
         let project = self.store.project(&request.project)?;
         let using = self.use_project(&project)?;
-        if !self.store.make_room(self.config.min_free)? {
+        // The run before this one may still be letting go of the space it took.
+        let start = Instant::now();
+        while !self.store.make_room(self.config.min_free)? {
+            if start.elapsed() < Duration::from_secs(3) {
+                self.link.check()?;
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
             let space = Space::of(&self.store.root)?;
             bail!(
                 "the worker's disk is nearly full: {} free, and entrepot leaves at least {} free",
