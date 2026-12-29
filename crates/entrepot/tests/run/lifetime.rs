@@ -352,6 +352,26 @@ fn a_repository_reached_through_a_link_keeps_its_copy() {
 }
 
 #[test]
+fn nothing_goes_on_because_something_else_was_killed_first() {
+    let world = World::new();
+    let sleep = unique();
+    // Each shell would go on as soon as its `sleep` is gone.
+    let child = world.start_ready(&format!(
+        "trap '' INT TERM; for i in $(seq 40); do (sleep {sleep}; echo $i >>$HOME/late) & done; \
+         echo ready; wait"
+    ));
+    eventually("all of them wait", || world.alive(&sleep).len() >= 80);
+    for _ in 0..2 {
+        signal(child.id(), libc::SIGINT);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(finish(child).code >= 128);
+    eventually("they end", || world.alive(&sleep).is_empty());
+    let late = fs::read_to_string(world.dir.path().join("worker/late"));
+    assert_eq!(late.unwrap_or_default(), "");
+}
+
+#[test]
 fn an_interrupt_during_the_snapshot_ends_it() {
     let world = World::new();
     let sleep = unique();

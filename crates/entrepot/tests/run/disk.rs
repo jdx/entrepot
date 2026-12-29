@@ -129,6 +129,39 @@ fn only_what_a_run_adds_counts_and_all_of_it() {
 }
 
 #[test]
+fn what_is_deleted_from_an_inherited_copy_makes_no_room_for_a_run() {
+    let world = World::new();
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
+    let run = |tree: &str, script: &str| {
+        let dir = world.dir.path().join(tree);
+        let mut command = world.command_in(&dir, script);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let result = crate::world::Result::from(command.output().unwrap());
+        eventually("it settles", || !busy(&world));
+        result
+    };
+    world.git(&["worktree", "add", "-q", "--detach", "../first"]);
+    for file in ["a", "b"] {
+        let result = run("first", &format!("head -c 15M /dev/zero >{file}.ignored"));
+        assert_eq!(result.code, 0, "{}", result.stderr);
+    }
+    world.git(&["worktree", "remove", "--force", "../first"]);
+    world.git(&["worktree", "add", "-q", "--detach", "../second"]);
+    let result = run(
+        "second",
+        "ls *.ignored; head -c 25M /dev/zero >c.ignored; sleep 60; echo done",
+    );
+    assert_eq!((result.code, &*result.stdout), (125, ""));
+    assert!(
+        result.stderr.contains("one run may add 20.0 MiB"),
+        "{}",
+        result.stderr
+    );
+    // It did take the other one over.
+    assert_eq!(world.copies(), 1);
+}
+
+#[test]
 fn a_wrong_guess_of_the_space_needed_does_not_stop_a_run() {
     let world = World::new();
     world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '100000TiB'");
@@ -529,12 +562,16 @@ fn a_tool_that_hangs_does_not_stop_the_tidying_for_good() {
     let sleep = format!("60.98{}", std::process::id());
     world.worker_config(&format!(
         "min_free = '1MiB'\nmin_free_memory = '1MiB'\n\
-         [shared.big]\npath = '~/big'\nmax_size = '1KiB'\nclean = ['sh', '-c', 'sleep {sleep} & sleep {sleep}']\n",
+         [shared.big]\npath = '~/big'\nmax_size = '1KiB'\nclean = ['sh', '-c', 'echo $$ $(ps -o sid= -p $$) >~/session; sleep {sleep} & sleep {sleep}']\n",
     ));
     world.write("worker/big/file", &"x".repeat(100_000));
     world.sh("true");
     eventually("it starts", || !world.alive(&sleep).is_empty());
     eventually("it ends", || world.alive(&sleep).is_empty());
+    // All of its session is ended, so it must have one of its own.
+    let session = fs::read_to_string(world.dir.path().join("worker/session")).unwrap();
+    let (own, session) = session.trim().split_once(' ').unwrap();
+    assert_eq!(own, session);
     eventually("the tidying is done", || !busy(&world));
 }
 

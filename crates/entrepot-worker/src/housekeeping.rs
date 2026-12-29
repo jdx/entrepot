@@ -219,25 +219,32 @@ fn check_shared(store: &Store, shared: &Shared, env: &[(OsString, OsString)]) ->
 /// is nothing left to do, which includes that the tool doesn't exist.
 fn tidy(store: &Store, command: &[impl AsRef<str>], env: &[(OsString, OsString)]) -> bool {
     // If this process is killed, the next one finds the ticket and ends the
-    // command. It takes no slot from anybody.
-    let Ok(ticket) = Ticket::take(store) else {
-        return false;
+    // command. It takes no slot from anybody. On a full disk it can't be made,
+    // but tidying up is needed most then.
+    let ticket = Ticket::take(store).and_then(|ticket| ticket.ended().map(|()| ticket));
+    let id = match &ticket {
+        Ok(ticket) => ticket.job.clone(),
+        Err(_) => format!("tidy-{}", std::process::id()),
     };
-    if ticket.ended().is_err() {
-        return false;
-    }
-    let child = Command::new(command[0].as_ref())
+    let mut child = Command::new(command[0].as_ref());
+    child
         .args(command[1..].iter().map(AsRef::as_ref))
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
-        .env(job::MARKER, &ticket.job)
+        .env(job::MARKER, &id)
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn();
-    let mut child = match child {
+        .stderr(Stdio::null());
+    // Ending it ends its whole session, which must not be this one.
+    // SAFETY: `setsid` is async-signal-safe.
+    unsafe {
+        child.pre_exec(|| match libc::setsid() {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    let mut child = match child.spawn() {
         Ok(child) => child,
         Err(e) => return e.kind() == io::ErrorKind::NotFound,
     };
@@ -249,7 +256,7 @@ fn tidy(store: &Store, command: &[impl AsRef<str>], env: &[(OsString, OsString)]
             Err(_) => return false,
         }
         if start.elapsed() > PATIENCE {
-            job::clear(&ticket.job);
+            job::clear(&id);
             let _ = child.wait();
             return false;
         }
@@ -330,5 +337,17 @@ mod tests {
         let left = shrink(&store, &config(u64::MAX, u64::MAX)).unwrap();
         assert!(!project.dir.join("1").exists());
         assert!(left < 100 * KIB, "{left}");
+    }
+
+    #[test]
+    fn other_tools_tidy_up_even_when_there_is_no_space_for_a_ticket() {
+        let (dir, store, _project) = project();
+        // No ticket can be made then, as on a full disk.
+        fs::remove_dir(store.root.join("queue")).unwrap();
+        fs::write(store.root.join("queue"), "").unwrap();
+        let done = dir.path().join("done");
+        let env = [("PATH".into(), std::env::var_os("PATH").unwrap())];
+        assert!(tidy(&store, &["touch", done.to_str().unwrap()], &env));
+        assert!(done.exists());
     }
 }

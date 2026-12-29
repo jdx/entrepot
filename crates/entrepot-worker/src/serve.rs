@@ -183,7 +183,9 @@ impl<'a> Server<'a> {
         let before = match chosen.origin {
             _ if request.fresh => Some(0),
             Origin::New => Some(0),
-            Origin::Own | Origin::Inherited => copy.known_size(),
+            Origin::Own => copy.known_size(),
+            // Most of what is in it will be deleted.
+            Origin::Inherited => None,
         };
         copy.touch()?;
         let ticket = Ticket::take(&self.store)?;

@@ -65,31 +65,27 @@ impl<'a> Growth<'a> {
         reserved: u64,
         config: &Config,
     ) -> Self {
-        let dirs = [copy.dir.clone(), tmp];
-        let measuring = before
-            .is_none()
-            .then(|| (Instant::now(), measure(dirs.clone())));
         Self {
             ticket,
-            dirs,
+            dirs: [copy.dir.clone(), tmp],
             reserved,
             limit: config.max_run_size,
             before,
             most: 0,
             next: Instant::now() + PAUSE,
-            measuring,
+            measuring: None,
         }
     }
 
-    /// Call this before the command starts. It waits until the size at the start
-    /// is known, since what the command writes before that wouldn't count.
-    /// Mostly it is known already, and else measuring began while the copy was
-    /// prepared.
+    /// Call this when the copy is ready, before the command starts. If the size
+    /// isn't known, it is measured now, since what the command writes before that
+    /// wouldn't count.
     pub fn ready(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
         if self.before.is_some() {
             return Ok(());
         }
-        while let Some((_, measured)) = &self.measuring {
+        let measured = measure(self.dirs.clone());
+        loop {
             match measured.recv_timeout(Duration::from_millis(50)) {
                 Ok(size) => self.before = Some(size),
                 Err(RecvTimeoutError::Timeout) => {
@@ -98,9 +94,8 @@ impl<'a> Growth<'a> {
                 }
                 Err(RecvTimeoutError::Disconnected) => {}
             }
-            self.measuring = None;
+            return Ok(());
         }
-        Ok(())
     }
 
     /// Call this often. Returns why the run has to be stopped.

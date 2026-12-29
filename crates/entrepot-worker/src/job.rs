@@ -389,16 +389,30 @@ fn stat(pid: libc::pid_t) -> Option<(char, libc::pid_t, libc::pid_t)> {
 /// Kill all of a run's processes, including any they start meanwhile. Gives up
 /// on one that the kernel can't end, such as one waiting for a broken disk.
 pub fn kill_all(id: &str) {
+    let send = |pids: &[libc::pid_t], signal| {
+        for pid in pids {
+            // SAFETY: no memory is involved.
+            unsafe { libc::kill(*pid, signal) };
+        }
+    };
     let start = Instant::now();
+    let mut stopped = HashSet::new();
     while start.elapsed() < Duration::from_secs(5) {
         let processes = processes(id);
         if processes.is_empty() {
             return;
         }
-        for pid in processes {
-            // SAFETY: no memory is involved.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+        // Stop all of them first. Else a shell whose program is killed before it
+        // would go on with the next line of its script.
+        let mut running = processes.clone();
+        running.retain(|pid| !stopped.contains(pid));
+        if !running.is_empty() && start.elapsed() < Duration::from_secs(1) {
+            send(&running, libc::SIGSTOP);
+            stopped.extend(running);
+            // They may have started others before that.
+            continue;
         }
+        send(&processes, libc::SIGKILL);
         std::thread::sleep(Duration::from_millis(10));
     }
 }
