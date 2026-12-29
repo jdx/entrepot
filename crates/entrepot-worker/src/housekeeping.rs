@@ -3,7 +3,8 @@
 
 use crate::config::{Config, Shared};
 use crate::disk::{self, Space};
-use crate::queue;
+use crate::job;
+use crate::queue::{self, Ticket};
 use crate::store::{Lock, ProjectDir, Store, by_usefulness, modified};
 use crate::unexplained;
 use entrepot_core::size::Size;
@@ -62,14 +63,15 @@ pub fn run(store: &Store, config: &Config, env: &[(OsString, OsString)]) -> Resu
 
     let quiet = quiet_since(store)?;
     let recorded = shrink(store, config)?;
-    store.empty_trash();
-    store.make_room(config.min_free)?;
-
     forget(store, config);
     let shared: u64 = config
         .shared
         .iter()
-        .map(|shared| check_shared(store, shared, env))
+        .map(|shared| {
+            let size = check_shared(store, shared, env);
+            let counts = disk::same(&shared.path, &store.root);
+            if counts { size } else { 0 }
+        })
         .sum();
     let space = Space::of(&store.root)?;
     // What a command is writing would look like something unknown.
@@ -86,7 +88,7 @@ pub fn run(store: &Store, config: &Config, env: &[(OsString, OsString)]) -> Resu
     let telling = store.telling_marker();
     let _ = fs::rename(store.deleted_marker(), &telling);
     // It keeps a note of every configuration that it was told to trust.
-    if telling.exists() && tidy(&["mise", "prune", "--configs", "--yes"], env) {
+    if telling.exists() && tidy(store, &["mise", "prune", "--configs", "--yes"], env) {
         let _ = fs::remove_file(&telling);
     }
     Ok(())
@@ -115,9 +117,11 @@ fn remove_partial(project: &ProjectDir) {
     }
 }
 
-/// Keep to `max_size`, deleting what is cheapest to replace first. Returns how
-/// much is left.
+/// Keep to `min_free` and `max_size`, deleting what is cheapest to replace
+/// first. Returns how much is left.
 fn shrink(store: &Store, config: &Config) -> Result<u64> {
+    // Before measuring, so that what it deletes doesn't count.
+    store.make_room(config.min_free)?;
     let copies = by_usefulness(store.copies());
     let sizes: Vec<_> = copies.iter().map(|copy| copy.size()).collect();
     let projects = store.projects();
@@ -127,10 +131,12 @@ fn shrink(store: &Store, config: &Config) -> Result<u64> {
 
     for (project, size) in projects.iter().zip(sent) {
         if total > config.max_size {
+            total -= size;
             // If a run is about to use them, they can go after the next one. No
             // copy has to go for them.
-            let _ = project.delete_sent(Duration::ZERO);
-            total -= size;
+            if project.delete_sent(Duration::ZERO).unwrap_or(true) {
+                total += disk::usage(&project.blobs());
+            }
         }
     }
     for (copy, size) in copies.iter().zip(sizes) {
@@ -143,6 +149,7 @@ fn shrink(store: &Store, config: &Config) -> Result<u64> {
             total -= size;
         }
     }
+    store.empty_trash();
     // It counts, but the limit is not for it: there is always one in use.
     Ok(total + disk::usage(&store.root.join("bin")))
 }
@@ -184,10 +191,15 @@ fn check_shared(store: &Store, shared: &Shared, env: &[(OsString, OsString)]) ->
     {
         return size;
     }
-    let mut size = disk::usage(&shared.path);
+    // Links inside aren't followed, but the directory itself may be one.
+    let measure = || {
+        let real = shared.path.canonicalize();
+        disk::usage(real.as_ref().unwrap_or(&shared.path))
+    };
+    let mut size = measure();
     if size > shared.max_size && !shared.clean.is_empty() {
-        tidy(&shared.clean, env);
-        size = disk::usage(&shared.path);
+        tidy(store, &shared.clean, env);
+        size = measure();
     }
     let _ = write_atomic(&file, format!("{size} {settings}").as_bytes());
     let warning = (size > shared.max_size).then(|| {
@@ -205,11 +217,20 @@ fn check_shared(store: &Store, shared: &Shared, env: &[(OsString, OsString)]) ->
 /// Run another tool's own command to tidy up. One that hangs would keep
 /// entrepot from ever tidying up again, so it is killed. Returns whether there
 /// is nothing left to do, which includes that the tool doesn't exist.
-fn tidy(command: &[impl AsRef<str>], env: &[(OsString, OsString)]) -> bool {
+fn tidy(store: &Store, command: &[impl AsRef<str>], env: &[(OsString, OsString)]) -> bool {
+    // If this process is killed, the next one finds the ticket and ends the
+    // command. It takes no slot from anybody.
+    let Ok(ticket) = Ticket::take(store) else {
+        return false;
+    };
+    if ticket.ended().is_err() {
+        return false;
+    }
     let child = Command::new(command[0].as_ref())
         .args(command[1..].iter().map(AsRef::as_ref))
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
+        .env(job::MARKER, &ticket.job)
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -228,9 +249,7 @@ fn tidy(command: &[impl AsRef<str>], env: &[(OsString, OsString)]) -> bool {
             Err(_) => return false,
         }
         if start.elapsed() > PATIENCE {
-            // SAFETY: the group is the child's own, and it wasn't waited for, so
-            // no other process has its number.
-            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            job::clear(&ticket.job);
             let _ = child.wait();
             return false;
         }
@@ -249,4 +268,67 @@ fn entries(dir: &Path) -> Vec<std::path::PathBuf> {
 
 fn old(path: &Path, limit: Duration) -> bool {
     modified(path).is_some_and(|t| t.elapsed().unwrap_or_default() > limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entrepot_core::protocol::Project;
+
+    const KIB: u64 = 1024;
+
+    /// A project with an idle copy of 300 KiB and a sent file of 1 MiB.
+    fn project() -> (tempfile::TempDir, Store, ProjectDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let id = "demo-1".into();
+        let name = "demo".into();
+        let project = store.project(&Project { id, name }).unwrap();
+        for (path, kib) in [("1/file", 300), ("blobs/sent/file", 1024)] {
+            let path = project.dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![1; kib * 1024]).unwrap();
+        }
+        (dir, store, project)
+    }
+
+    fn config(max_size: u64, min_free: u64) -> Config {
+        Config {
+            max_jobs: 1,
+            max_size,
+            max_run_size: 0,
+            min_free,
+            max_idle: DAY,
+            min_free_memory: 0,
+            nice: 0,
+            path: vec![],
+            shared: vec![],
+        }
+    }
+
+    #[test]
+    fn what_could_not_be_deleted_still_counts() {
+        let (_dir, store, project) = project();
+        // `sent` is a directory, which entrepot doesn't expect there, so it stays.
+        let left = shrink(&store, &config(500 * KIB, 0)).unwrap();
+        assert!(!project.dir.join("1").exists());
+        assert!(left >= 1024 * KIB, "{left}");
+    }
+
+    #[test]
+    fn no_copy_goes_for_files_that_a_run_is_about_to_use() {
+        let (_dir, store, project) = project();
+        let _run = Lock::try_shared(&project.sent_lock_path()).unwrap();
+        shrink(&store, &config(500 * KIB, 0)).unwrap();
+        assert!(project.dir.join("1/file").exists());
+    }
+
+    #[test]
+    fn what_was_deleted_for_free_space_does_not_count() {
+        let (_dir, store, project) = project();
+        fs::remove_dir_all(project.blobs()).unwrap();
+        let left = shrink(&store, &config(u64::MAX, u64::MAX)).unwrap();
+        assert!(!project.dir.join("1").exists());
+        assert!(left < 100 * KIB, "{left}");
+    }
 }

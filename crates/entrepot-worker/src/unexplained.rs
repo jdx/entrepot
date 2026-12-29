@@ -64,13 +64,14 @@ fn warning(samples: &[Sample], now: Sample, free: u64) -> Option<String> {
     if elapsed < HOUR {
         return None;
     }
-    // A single large file is no trend: it has to have grown lately as well.
+    // A single large file is no trend: it has to have grown both before and
+    // lately.
     let middle = samples
         .iter()
         .rev()
         .find(|s| now.time - s.time >= elapsed / 3)?;
     let grown = now.other.checked_sub(first.other)?;
-    if grown == 0 || now.other <= middle.other {
+    if middle.other <= first.other || now.other <= middle.other {
         return None;
     }
     let left = (u128::from(free) * u128::from(elapsed) / u128::from(grown)) as u64;
@@ -124,6 +125,8 @@ mod tests {
         assert_eq!(after(&[100, 105, 110, 115, 120], 5000), None);
         // Once, and not since.
         assert_eq!(after(&[100, 150, 150, 150, 150], 100), None);
+        // Once, just now.
+        assert_eq!(after(&[100, 100, 100, 100, 150], 100), None);
         // Up and down.
         assert_eq!(after(&[100, 150, 100, 150, 100], 100), None);
         // Too early to say.

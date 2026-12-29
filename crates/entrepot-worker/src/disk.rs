@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Space {
@@ -51,6 +51,21 @@ impl Space {
 /// What a directory takes on disk. Files that vanish meanwhile don't count.
 pub fn usage(path: &Path) -> u64 {
     measure(path, false).bytes
+}
+
+/// What directories take together. A file with links in several counts once.
+pub fn usage_together(paths: &[PathBuf]) -> u64 {
+    let (mut linked, mut measured) = (HashSet::new(), Measured::default());
+    for path in paths {
+        add(path, false, &mut linked, &mut measured);
+    }
+    measured.bytes
+}
+
+/// Whether both are on the same filesystem, and so share its free space.
+pub fn same(a: &Path, b: &Path) -> bool {
+    let device = |path| fs::metadata(path).map(|meta| meta.dev());
+    matches!((device(a), device(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 #[derive(Debug, Default)]
@@ -110,6 +125,15 @@ fn add(path: &Path, open: bool, linked: &mut HashSet<(u64, u64)>, to: &mut Measu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filesystems_are_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("in")).unwrap();
+        assert!(same(dir.path(), &dir.path().join("in")));
+        assert!(!same(dir.path(), Path::new("/proc")));
+        assert!(!same(dir.path(), &dir.path().join("missing")));
+    }
 
     #[test]
     fn links_count_once() {

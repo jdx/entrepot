@@ -7,9 +7,10 @@ use crate::queue::Ticket;
 use crate::store::{Copy, ProjectDir};
 use entrepot_core::size::Size;
 use entrepot_core::write_atomic;
+use eyre::Result;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 const PAUSE: Duration = if cfg!(debug_assertions) {
@@ -35,6 +36,12 @@ fn earlier(project: &ProjectDir) -> Option<u64> {
         .ok()
 }
 
+fn measure(dirs: [PathBuf; 2]) -> Receiver<u64> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(disk::usage_together(&dirs)));
+    rx
+}
+
 /// What a run has added so far. Measuring takes a while in a large copy, so it
 /// happens on the side and pauses for much longer than it took.
 pub struct Growth<'a> {
@@ -42,8 +49,7 @@ pub struct Growth<'a> {
     dirs: [PathBuf; 2],
     reserved: u64,
     limit: u64,
-    /// The size at the start. If that isn't known, the first one measured,
-    /// which makes the growth too small rather than too large.
+    /// The size at the start, once it is known.
     before: Option<u64>,
     most: u64,
     next: Instant,
@@ -59,26 +65,49 @@ impl<'a> Growth<'a> {
         reserved: u64,
         config: &Config,
     ) -> Self {
+        let dirs = [copy.dir.clone(), tmp];
+        let measuring = before
+            .is_none()
+            .then(|| (Instant::now(), measure(dirs.clone())));
         Self {
             ticket,
-            dirs: [copy.dir.clone(), tmp],
+            dirs,
             reserved,
             limit: config.max_run_size,
             before,
             most: 0,
             next: Instant::now() + PAUSE,
-            measuring: None,
+            measuring,
         }
+    }
+
+    /// Call this before the command starts. It waits until the size at the start
+    /// is known, since what the command writes before that wouldn't count.
+    /// Mostly it is known already, and else measuring began while the copy was
+    /// prepared.
+    pub fn ready(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
+        if self.before.is_some() {
+            return Ok(());
+        }
+        while let Some((_, measured)) = &self.measuring {
+            match measured.recv_timeout(Duration::from_millis(50)) {
+                Ok(size) => self.before = Some(size),
+                Err(RecvTimeoutError::Timeout) => {
+                    check()?;
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => {}
+            }
+            self.measuring = None;
+        }
+        Ok(())
     }
 
     /// Call this often. Returns why the run has to be stopped.
     pub fn check(&mut self) -> Option<String> {
         let Some((begin, measured)) = &self.measuring else {
             if Instant::now() >= self.next {
-                let (tx, rx) = mpsc::channel();
-                let dirs = self.dirs.clone();
-                std::thread::spawn(move || tx.send(dirs.iter().map(|d| disk::usage(d)).sum()));
-                self.measuring = Some((Instant::now(), rx));
+                self.measuring = Some((Instant::now(), measure(self.dirs.clone())));
             }
             return None;
         };

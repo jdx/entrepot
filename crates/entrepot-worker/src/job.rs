@@ -17,7 +17,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// In the environment of everything a run starts, to find it again.
-const MARKER: &str = "ENTREPOT_JOB";
+pub const MARKER: &str = "ENTREPOT_JOB";
 /// How long a command gets to clean up after it was asked to stop.
 const GRACE: Duration = Duration::from_secs(5);
 /// How long to go on reading output that background processes hold open.

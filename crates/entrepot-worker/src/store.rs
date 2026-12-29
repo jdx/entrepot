@@ -132,6 +132,10 @@ impl Store {
 
     /// What there is to tell, at most once an hour.
     pub fn notes(&self) -> Vec<String> {
+        // Runs that start together must not all find that nobody was told.
+        let Ok(_lock) = Lock::exclusive(&self.lock_path("notes")) else {
+            return vec![];
+        };
         let told = self.root.join("told");
         let notes: Vec<_> = names(&self.root.join("notes"))
             .iter()
@@ -840,6 +844,26 @@ mod tests {
         assert!(!project.store.make_room(u64::MAX).unwrap());
         assert!(a.copy.dir.exists());
         assert_eq!(project.copies().len(), 1);
+    }
+
+    #[test]
+    fn a_note_is_told_once_to_runs_that_start_together() {
+        let (_dir, project) = project();
+        let store = &project.store;
+        store.set_note("disk", Some("full")).unwrap();
+        for _ in 0..50 {
+            let _ = fs::remove_file(store.root.join("told"));
+            let together = std::sync::Barrier::new(8);
+            let told: usize = std::thread::scope(|scope| {
+                let one = || {
+                    together.wait();
+                    store.notes().len()
+                };
+                let runs = [(); 8].map(|()| scope.spawn(one));
+                runs.map(|run| run.join().unwrap()).iter().sum()
+            });
+            assert_eq!(told, 1);
+        }
     }
 
     #[test]

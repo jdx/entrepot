@@ -452,6 +452,7 @@ impl<'a> Server<'a> {
         let argv = request.command.argv.iter().cloned();
         job.argv.extend(argv.map(OsString::from_vec));
 
+        growth.ready(|| self.link.check())?;
         started.prepared = begin.elapsed();
         self.link.sender.send(&FromWorker::Started(started))?;
         let mut guard = || match self.watch_disk(&tmp)? {

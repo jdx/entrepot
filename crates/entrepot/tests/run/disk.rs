@@ -106,6 +106,29 @@ fn a_run_that_adds_too_much_is_stopped() {
 }
 
 #[test]
+fn only_what_a_run_adds_counts_and_all_of_it() {
+    let world = World::new();
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
+    for file in ["a", "b"] {
+        world.sh(&format!("head -c 15M /dev/zero >{file}.ignored"));
+        eventually("it settles", || !busy(&world));
+    }
+    // Links take no space, also those in the other directory.
+    let result = world.sh("ln *.ignored $TMPDIR/; sleep 2; echo done");
+    assert_eq!(result.stdout, "done\n", "{}", result.stderr);
+    eventually("it settles", || !busy(&world));
+    // The size isn't known, as after a crash, and the command writes at once.
+    fs::remove_file(world.in_copies("../../size").pop().unwrap()).unwrap();
+    let result = world.sh("head -c 25M /dev/zero >c.ignored; sleep 60; echo done");
+    assert_eq!((result.code, &*result.stdout), (125, ""));
+    assert!(
+        result.stderr.contains("one run may add 20.0 MiB"),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
 fn a_wrong_guess_of_the_space_needed_does_not_stop_a_run() {
     let world = World::new();
     world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '100000TiB'");
@@ -134,6 +157,10 @@ fn directories_of_other_tools_are_watched() {
             if file.ends_with("new") { "x" } else { &big },
         );
     }
+    // Caches are often moved to another disk like this.
+    let home = world.dir.path().join("worker");
+    fs::rename(home.join("bad"), home.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", home.join("bad")).unwrap();
     let first = world.sh("true");
     assert!(!first.stderr.contains("allowed"), "{}", first.stderr);
     eventually("it settles", || !busy(&world));
@@ -509,4 +536,24 @@ fn a_tool_that_hangs_does_not_stop_the_tidying_for_good() {
     eventually("it starts", || !world.alive(&sleep).is_empty());
     eventually("it ends", || world.alive(&sleep).is_empty());
     eventually("the tidying is done", || !busy(&world));
+}
+
+#[test]
+fn a_tool_that_hangs_is_ended_even_when_the_worker_was_killed() {
+    let world = World::new();
+    let sleep = format!("60.97{}", std::process::id());
+    world.worker_config(&format!(
+        "min_free = '1MiB'\nmin_free_memory = '1MiB'\n\
+         [shared.big]\npath = '~/big'\nmax_size = '1KiB'\nclean = ['sleep', '{sleep}']\n",
+    ));
+    world.write("worker/big/file", &"x".repeat(100_000));
+    world.sh("true");
+    eventually("it starts", || !world.alive(&sleep).is_empty());
+    for server in servers(&world) {
+        crate::world::signal(server as u32, libc::SIGKILL);
+    }
+    eventually("the worker ends", || servers(&world).is_empty());
+    assert!(!world.alive(&sleep).is_empty());
+    assert_eq!(world.sh("true").code, 0);
+    eventually("it ends", || world.alive(&sleep).is_empty());
 }
