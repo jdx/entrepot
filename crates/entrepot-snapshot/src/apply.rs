@@ -347,6 +347,8 @@ impl Writer<'_> {
             || known.is_some_and(|(old, old_stat)| {
                 matches!(&old.kind, Kind::File { hash: before, .. } if before == hash)
                     && old_stat.mtime == stat.mtime
+                    // Only noted by an update that was interrupted.
+                    && *old_stat != Stat::default()
             })
     }
 

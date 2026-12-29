@@ -1297,3 +1297,32 @@ fn a_file_replaced_before_it_is_read() {
         );
     }
 }
+
+#[test]
+fn a_file_from_1970_is_not_taken_for_one_that_was_written_here() {
+    let world = World::new();
+    world.sync();
+    let tree = world.copy().tree();
+    write(&tree.join("target/output"), "built without `new`");
+    write(&tree.join("new"), "x");
+    let file = fs::File::options().write(true).open(tree.join("new"));
+    file.unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    world.write("new", "x");
+    let snapshot = world.take();
+    let (blobs, objects) = world.send(&snapshot);
+    let source = Source {
+        blobs: &blobs,
+        objects: &objects,
+    };
+    // The update notes what it is going to write, and is interrupted there.
+    let result = apply::apply(
+        &world.copy(),
+        &snapshot.manifest,
+        &snapshot.git,
+        source,
+        &|| Err(eyre::eyre!("stop")),
+    );
+    assert!(result.is_err());
+    world.sync();
+    assert!(world.mtime("new") > world.mtime("target/output"));
+}
