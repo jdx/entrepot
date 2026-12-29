@@ -22,7 +22,7 @@ pub const MARKER: &str = "ENTREPOT_JOB";
 
 /// What the system says about a process.
 #[derive(Debug, Clone, Copy)]
-struct Process {
+pub struct Process {
     pid: libc::pid_t,
     /// What `parent` of its children is.
     key: u64,
@@ -80,32 +80,42 @@ fn family(known: &HashSet<u64>, marked: impl Fn(libc::pid_t) -> bool) -> Vec<Pro
     }
 }
 
+impl Process {
+    /// Send a signal, unless the process has ended. Its number may have gone to
+    /// another one since it was found.
+    fn signal(&self, signal: libc::c_int) -> bool {
+        system::look(self.pid).is_some_and(|now| now.started == self.started)
+            // SAFETY: no memory is involved.
+            && unsafe { libc::kill(self.pid, signal) } == 0
+    }
+}
+
 /// Kill all of a run's processes, including any they start meanwhile. Gives up
 /// on one that the kernel can't end, such as one waiting for a broken disk.
 pub fn kill_all(id: &str) {
-    // SAFETY: no memory is involved.
-    let send = |pid, signal| unsafe { libc::kill(pid, signal) };
     let start = Instant::now();
-    // Those that were told to stop, with their start. One of them can have
-    // started another program since it was found, so that nothing tells any more
-    // that it belongs to the run.
-    let mut told = HashMap::new();
+    // Those that were told to stop. One of them can have started another program
+    // since it was found, so that nothing tells any more that it belongs to the
+    // run.
+    let mut told: HashMap<libc::pid_t, Process> = HashMap::new();
     let (mut any, mut empty) = (false, 0);
     while start.elapsed() < Duration::from_secs(5) {
         // Stop all of them first. Else a shell whose program is killed before it
         // would go on with the next line of its script.
         let mut running = false;
         let found = processes(id);
-        for &pid in &found {
-            if let Some(process) = system::look(pid)
-                && told.insert(pid, process.started) != Some(process.started)
+        for process in &found {
+            let before = told.get(&process.pid);
+            if before.is_none_or(|before| before.started != process.started)
+                && process.signal(libc::SIGSTOP)
             {
-                send(pid, libc::SIGSTOP);
+                told.insert(process.pid, *process);
                 running = true;
             }
         }
-        told.retain(|pid, started| {
-            let now = system::look(*pid).filter(|now| now.started == *started && !now.dead);
+        told.retain(|pid, process| {
+            let now = system::look(*pid);
+            let now = now.filter(|now| now.started == process.started && !now.dead);
             running |= now.as_ref().is_some_and(|now| !now.halted);
             now.is_some()
         });
@@ -126,12 +136,32 @@ pub fn kill_all(id: &str) {
             std::thread::sleep(Duration::from_millis(1));
             continue;
         }
-        for (pid, started) in &told {
-            // Its number may have gone to another process meanwhile.
-            if system::look(*pid).is_some_and(|now| now.started == *started) {
-                send(*pid, libc::SIGKILL);
-            }
+        for process in told.values() {
+            process.signal(libc::SIGKILL);
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_process_with_the_same_number_gets_no_signal() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let process = system::look(child.id() as libc::pid_t).unwrap();
+        let earlier = Process {
+            started: process.started - 1,
+            ..process
+        };
+        assert!(!earlier.signal(libc::SIGKILL));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(process.signal(libc::SIGKILL));
+        child.wait().unwrap();
+        assert!(!process.signal(libc::SIGKILL));
     }
 }

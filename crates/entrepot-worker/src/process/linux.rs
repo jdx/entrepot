@@ -19,14 +19,13 @@ pub fn watch(_id: &str) {}
 pub fn forget(_id: &str) {}
 
 /// Every process of a run.
-pub fn processes(id: &str) -> Vec<libc::pid_t> {
+pub fn processes(id: &str) -> Vec<Process> {
     let marker = format!("{MARKER}={id}");
     let marked = |pid| {
         let environ = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
         environ.split(|b| *b == 0).any(|v| v == marker.as_bytes())
     };
-    let found = super::family(&HashSet::new(), marked);
-    found.into_iter().map(|process| process.pid).collect()
+    super::family(&HashSet::new(), marked)
 }
 
 pub(super) fn own() -> Process {

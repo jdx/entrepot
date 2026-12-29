@@ -205,7 +205,7 @@ fn wait_for_fork(queue: &OwnedFd) {
 }
 
 /// Every process of a run.
-pub fn processes(id: &str) -> Vec<libc::pid_t> {
+pub fn processes(id: &str) -> Vec<Process> {
     let seen = lock(&RUNS).get(id).cloned();
     // Without one, this is about the run of a worker that was killed.
     let seen = seen.unwrap_or_else(|| Arc::new(Mutex::new(Seen::open(id))));
@@ -217,7 +217,7 @@ pub fn processes(id: &str) -> Vec<libc::pid_t> {
             .any(|v| v == marker.as_bytes())
     });
     seen.note(found.iter().map(|process| process.key));
-    found.into_iter().map(|process| process.pid).collect()
+    found
 }
 
 /// All of the run's processes have ended.
