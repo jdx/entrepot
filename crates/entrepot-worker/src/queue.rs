@@ -6,7 +6,7 @@ use crate::disk::Space;
 use crate::job;
 use crate::store::{Lock, Store};
 use entrepot_core::size::Size;
-use eyre::Result;
+use jdx_err::Result;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt as _;

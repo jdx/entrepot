@@ -15,7 +15,7 @@ use entrepot_core::size::Size;
 use entrepot_core::{Hash, Kind, Manifest};
 use entrepot_snapshot::apply::{self, Source};
 use entrepot_snapshot::{Applied, BadContent, CopyDir, Objects};
-use eyre::{Context as _, Result, bail, ensure};
+use jdx_err::{Context as _, Result, bail, ensure};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write as _};
@@ -55,7 +55,7 @@ pub fn serve(root: &Path) -> Result<()> {
 }
 
 /// Tell the other side why there is no result.
-fn report(link: &Link, error: &eyre::Report) -> io::Result<()> {
+fn report(link: &Link, error: &jdx_err::Report) -> io::Result<()> {
     match error.downcast_ref::<Stop>() {
         Some(Stop::Gone) => Err(io::ErrorKind::BrokenPipe.into()),
         Some(Stop::Signal(signal)) => link.sender.send(&FromWorker::Exit(Exit::Signal(*signal))),
@@ -63,7 +63,7 @@ fn report(link: &Link, error: &eyre::Report) -> io::Result<()> {
     }
 }
 
-fn explain(error: &eyre::Report) -> String {
+fn explain(error: &jdx_err::Report) -> String {
     if is_disk_full(error) {
         format!("the worker's disk is full: {error:#}")
     } else {
@@ -71,7 +71,7 @@ fn explain(error: &eyre::Report) -> String {
     }
 }
 
-fn is_disk_full(error: &eyre::Report) -> bool {
+fn is_disk_full(error: &jdx_err::Report) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<io::Error>()
@@ -857,8 +857,8 @@ mod tests {
     #[test]
     fn a_full_disk_is_named() {
         let full = io::Error::from(io::ErrorKind::StorageFull);
-        let error = eyre::Report::from(full).wrap_err("could not write `a`");
+        let error = jdx_err::Report::from(full).wrap_err("could not write `a`");
         assert!(explain(&error).starts_with("the worker's disk is full"));
-        assert_eq!(explain(&eyre::eyre!("other")), "other");
+        assert_eq!(explain(&jdx_err::err!("other")), "other");
     }
 }

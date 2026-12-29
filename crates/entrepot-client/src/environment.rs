@@ -5,7 +5,7 @@
 //! silently. So variables that tools are known to read as options are sent, and
 //! others have to be named with `--env`.
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt as _;
 

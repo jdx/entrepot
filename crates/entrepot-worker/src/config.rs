@@ -2,7 +2,7 @@
 
 use crate::disk::Space;
 use entrepot_core::size::Size;
-use eyre::{Context as _, Result};
+use jdx_err::{Context as _, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

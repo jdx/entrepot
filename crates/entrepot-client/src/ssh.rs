@@ -5,7 +5,7 @@ use crate::config::Worker;
 use crate::run::say;
 use entrepot_core::protocol::{CHUNK, MAGIC, NEED_BINARY, STARTUP};
 use entrepot_core::{Hash, sh_quote};
-use eyre::{Context as _, Result, bail, ensure};
+use jdx_err::{Context as _, Result, bail, ensure};
 use std::ffi::CStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write as _};

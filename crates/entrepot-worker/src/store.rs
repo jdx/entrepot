@@ -29,7 +29,7 @@ use crate::disk;
 use entrepot_core::protocol::Project;
 use entrepot_core::write_atomic;
 use entrepot_snapshot::{CopyDir, remove_all, remove_unless_own, usable_dir};
-use eyre::{Context as _, Result, ensure};
+use jdx_err::{Context as _, Result, ensure};
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
@@ -640,7 +640,7 @@ mod tests {
         let live: Vec<_> = live.iter().map(|s| (*s).to_owned()).collect();
         project
             .choose(worktree, &live, SystemTime::now(), &mut || {
-                eyre::bail!("busy")
+                jdx_err::bail!("busy")
             })
             .unwrap()
     }
@@ -664,7 +664,9 @@ mod tests {
         let (_dir, project) = project();
         let held = choose(&project, "a", &["a"]);
         let live = ["a".to_owned()];
-        let result = project.choose("a", &live, SystemTime::now(), &mut || eyre::bail!("busy"));
+        let result = project.choose("a", &live, SystemTime::now(), &mut || {
+            jdx_err::bail!("busy")
+        });
         assert_eq!(result.unwrap_err().to_string(), "busy");
         assert!(held.copy.dir.join("wanted").exists());
         let mut held = Some(held);
@@ -694,7 +696,7 @@ mod tests {
         let new = choose(&project, "new", &["a", "new"]);
         let choose_a = |listed| {
             let live = ["a".to_owned()];
-            let mut wait = || eyre::bail!("busy");
+            let mut wait = || jdx_err::bail!("busy");
             project.choose("a", &live, listed, &mut wait).unwrap()
         };
         drop(choose_a(listed));

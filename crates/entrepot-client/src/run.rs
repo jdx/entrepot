@@ -11,7 +11,7 @@ use entrepot_core::size::Size;
 use entrepot_core::{Hash, Kind, RelPath};
 use entrepot_snapshot::git::Repo;
 use entrepot_snapshot::{Options, Snapshot, take, take::open};
-use eyre::{Context as _, Result, bail, ensure};
+use jdx_err::{Context as _, Result, bail, ensure};
 use signal_hook::iterator::Signals;
 use std::ffi::OsString;
 use std::fs::File;
@@ -418,8 +418,8 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn lost(&self) -> eyre::Report {
-        eyre::eyre!(
+    fn lost(&self) -> jdx_err::Report {
+        jdx_err::err!(
             "lost the connection to worker `{}`, so the command has no result{}",
             self.worker.name,
             self.errors.tail()
@@ -548,7 +548,7 @@ impl<'a> Session<'a> {
     ) -> Result<Option<String>> {
         let entries = files.iter().map(|i| {
             let entry = snapshot.manifest.entries().get(*i as usize);
-            entry.ok_or_else(|| eyre::eyre!("the worker asked for a file that isn't there"))
+            entry.ok_or_else(|| jdx_err::err!("the worker asked for a file that isn't there"))
         });
         let entries = entries.collect::<Result<Vec<_>>>()?;
         let bytes: u64 = entries

@@ -3,7 +3,7 @@
 use crate::link::{Link, Stop};
 use entrepot_core::protocol::{CHUNK, Exit, Stream};
 use entrepot_snapshot::remove_all;
-use eyre::Result;
+use jdx_err::Result;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -164,7 +164,7 @@ impl Job<'_> {
                 let message = not_started(&self.argv[0], &e);
                 return match cannot_start(&e) {
                     Some(code) => Ok(Outcome::NotStarted(Exit::Code(code), message)),
-                    None => Err(eyre::eyre!(message)),
+                    None => Err(jdx_err::err!(message)),
                 };
             }
         };
@@ -193,7 +193,7 @@ impl Job<'_> {
                 Ok(exit) => break exit,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    eyre::bail!("lost track of the command");
+                    jdx_err::bail!("lost track of the command");
                 }
             }
             let stops = link.stops();
