@@ -1,6 +1,6 @@
 //! Run commands on another machine as if they ran here.
 
-use entrepot_client::{FAILED, RunOptions, config, failure_code, say};
+use entrepot_client::{FAILED, RunOptions, config, failure_code, say, set_not_started};
 use jdx_err::{PanicHook, Renderer, Report, Result};
 use std::ffi::OsString;
 use std::io;
@@ -176,6 +176,10 @@ fn parse() -> Result<Entrepot, String> {
 fn dispatch(command: Commands) -> Result<i32> {
     match command {
         Commands::Run(run) => {
+            // First, because reading the configuration can fail.
+            if let Some(code) = run.not_started {
+                set_not_started(code)?;
+            }
             let worker = config::worker(run.worker.as_deref())?;
             entrepot_client::run(
                 &worker,
@@ -187,7 +191,6 @@ fn dispatch(command: Commands) -> Result<i32> {
                     quiet: run.quiet,
                     verbose: run.verbose,
                     max_wait: run.max_wait.map(Duration::from_secs),
-                    not_started: run.not_started,
                 },
             )
         }

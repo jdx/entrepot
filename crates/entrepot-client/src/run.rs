@@ -15,11 +15,11 @@ use jdx_err::{Context as _, Result, bail, ensure};
 use signal_hook::iterator::Signals;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write as _};
-use std::os::fd::{AsRawFd as _, FromRawFd as _};
+use std::io::{self, Read, Write as _};
+use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout};
+use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -37,17 +37,22 @@ pub struct RunOptions {
     pub verbose: bool,
     /// Give up if the command can't start within this time.
     pub max_wait: Option<Duration>,
-    /// The exit code for a failure of entrepot after which the command certainly
-    /// didn't start.
-    pub not_started: Option<u8>,
 }
 
-/// [`RunOptions::not_started`], or 0 without it.
+/// What [`set_not_started`] chose, or 0.
 static NOT_STARTED: AtomicI32 = AtomicI32::new(0);
 
 /// The worker has had all it needs to start the command. From then on only the
 /// worker can say that it didn't.
 static MAY_HAVE_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Choose the exit code for a failure of entrepot after which the command
+/// certainly didn't start.
+pub fn set_not_started(code: u8) -> Result<()> {
+    ensure!(code != 0, "`--not-started 0` would look like success");
+    NOT_STARTED.store(code.into(), Ordering::SeqCst);
+    Ok(())
+}
 
 /// The exit code to end with when entrepot itself failed.
 pub fn failure_code() -> i32 {
@@ -65,7 +70,6 @@ const ATTEMPTS: u32 = 5;
 /// means that entrepot failed and the command has no result.
 pub fn run(worker: &Worker, options: &RunOptions) -> Result<i32> {
     ensure!(!options.command.is_empty(), "there is no command to run");
-    NOT_STARTED.store(options.not_started.unwrap_or(0).into(), Ordering::SeqCst);
     let dir = std::env::current_dir().wrap_err("could not find the current directory")?;
     for attempt in 1.. {
         let path = match attempt_run(worker, options, &dir)? {
@@ -101,9 +105,8 @@ static INTERRUPTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 /// Like [`interrupted`], for when the connection has just closed. Whoever stops
 /// a whole tree of processes may get to `ssh` a moment before they get to us. A
 /// signal from longer ago isn't why it closed.
-fn interrupted_just_now() -> Option<i32> {
+fn interrupted_just_now(closed: Option<Instant>) -> Option<i32> {
     let now = Instant::now();
-    let closed = CLOSED_AFTER.lock().unwrap_or_else(|e| e.into_inner());
     let closed = closed.unwrap_or(now);
     loop {
         let at = *INTERRUPTED_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -114,39 +117,6 @@ fn interrupted_just_now() -> Option<i32> {
             return None;
         }
         std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// The earliest time at which the connection can have closed.
-static CLOSED_AFTER: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// Finds [`CLOSED_AFTER`]. We may notice much later that the connection closed,
-/// because nothing is read while whoever takes our output is slow, and what is
-/// left in the pipe comes first.
-struct Watched {
-    reader: BufReader<ChildStdout>,
-    /// When there was last nothing to read, not even the end.
-    open: Instant,
-}
-
-impl Read for Watched {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let mut poll = libc::pollfd {
-            fd: self.reader.get_ref().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `poll` is one valid entry.
-        let empty = unsafe { libc::poll(&mut poll, 1, 0) } == 0;
-        let waits = empty && self.reader.buffer().is_empty();
-        let result = self.reader.read(buffer);
-        if waits {
-            self.open = Instant::now();
-        }
-        if matches!(result, Ok(0)) {
-            *CLOSED_AFTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.open);
-        }
-        result
     }
 }
 
@@ -401,6 +371,23 @@ struct Shared {
     silence: Silence,
     /// The worker sent the command's result, or we no longer want one.
     over: AtomicBool,
+    /// When the connection closed. We may read that much later, because nothing
+    /// is read while whoever takes our output is slow.
+    closed: Mutex<Option<Instant>>,
+}
+
+/// Wait until nobody can write to `pipe` any more, whether or not everything in
+/// it has been read.
+fn wait_until_closed(pipe: &OwnedFd) {
+    let mut poll = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one valid entry.
+    while unsafe { libc::poll(&mut poll, 1, -1) } < 0
+        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+    {}
 }
 
 struct Session<'a> {
@@ -426,7 +413,15 @@ impl<'a> Session<'a> {
             sender: Sender::new(connection.stdin),
             silence: Silence::default(),
             over: AtomicBool::new(false),
+            closed: Mutex::new(None),
         });
+        if let Ok(pipe) = connection.stdout.get_ref().as_fd().try_clone_to_owned() {
+            let watch = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                wait_until_closed(&pipe);
+                *watch.closed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            });
+        }
         let beat = Arc::clone(&shared);
         std::thread::spawn(move || {
             while beat.sender.send(&ToWorker::Ping).is_ok() {
@@ -434,10 +429,7 @@ impl<'a> Session<'a> {
             }
         });
         let mut input = Listener {
-            reader: Watched {
-                reader: connection.stdout,
-                open: Instant::now(),
-            },
+            reader: connection.stdout,
             silence: shared.silence.clone(),
         };
         let reader = Arc::clone(&shared);
@@ -552,7 +544,8 @@ impl<'a> Session<'a> {
         let mut started = false;
         loop {
             let Some(frame) = self.next()? else {
-                return match interrupted_just_now() {
+                let closed = *self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
+                return match interrupted_just_now(closed) {
                     Some(code) => Ok(Answer::Exit(code)),
                     None => Err(self.lost()),
                 };

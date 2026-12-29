@@ -375,6 +375,7 @@ impl<'a> Server<'a> {
                             // The run that gave up its slot may still hold its copy.
                             made_room = None;
                             self.link.check()?;
+                            patience.check("disk space")?;
                             std::thread::sleep(Duration::from_millis(100));
                             continue;
                         }

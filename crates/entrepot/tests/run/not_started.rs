@@ -2,6 +2,14 @@
 //! never be used once the command may have started.
 
 use crate::world::{World, finish, servers, signal};
+use std::path::Path;
+
+fn size(path: &Path) -> u64 {
+    match std::fs::read_dir(path) {
+        Ok(entries) => entries.flatten().map(|entry| size(&entry.path())).sum(),
+        Err(_) => std::fs::metadata(path).map_or(0, |file| file.len()),
+    }
+}
 
 const FLAGS: [&str; 2] = ["--not-started", "75"];
 
@@ -12,6 +20,12 @@ fn a_worker_that_cannot_be_reached_started_nothing() {
     let result = world.run_with(&flags, &["true"]);
     assert_eq!(result.code, 75, "{}", result.stderr);
     assert!(result.stderr.contains("No route to host"));
+    // Nor did one that isn't configured.
+    world.write("home/.config/entrepot/config.toml", "");
+    let result = world.run_with(&FLAGS, &["true"]);
+    assert_eq!(result.code, 75, "{}", result.stderr);
+    let result = world.run_with(&["--not-started", "0"], &["true"]);
+    assert_eq!(result.code, 125, "{}", result.stderr);
     let result = world.run_with(&["--worker", "unreachable"], &["true"]);
     assert_eq!(result.code, 125, "{}", result.stderr);
 }
@@ -75,10 +89,12 @@ fn a_command_that_started_may_have_done_something() {
 fn a_connection_lost_while_sending_started_nothing() {
     let world = World::new();
     // Too much for the buffers on the way, so it is still being sent.
-    std::fs::write(world.repo().join("large"), vec![7; 300 << 20]).unwrap();
+    let large = std::fs::File::create(world.repo().join("large")).unwrap();
+    large.set_len(1 << 30).unwrap();
     let args = ["run", "--not-started", "75", "--", "touch", "started"];
     let child = world.entrepot(&args).spawn().unwrap();
-    crate::world::eventually("it is being sent", || !servers(&world).is_empty());
+    let projects = world.root().join("projects");
+    crate::world::eventually("it is being sent", || size(&projects) > 1 << 20);
     for server in servers(&world) {
         signal(server as u32, libc::SIGKILL);
     }
