@@ -153,6 +153,12 @@ fn open_if_exists(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
+/// Whether nobody runs a command or is about to.
+pub fn is_empty(store: &Store) -> Result<bool> {
+    let _queue = Lock::exclusive(&store.lock_path("queue"))?;
+    Ok(others(store, None)?.is_empty())
+}
+
 /// The other tickets. Call this with the queue locked.
 fn others(store: &Store, own: Option<&PathBuf>) -> Result<Vec<Other>> {
     let mut found = Vec::new();

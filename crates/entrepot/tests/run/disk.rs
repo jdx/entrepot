@@ -1,8 +1,9 @@
 //! Limits on the worker's disk.
 
-use crate::world::{World, eventually};
+use crate::world::{World, eventually, finish, read_until, servers};
 use std::os::unix::fs::PermissionsExt as _;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 #[test]
@@ -205,8 +206,11 @@ fn copies_that_are_not_used_are_deleted() {
 }
 
 /// A real filesystem that is too small: one that the environment names, else a
-/// new one in a namespace, where the machine allows that.
+/// new one in a namespace, where the machine allows that. One test at a time
+/// can have it.
 fn small_disk(world: &mut World) -> bool {
+    static ONE: Mutex<()> = Mutex::new(());
+    world.alone = Some(ONE.lock().unwrap_or_else(|e| e.into_inner()));
     if let Some(disk) = std::env::var_os("ENTREPOT_TEST_SMALL_DISK") {
         world.elsewhere = Some(tempfile::tempdir_in(disk).unwrap());
         let config = format!(
@@ -231,6 +235,60 @@ fn small_disk(world: &mut World) -> bool {
         eprintln!("skipped: no small filesystem to test with");
     }
     works
+}
+
+#[test]
+fn a_full_disk_is_no_failure_while_the_last_run_lets_go_of_it() {
+    let mut world = World::new();
+    // One in a namespace is another one for each run.
+    if !small_disk(&mut world) || world.elsewhere.is_none() {
+        eprintln!("skipped: this needs ENTREPOT_TEST_SMALL_DISK");
+        return;
+    }
+    world.worker_config(
+        "min_free = '20MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '300MiB'\nmax_jobs = 1",
+    );
+    world.git(&["worktree", "add", "-q", "-b", "other", "../other"]);
+    // It ends while something of it still uses its copy, which can't be deleted
+    // until then.
+    let first = world.start(&format!(
+        "{}; free=$(df -Pk . | awk 'END {{ print $4 }}'); \
+         head -c $((free - 12000))K /dev/zero >big.ignored; setsid sleep 1 & sleep 0.2",
+        world.gate()
+    ));
+    eventually("it runs", || world.copies() == 1);
+    let mut command = world.command_in(&world.dir.path().join("other"), "echo fine");
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut second = command.spawn().unwrap();
+    let _err = read_until(&mut second, "waiting for a free slot");
+    world.open_gate();
+    let first = finish(first);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    let second = second.wait_with_output().unwrap();
+    assert_eq!(
+        (second.status.code(), &*second.stdout),
+        (Some(0), &b"fine\n"[..])
+    );
+    eventually("it settles", || !busy(&world));
+}
+
+#[test]
+fn what_running_commands_write_is_not_taken_for_something_unknown() {
+    let world = World::new();
+    world.git(&["worktree", "add", "-q", "-b", "other", "../other"]);
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_jobs = 2");
+    let first = world.start(&world.gate());
+    eventually("it runs", || world.copies() == 1);
+    let mut other = world.command_in(&world.dir.path().join("other"), "true");
+    assert!(other.status().unwrap().success());
+    eventually("the second has tidied up", || servers(&world).len() == 1);
+    // Its files are still growing, so nobody can say what belongs to it.
+    let sample = world.root().join("disk");
+    assert!(!sample.exists());
+    world.open_gate();
+    assert_eq!(finish(first).code, 0);
+    eventually("the first has tidied up", || servers(&world).is_empty());
+    assert!(sample.exists());
 }
 
 #[test]

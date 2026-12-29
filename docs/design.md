@@ -132,11 +132,11 @@ A disk that fills up slowly is worse than a failed run: it stops everything else
 
 **Before a run**, space is reserved for it: half as much again as earlier runs of the project added, or a fifth of `max_run_size` for a project's first run. The reservation counts for other runs until it is used up. If it doesn't fit next to `min_free`, idle copies are deleted. If that isn't enough, the run waits for the others that have reserved space. If there are none, it starts with what there is, because the reservation is only a guess. Runs that came later wait behind it, even if they would fit. It is refused only when less than `min_free` is free.
 
-**During a run**, it is stopped if it has added more than `max_run_size`, or if the disk falls below a fifth of `min_free`. Measuring goes on beside the command and pauses for twenty times as long as it took. ext4 has no cheap way to make this limit exact, so a command that writes very fast can exceed it for some seconds.
+**During a run**, it is stopped if it has added more than `max_run_size`, or if the disk falls below a fifth of `min_free`. Measuring goes on beside the command and pauses for twenty times as long as it took. ext4 has no cheap way to make this limit exact, so a command that writes very fast can exceed it for some seconds. If it ends before that is noticed, its result counts. Failing it then would free nothing, and what it left is cleaned up like everything else.
 
 **Directories of other tools** can be named under `[shared]` with a limit. entrepot measures them once a day, and when their settings change. When one is over its limit, entrepot runs the command given for it, such as `mise prune --yes`, and says so before the next run if that didn't help. It never deletes anything inside them itself. After deleting copies it runs `mise prune --configs`, since mise keeps a note of each configuration that it was told to trust.
 
-**What entrepot doesn't know** still fills the disk. So it notes after runs how much is used beyond its own files, which needs no search. If that has been growing and the disk would be full within two days, it says so before the next run, with the speed. Since there is no daemon, it notices only on machines where it is used.
+**What entrepot doesn't know** still fills the disk. So it notes after runs how much is used beyond its own files, which needs no search. It does that only when no other run is going on, since nobody can say how much of the growth is that run's. If that has been growing and the disk would be full within two days, it says so before the next run, with the speed. Since there is no daemon, it notices only on machines where it is used.
 
 ## Safety
 

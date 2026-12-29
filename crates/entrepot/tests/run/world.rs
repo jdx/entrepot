@@ -5,6 +5,7 @@ use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
+use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -17,6 +18,9 @@ pub struct World {
     pub runtime: TempDir,
     /// entrepot's directory on the worker, if it isn't in `dir`.
     pub elsewhere: Option<TempDir>,
+    /// Held while `elsewhere` is on a disk that only one test can use. Fields
+    /// are dropped in order, so its files are gone before the next test starts.
+    pub alone: Option<MutexGuard<'static, ()>>,
 }
 
 pub struct Result {
@@ -42,6 +46,7 @@ impl World {
             wrapper: String::new(),
             runtime: tempfile::tempdir_in("/tmp").unwrap(),
             elsewhere: None,
+            alone: None,
         };
         let path = |name: &str| world.dir.path().join(name);
         for dir in ["bin", "home", "worker", "repo"] {
@@ -210,6 +215,12 @@ impl World {
     pub fn alive(&self, word: &str) -> Vec<i32> {
         processes(|cmdline| cmdline.contains(word) && !cmdline.contains("entrepot"))
     }
+}
+
+/// The processes on the worker that serve this world.
+pub fn servers(world: &World) -> Vec<i32> {
+    let root = world.root().display().to_string();
+    processes(|c| c.contains(&root) && c.contains("worker\0--root"))
 }
 
 pub fn processes(matches: impl Fn(&str) -> bool) -> Vec<i32> {

@@ -1,7 +1,7 @@
 //! Many runs, some of them killed, must not leave anything that isn't meant to
 //! stay.
 
-use crate::world::{World, eventually, processes, signal, signal_group};
+use crate::world::{World, eventually, servers, signal, signal_group};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -33,12 +33,6 @@ fn names(path: &Path) -> BTreeSet<String> {
     entries
         .map(|entry| entry.file_name().into_string().unwrap())
         .collect()
-}
-
-/// The processes on the worker that serve this world.
-fn servers(world: &World) -> Vec<i32> {
-    let root = world.root().display().to_string();
-    processes(|c| c.contains(&root) && c.contains("worker\0--root"))
 }
 
 /// One run in a worktree, which it changes beforehand. Some are ended early in
@@ -114,6 +108,7 @@ fn many_runs_leave_only_what_is_meant_to_stay() {
     // Killed at the worst moment.
     fs::write(project.join("growth.1.tmp"), "1").unwrap();
     fs::create_dir_all(project.join("git.1-0.tmp/objects")).unwrap();
+    fs::write(project.join("git/complete.1.tmp"), "").unwrap();
     assert_eq!(world.sh("true").code, 0);
     eventually("it settles", || servers(&world).is_empty());
 
@@ -129,6 +124,8 @@ fn many_runs_leave_only_what_is_meant_to_stay() {
     assert_eq!(names(&root.join("bin")).len(), 1);
     // One copy for each worktree, and the one that made the last run.
     let inside = names(&project);
+    assert!(!inside.iter().any(|n| n.ends_with(".tmp")), "{inside:?}");
+    let inside = names(&project.join("git"));
     assert!(!inside.iter().any(|n| n.ends_with(".tmp")), "{inside:?}");
     let copies = names(&project)
         .iter()

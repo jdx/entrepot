@@ -3,6 +3,7 @@
 
 use crate::config::{Config, Shared};
 use crate::disk::{self, Space};
+use crate::queue;
 use crate::store::{Lock, ProjectDir, Store, by_usefulness, modified};
 use crate::unexplained;
 use entrepot_core::size::Size;
@@ -11,6 +12,7 @@ use entrepot_snapshot::{Objects, remove_all};
 use eyre::Result;
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -58,6 +60,7 @@ pub fn run(store: &Store, config: &Config, env: &[(OsString, OsString)]) -> Resu
         }
     }
 
+    let quiet = queue::is_empty(store)?;
     let recorded = shrink(store, config)?;
     store.empty_trash();
     store.make_room(config.min_free)?;
@@ -68,22 +71,23 @@ pub fn run(store: &Store, config: &Config, env: &[(OsString, OsString)]) -> Resu
         .iter()
         .map(|shared| check_shared(store, shared, env))
         .sum();
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)?
-        .as_secs();
-    let warning = unexplained::check(
-        &store.root.join("disk"),
-        now,
-        Space::of(&store.root)?,
-        recorded + shared,
-    )?;
-    store.set_note("disk", warning.as_deref())?;
+    let space = Space::of(&store.root)?;
+    // What a command is writing would look like something unknown.
+    if quiet && queue::is_empty(store)? {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_secs();
+        let file = store.root.join("disk");
+        let warning = unexplained::check(&file, now, space, recorded + shared)?;
+        store.set_note("disk", warning.as_deref())?;
+    }
 
     // Last, since these start other programs.
-    if store.deleted_marker().exists() {
-        let _ = fs::remove_file(store.deleted_marker());
-        // It keeps a note of every configuration that it was told to trust.
-        tidy(&["mise", "prune", "--configs", "--yes"], env);
+    let telling = store.telling_marker();
+    let _ = fs::rename(store.deleted_marker(), &telling);
+    // It keeps a note of every configuration that it was told to trust.
+    if telling.exists() && tidy(&["mise", "prune", "--configs", "--yes"], env) {
+        let _ = fs::remove_file(&telling);
     }
     Ok(())
 }
@@ -92,8 +96,9 @@ pub fn run(store: &Store, config: &Config, env: &[(OsString, OsString)]) -> Resu
 /// Git objects or wrote down how much a run had added. Only call this while no
 /// run uses the project.
 fn remove_partial(project: &ProjectDir) {
-    let packs = entries(&project.git().join("objects/pack")).into_iter();
-    for file in packs.chain(entries(&project.dir)) {
+    let git = project.git();
+    let dirs = [&project.dir, &git, &git.join("objects/pack")];
+    for file in dirs.into_iter().flat_map(|dir| entries(dir)) {
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         if name.starts_with("tmp_") || name.ends_with(".tmp") {
             let _ = remove_all(&file);
@@ -188,10 +193,10 @@ fn check_shared(store: &Store, shared: &Shared, env: &[(OsString, OsString)]) ->
     size
 }
 
-/// Run another tool's own command to tidy up. It isn't needed for anything, so
-/// that it is missing or fails doesn't matter. One that hangs would keep
-/// entrepot from ever tidying up again, so it is killed.
-fn tidy(command: &[impl AsRef<str>], env: &[(OsString, OsString)]) {
+/// Run another tool's own command to tidy up. One that hangs would keep
+/// entrepot from ever tidying up again, so it is killed. Returns whether there
+/// is nothing left to do, which includes that the tool doesn't exist.
+fn tidy(command: &[impl AsRef<str>], env: &[(OsString, OsString)]) -> bool {
     let child = Command::new(command[0].as_ref())
         .args(command[1..].iter().map(AsRef::as_ref))
         .env_clear()
@@ -202,17 +207,23 @@ fn tidy(command: &[impl AsRef<str>], env: &[(OsString, OsString)]) {
         .stderr(Stdio::null())
         .process_group(0)
         .spawn();
-    let Ok(mut child) = child else {
-        return;
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) => return e.kind() == io::ErrorKind::NotFound,
     };
     let start = Instant::now();
-    while matches!(child.try_wait(), Ok(None)) {
+    loop {
+        match child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) => return status.success(),
+            Err(_) => return false,
+        }
         if start.elapsed() > PATIENCE {
             // SAFETY: the group is the child's own, and it wasn't waited for, so
             // no other process has its number.
             unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
             let _ = child.wait();
-            return;
+            return false;
         }
         std::thread::sleep(Duration::from_millis(20));
     }

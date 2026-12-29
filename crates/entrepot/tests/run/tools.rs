@@ -1,6 +1,6 @@
 //! Projects that use mise, with a stand-in for it on the worker.
 
-use crate::world::{World, eventually};
+use crate::world::{World, eventually, servers};
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 
@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt as _;
 /// program that it should start doesn't exist.
 const MISE: &str = r#"#!/bin/sh
 echo "$*" >>"$HOME/calls"
-[ "$1" = exec ] || exit 0
+[ "$1" = exec ] || { [ ! -e "$HOME/broken" ]; exit; }
 shift 2
 command -v "$1" >/dev/null || { echo "mise: no $1" >&2; exit 1; }
 FROM_MISE=yes exec "$@"
@@ -72,4 +72,29 @@ fn mise_forgets_the_copies_that_were_deleted() {
     let cleaned = world.entrepot(&["clean"]).output().unwrap();
     assert!(cleaned.status.success());
     eventually("mise is told", || prune(&world));
+}
+
+#[test]
+fn mise_is_asked_again_when_it_could_not_forget() {
+    let world = world();
+    world.sh("true");
+    eventually("it settles", || servers(&world).is_empty());
+    let prunes = || {
+        let calls = calls(&world);
+        calls
+            .iter()
+            .filter(|c| c.contains("prune --configs"))
+            .count()
+    };
+    world.write("worker/broken", "");
+    assert!(world.entrepot(&["clean"]).status().unwrap().success());
+    eventually("it settles", || servers(&world).is_empty());
+    assert_eq!(prunes(), 1);
+    fs::remove_file(world.dir.path().join("worker/broken")).unwrap();
+    // Once it worked, there is nothing more to do.
+    for _ in 0..2 {
+        assert_eq!(world.sh("true").code, 0);
+        eventually("it settles", || servers(&world).is_empty());
+        assert_eq!(prunes(), 2);
+    }
 }

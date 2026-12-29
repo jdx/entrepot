@@ -7,7 +7,7 @@
 //! trash/                what is being deleted
 //! notes/  told          what to tell whoever runs a command next, and when it was
 //! disk                  how full the disk was lately
-//! deleted               there are deleted copies that other tools don't know of
+//! deleted*              there are deleted copies that other tools don't know of
 //! shared-<name>         the size of a directory that belongs to another tool, and
 //!                       its settings then
 //! projects/<project>/
@@ -133,6 +133,12 @@ impl Store {
         self.root.join("deleted")
     }
 
+    /// The same, while they are being told. Copies deleted meanwhile make a new
+    /// marker, and this one stays if telling them fails.
+    pub fn telling_marker(&self) -> PathBuf {
+        self.root.join("deleted.telling")
+    }
+
     pub fn projects(&self) -> Vec<ProjectDir> {
         names(&self.root.join("projects"))
             .into_iter()
@@ -212,7 +218,7 @@ impl Store {
         }
         self.empty_trash();
         for project in self.projects() {
-            project.delete_sent(Duration::ZERO)?;
+            let _ = project.delete_sent(Duration::ZERO);
         }
         for copy in by_usefulness(self.copies()) {
             if !disk::Space::of(&self.root)?.below(wanted) {
@@ -298,7 +304,8 @@ impl ProjectDir {
             let sent = modified(&file).and_then(|t| t.elapsed().ok());
             // One that isn't complete belongs to a process that was killed.
             if name.ends_with(".tmp") || sent.unwrap_or_default() >= age {
-                fs::remove_file(file)?;
+                // One that can't be deleted must not keep the others.
+                let _ = fs::remove_file(file);
             }
         }
         Ok(true)
@@ -815,5 +822,21 @@ mod tests {
         assert!(!project.store.make_room(u64::MAX).unwrap());
         assert!(a.copy.dir.exists());
         assert_eq!(project.copies().len(), 1);
+    }
+
+    #[test]
+    fn what_cannot_be_deleted_does_not_keep_the_rest() {
+        let (_dir, project) = project();
+        let copy = project.copy(1);
+        fs::create_dir_all(&copy.dir).unwrap();
+        for name in ["a", "b", "c"] {
+            // `remove_file` can't delete a directory.
+            fs::create_dir_all(project.blobs().join(name)).unwrap();
+            fs::write(project.blobs().join(format!("{name}-sent")), "x").unwrap();
+        }
+        assert!(!project.store.make_room(u64::MAX).unwrap());
+        assert!(!copy.dir.exists());
+        let left = names(&project.blobs());
+        assert!(!left.iter().any(|name| name.ends_with("sent")), "{left:?}");
     }
 }

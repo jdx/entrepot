@@ -31,6 +31,9 @@ use std::time::{Duration, Instant, SystemTime};
 /// is needed earlier. Build tools tidy their caches this way.
 const LEFTOVERS: Duration = Duration::from_secs(600);
 
+/// How long a run that ended may take to let go of the space it used.
+const LETTING_GO: Duration = Duration::from_secs(3);
+
 /// What to do about exit code 127.
 const MISSING: &str = "exit code 127 means that a program was not found on the worker. If the project needs it, add it to the project's mise.toml, for example with `mise use <tool>`. A system package has to be added to the setup of the worker itself";
 
@@ -150,7 +153,7 @@ impl<'a> Server<'a> {
         // The run before this one may still be letting go of the space it took.
         let start = Instant::now();
         while !self.store.make_room(self.config.min_free)? {
-            if start.elapsed() < Duration::from_secs(3) {
+            if start.elapsed() < LETTING_GO {
                 self.link.check()?;
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
@@ -347,6 +350,7 @@ impl<'a> Server<'a> {
     fn wait_for_slot(&self, ticket: &Ticket, mut reserve: u64) -> Result<u64> {
         let mut told = String::new();
         let mut made_room: Option<Instant> = None;
+        let mut full: Option<Instant> = None;
         loop {
             let reason = match ticket.try_start(&self.config, reserve)? {
                 Turn::Start => return Ok(reserve),
@@ -363,6 +367,15 @@ impl<'a> Server<'a> {
                     }
                     let space = Space::of(&self.store.root)?;
                     if !others_running && space.below(wanted) {
+                        if space.below(self.config.min_free)
+                            && full.get_or_insert_with(Instant::now).elapsed() < LETTING_GO
+                        {
+                            // The run that gave up its slot may still hold its copy.
+                            made_room = None;
+                            self.link.check()?;
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
                         self.ensure_free(&space)?;
                         // It is only a guess, and refusing would leave no way to
                         // correct it. A run that does fill the disk is stopped.
