@@ -17,10 +17,16 @@ It is made for coding agents, which can keep typing normal commands while the he
 
 ## Setup
 
-You need a Linux machine that `ssh` reaches without a prompt, with the same kind of processor as yours, and with Git and your build tools. entrepot copies itself there.
+You need a machine that `ssh` reaches without a prompt, with Git and your build tools. It has to run the same system on the same kind of processor as yours, or macOS on Apple silicon. entrepot copies itself there.
 
 ```sh
 cargo install --git https://github.com/jdx/entrepot entrepot
+```
+
+To use a Mac from Linux, entrepot has to contain its program for macOS too. In a checkout, this builds both:
+
+```sh
+mise run install
 ```
 
 Name the machine in `~/.config/entrepot/config.toml`:

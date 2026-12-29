@@ -862,3 +862,22 @@ fn a_worktree_that_is_newer_than_the_request_keeps_its_copy() {
     assert_eq!(finish(first).code, 0);
     assert!(second.wait().unwrap().success());
 }
+
+#[test]
+fn a_worker_of_another_kind_is_refused() {
+    let mut world = World::new();
+    script(&world, "other/uname", "#!/bin/sh\necho Plan9 mips\n");
+    let text = format!(
+        "#!/bin/sh\nfor a; do shift; case $a in PATH=*) a=PATH={}:${{a#PATH=}};; esac; \
+         set -- \"$@\" \"$a\"; done\nexec \"$@\"\n",
+        world.dir.path().join("other").display()
+    );
+    world.wrapper = script(&world, "elsewhere", &text);
+    let result = world.sh("echo never");
+    assert_eq!((result.code, &*result.stdout), (125, ""));
+    assert!(
+        result.stderr.contains("it runs Plan9 mips"),
+        "{}",
+        result.stderr
+    );
+}

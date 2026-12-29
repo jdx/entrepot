@@ -2,12 +2,15 @@ min_version = "2026.12.0"
 
 [tools]
 arbitre = { version = "latest", minimum_release_age = "0s" }
+cargo-zigbuild = "latest"
 hk = { version = "latest", minimum_release_age = "0s" }
 mr-boxington = { version = "latest", minimum_release_age = "0s" }
 pkl = "latest"
 shellcheck = "latest"
 shfmt = "latest"
 usage = { version = "latest", minimum_release_age = "0s" }
+# Links the program for macOS on Linux. cargo-zigbuild has to know the version.
+zig = "0.14"
 
 [wrappers.cargo]
 command = "mbx"
@@ -16,6 +19,19 @@ env = { MBX_CARGO_SHIM_MODE = "1" }
 [tasks.build]
 description = "Build the debug binary"
 run = "cargo build"
+
+[tasks."build:macos"]
+description = "Build the program for macOS, also on Linux"
+run = [
+  "rustup target add aarch64-apple-darwin",
+  "cargo-zigbuild zigbuild --release --target aarch64-apple-darwin --package entrepot",
+]
+
+[tasks.install]
+description = "Install entrepot with the program for macOS in it"
+depends = ["build:macos"]
+run = "cargo install --locked --path crates/entrepot"
+env = { ENTREPOT_MACOS_PROGRAM = "{{config_root}}/target/aarch64-apple-darwin/release/entrepot" }
 
 [tasks.test]
 description = "Run all tests"

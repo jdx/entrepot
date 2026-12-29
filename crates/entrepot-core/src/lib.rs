@@ -34,6 +34,10 @@ pub fn sh_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
+/// Tells which sources a program was built from. A program contains this text,
+/// so that a build can check the one for another system that it takes in.
+pub const BUILD: &str = concat!("entrepot build ", env!("ENTREPOT_BUILD"), ";");
+
 #[cfg(test)]
 mod tests {
     use super::*;

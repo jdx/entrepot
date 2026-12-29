@@ -64,6 +64,8 @@ projects/<project>/
   <n>/                a copy: the worktree in `work/<project>`, and what entrepot recorded about it
 ```
 
+A program for Linux can contain the one for macOS, and copies that to a Mac. Both ends have to be the same build, so each program contains a hash of the sources it was built from, and the build fails if the two differ. On a Mac, the copied program has the hash of the Linux program in its name, not its own.
+
 There is no daemon and nothing to install. One process serves one connection. Processes coordinate through file locks, which the kernel releases however a process ends.
 
 Commands get a temporary directory of their own, `/tmp/entrepot-<id>`, which is deleted afterwards. On macOS it is `e-<id>` in the account's own temporary directory, with a file `e-<id>.processes` beside it. It isn't in `/private/tmp`, because sandboxes often let every program use that, so a test of one could give another result than it does without entrepot. The name is short because the path of a Unix socket has to be.
@@ -152,7 +154,7 @@ The worker never connects back, and gets no credentials unless one is named with
 
 ## Limits
 
-- Both machines have to run the same system, Linux or macOS, on the same kind of processor, and the worker needs Git.
+- A worker runs the same system on the same kind of processor as the machine that asks, or macOS on Apple silicon. It needs Git.
 - `stdin` is empty, and there is no terminal.
 - The worktree has another path there. Tools that print absolute paths show that one.
 - Files that commands create aren't brought back.

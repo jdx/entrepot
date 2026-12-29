@@ -47,6 +47,8 @@ pub fn serve(root: &Path) -> Result<()> {
     let began = SystemTime::now();
     output.write_all(MAGIC)?;
     process::adopt_orphans();
+    // Keeps it in the program, where a build looks for it.
+    std::hint::black_box(entrepot_core::BUILD);
     let (link, rx) = Link::start(input, output);
     let result = Server::new(root, &link, &rx, began).and_then(|server| server.serve());
     if let Err(error) = result {
