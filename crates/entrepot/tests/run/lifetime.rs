@@ -12,11 +12,12 @@ use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::time::{Duration, Instant};
 
 /// A number of seconds that no other test uses, to recognise a `sleep` by.
+/// A minute is longer than any test waits, and ends what a failed one leaves.
 fn unique() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("86{}{n:02}", std::process::id())
+    format!("60.{}{n:02}", std::process::id())
 }
 
 /// Much less than what would go on otherwise, and much more than it takes, since
@@ -68,18 +69,21 @@ fn a_command_that_ignores_the_interrupt_is_killed() {
     assert!(took.as_secs() >= 4, "{took:?}");
     eventually("it ends", || world.alive(&sleep).is_empty());
 
-    // A second interrupt doesn't wait. Without it, the command can't end before
-    // the 5 seconds are over, so once is proof, and a slow machine gets more
-    // than one chance.
-    let at_once = (0..3).any(|_| {
+    // A second interrupt doesn't wait. Only the worker says 137, and without the
+    // second one it can't before the 5 seconds are over. So once is proof. A
+    // slow machine gets more chances, since entrepot itself gives up after a
+    // second and says 130.
+    let at_once = (0..10).any(|_| {
         let child = world.start_ready(&format!("trap '' INT TERM; echo ready; sleep {sleep}"));
         let begin = Instant::now();
         signal(child.id(), libc::SIGINT);
         std::thread::sleep(Duration::from_millis(200));
         signal(child.id(), libc::SIGINT);
-        assert!(finish(child).code >= 128);
+        let code = finish(child).code;
+        let took = begin.elapsed();
+        assert!([130, 137].contains(&code), "{code}");
         eventually("it ends", || world.alive(&sleep).is_empty());
-        begin.elapsed() < Duration::from_secs(5)
+        code == 137 && took < Duration::from_secs(5)
     });
     assert!(at_once);
 }
@@ -345,7 +349,12 @@ fn an_interrupt_during_the_snapshot_ends_it() {
     let begin = Instant::now();
     // As a terminal does it, so Git gets it as well.
     signal_group(child.id(), libc::SIGINT);
-    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGINT));
+    let mut status = None;
+    eventually("it ends", || {
+        status = child.try_wait().unwrap();
+        status.is_some()
+    });
+    assert_eq!(status.unwrap().signal(), Some(libc::SIGINT));
     assert!(begin.elapsed() < SOON, "{:?}", begin.elapsed());
     eventually("what Git started ends", || world.alive(&sleep).is_empty());
 }
