@@ -73,6 +73,19 @@ fn interrupted() -> Option<i32> {
     }
 }
 
+/// Like [`interrupted`], for when the connection has just closed. Whoever stops
+/// a whole tree of processes may get to `ssh` a moment before they get to us.
+fn interrupted_just_now() -> Option<i32> {
+    let begin = Instant::now();
+    loop {
+        let code = interrupted();
+        if code.is_some() || begin.elapsed() > Duration::from_millis(500) {
+            return code;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 enum Attempt {
     Done(i32),
     /// This file changed after the snapshot was taken and before it was sent.
@@ -450,11 +463,12 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    fn next(&self) -> Result<Frame<FromWorker>> {
+    /// None if the connection closed.
+    fn next(&self) -> Result<Option<Frame<FromWorker>>> {
         match self.frames.recv() {
-            Ok(Ok(Some(frame))) => Ok(frame),
+            Ok(Ok(Some(frame))) => Ok(Some(frame)),
             Ok(Err(e)) if !e.is::<io::Error>() => Err(e),
-            Ok(Ok(None) | Err(_)) | Err(_) => Err(self.lost()),
+            Ok(Ok(None) | Err(_)) | Err(_) => Ok(None),
         }
     }
 
@@ -467,7 +481,13 @@ impl<'a> Session<'a> {
     fn converse(&self, snapshot: Option<&Snapshot>) -> Result<Answer> {
         let mut closed = [false; 2];
         loop {
-            match self.next()? {
+            let Some(frame) = self.next()? else {
+                return match interrupted_just_now() {
+                    Some(code) => Ok(Answer::Exit(code)),
+                    None => Err(self.lost()),
+                };
+            };
+            match frame {
                 Frame::Output(stream, data) => {
                     let closed = &mut closed[stream as usize];
                     if *closed {

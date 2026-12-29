@@ -126,6 +126,22 @@ fn server(world: &World) -> u32 {
 }
 
 #[test]
+fn an_interrupt_that_also_closes_the_connection_is_still_an_interrupt() {
+    let world = World::new();
+    let sleep = unique();
+    let child = world.start_ready(&format!("echo ready; sleep {sleep}"));
+    // Whoever stops a whole tree of processes ends ssh too, here first.
+    signal(server(&world), libc::SIGKILL);
+    signal(child.id(), libc::SIGTERM);
+    let result = finish(child);
+    assert_eq!(result.code, 128 + libc::SIGTERM, "{}", result.stderr);
+    assert!(!result.stderr.contains("error"), "{}", result.stderr);
+    // It ends what the killed worker left.
+    assert_eq!(world.sh("echo fine").stdout, "fine\n");
+    eventually("it ends", || world.alive(&sleep).is_empty());
+}
+
+#[test]
 fn a_connection_that_goes_silent_ends_the_command() {
     // Nothing closes here, as when a cable is pulled.
     let world = World::new();

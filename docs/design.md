@@ -91,6 +91,7 @@ Commands run at a lower priority than other work on the machine.
 | `entrepot` is killed, or the connection closes | The worker does the same, starting with `SIGTERM` |
 | The connection goes silent | Both ends give up after 30 seconds without a single byte |
 | The worker doesn't get ready, as when its login shell hangs | The run here fails with 125 after a minute without progress |
+| The same signal also ends `ssh`, as when a whole tree of processes is stopped | The run ends with the signal's code, such as 143, not with 125 |
 | The worker's process fails | The command is killed, and the run here fails with 125 |
 | The worker's process is killed | The run here fails with 125. The next run ends what is left of it |
 | The output's reader goes away, as with `\| head` | The command's pipe is closed too |
