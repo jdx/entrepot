@@ -231,6 +231,41 @@ fn a_copy_that_a_command_made_read_only_can_be_replaced() {
 }
 
 #[test]
+fn a_copy_whose_own_directory_is_read_only_can_be_used() {
+    let world = World::new();
+    for flags in [&[][..], &["--fresh"]] {
+        world.sh("chmod 555 . .. ../..");
+        let result = world.run_with(flags, &["ls"]);
+        assert_eq!(result.stdout, "file\n", "{flags:?}: {}", result.stderr);
+    }
+}
+
+#[test]
+fn nothing_is_deleted_through_a_link_in_a_read_only_copy() {
+    let world = World::new();
+    for flags in [&[][..], &["--fresh"]] {
+        world.write("outside/repo/precious", "x");
+        let outside = world.dir.path().join("outside");
+        for dir in [&outside, &outside.join("repo")] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        world.sh(&format!(
+            "cd ../.. && mv work old && ln -s '{}' work && chmod 555 .",
+            outside.display()
+        ));
+        let result = world.run_with(flags, &["ls"]);
+        assert!(outside.join("repo/precious").exists(), "{flags:?}");
+        for dir in [&outside, &outside.join("repo")] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "{flags:?}");
+        }
+        assert_eq!(result.stdout, "file\n", "{flags:?}: {}", result.stderr);
+        // For the next round.
+        assert!(world.entrepot(&["clean"]).status().unwrap().success());
+    }
+}
+
+#[test]
 fn something_that_cannot_be_deleted_does_not_stop_the_tidying() {
     let world = World::new();
     world.sh("true");

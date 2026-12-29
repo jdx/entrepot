@@ -137,7 +137,9 @@ impl Store {
             .join(format!("{}-{n}", std::process::id()));
         remove_all(&to)?;
         let moved = fs::rename(path, &to).or_else(|e| {
-            if e.kind() != io::ErrorKind::PermissionDenied {
+            // For a link, it would change what the link points to.
+            let real = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+            if e.kind() != io::ErrorKind::PermissionDenied || !real {
                 return Err(e);
             }
             // A directory that a command made read-only can't be moved.
@@ -585,6 +587,25 @@ mod tests {
         assert!(copy.delete_if_idle().unwrap());
         copy.store.empty_trash();
         assert!(names(&copy.store.root.join("trash")).is_empty());
+    }
+
+    #[test]
+    fn discarding_a_link_leaves_its_target_alone() {
+        let (dir, project) = project();
+        let target = dir.path().join("target");
+        let closed = dir.path().join("closed");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&closed).unwrap();
+        std::os::unix::fs::symlink(&target, closed.join("link")).unwrap();
+        let set = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set(&target, 0o755);
+        set(&closed, 0o555);
+        let _ = project.store.discard(&closed.join("link"));
+        set(&closed, 0o755);
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
     }
 
     #[test]

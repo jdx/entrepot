@@ -178,6 +178,7 @@ impl<'a> Server<'a> {
 
         let begin = Instant::now();
         let tree = copy.worktree(&request.project.name);
+        apply::prepare(&tree)?;
         if request.fresh {
             self.store.discard(&tree.work())?;
         } else if chosen.origin == Origin::Inherited {
@@ -342,7 +343,7 @@ impl<'a> Server<'a> {
             }
             // Something in the copy is in the way. Copies are disposable.
             self.store
-                .discard(&tree.tree())
+                .discard(&tree.work())
                 .wrap_err_with(|| format!("could not replace a broken copy ({error:#})"))?;
             apply()
         })

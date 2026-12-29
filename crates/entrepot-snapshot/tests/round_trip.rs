@@ -1421,6 +1421,25 @@ fn a_link_above_the_worktree_is_not_followed() {
 }
 
 #[test]
+fn a_link_in_a_read_only_copy_is_not_followed() {
+    let world = World::new();
+    world.sync();
+    let dir = world.copy().dir;
+    let outside = world.dir.path().join("outside");
+    write(&outside.join("repo/precious"), "x");
+    for round in 0..2 {
+        fs::rename(dir.join("work"), dir.join(format!("old{round}"))).unwrap();
+        symlink(&outside, dir.join("work")).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        if round == 1 {
+            apply::hand_over(&world.copy()).unwrap();
+        }
+        world.sync();
+        assert!(outside.join("repo/precious").exists());
+    }
+}
+
+#[test]
 fn git_storage_appears_complete() {
     let world = World::new();
     let state = world.take().git;
