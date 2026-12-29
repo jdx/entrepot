@@ -446,13 +446,15 @@ impl<'a> Server<'a> {
         };
         let argv = request.command.argv.iter().cloned();
         let argv: Vec<_> = argv.map(OsString::from_vec).collect();
-        let waiting = tmp.join("waiting");
+        // Not in the command's temporary directory: the command must not be able
+        // to make one by accident.
+        let waiting = copy.dir.join("waiting");
         let tools = mise_config(&request.manifest, &request.command.cwd)
             .and_then(|config| Some((config, find_program(&job.env, "mise")?)));
         if let Some((config, mise)) = &tools {
             self.install_tools(&mut job, copy, mise, *config)?;
             job.argv = with_mise(mise, &waiting, &argv)?;
-            File::create(&waiting)?;
+            copy.write("waiting", "")?;
         } else {
             job.argv = argv.clone();
         }
@@ -464,29 +466,29 @@ impl<'a> Server<'a> {
             None => Ok(growth.check()),
             full => Ok(full),
         };
-        let mut outcome = job.run(self.link, &mut guard)?;
+        let mut outcome = job.run(self.link, &mut guard);
         if let Some((config, mise)) = &tools {
-            let failed = |outcome: &Outcome| {
-                matches!(outcome, Outcome::Exit(_)) && waiting.exists() && !self.link.is_stopped()
-            };
             // The tools may have been deleted since they were installed.
-            if failed(&outcome) && job::all_collected() {
+            if waiting.exists()
+                && matches!(outcome, Ok(Outcome::Exit(_)))
+                && !self.link.is_stopped()
+                && job::all_collected()
+            {
                 self.link
                     .status("mise could not start the command, trying again");
-                copy.write("tools", "")?;
-                if let Err(e) = self.install_tools(&mut job, copy, mise, *config) {
-                    self.link.check()?;
-                    return Ok(FromWorker::NotStarted(format!("{e:#}")));
-                }
-                job.argv = with_mise(mise, &waiting, &argv)?;
-                outcome = job.run(self.link, &mut guard)?;
+                outcome = (|| {
+                    copy.write("tools", "")?;
+                    self.install_tools(&mut job, copy, mise, *config)?;
+                    job.argv = with_mise(mise, &waiting, &argv)?;
+                    job.run(self.link, &mut guard)
+                })();
             }
-            if failed(&outcome) {
-                return Ok(FromWorker::NotStarted(
-                    "`mise exec` failed, so the command was not started".into(),
-                ));
+            if waiting.exists() {
+                let _ = fs::remove_file(&waiting);
+                return self.not_started(outcome);
             }
         }
+        let outcome = outcome?;
         // Not worth losing the result for, as on a full disk.
         let _ = apply::finished(tree);
         let result = match outcome {
@@ -507,6 +509,22 @@ impl<'a> Server<'a> {
             self.link.status(MISSING);
         }
         Ok(result)
+    }
+
+    /// What to report when mise didn't get as far as the command.
+    fn not_started(&self, outcome: Result<Outcome>) -> Result<FromWorker> {
+        match self.link.stops().first() {
+            // It was interrupted, whatever mise made of that.
+            Some(Stop::Signal(signal)) => return Ok(FromWorker::Exit(Exit::Signal(*signal))),
+            Some(Stop::Gone) => return Err(Stop::Gone.into()),
+            None => {}
+        }
+        let why = match outcome {
+            Ok(Outcome::Guard(_)) => "it ran out of space while mise was starting the command, so the command was not started".into(),
+            Ok(_) => "`mise exec` failed, so the command was not started".into(),
+            Err(e) => format!("{e:#}"),
+        };
+        Ok(FromWorker::NotStarted(why))
     }
 
     /// Why the disk is too full to go on, after deleting what can be deleted.

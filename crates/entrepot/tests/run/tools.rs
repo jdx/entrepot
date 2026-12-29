@@ -1,6 +1,6 @@
 //! Projects that use mise, with a stand-in for it on the worker.
 
-use crate::world::{World, eventually, servers};
+use crate::world::{World, eventually, finish, servers, signal, wait_ready};
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 
@@ -10,6 +10,8 @@ const MISE: &str = r#"#!/bin/sh
 echo "$*" >>"$HOME/calls"
 if [ "$1" = install ] && [ -e "$HOME/repairable" ]; then rm "$HOME/unusable" "$HOME/repairable"; fi
 [ "$1" = exec ] || { [ ! -e "$HOME/broken" ]; exit; }
+[ ! -e "$HOME/large" ] || { head -c 30000000 /dev/zero >"$TMPDIR/large"; echo ready; sleep 61.25; }
+[ ! -e "$HOME/slow" ] || { trap 'exit 1' INT; echo ready; while :; do sleep 0.1; done; }
 [ ! -e "$HOME/unusable" ] || { echo "mise: a tool is missing" >&2; exit 1; }
 shift 2
 command -v "$1" >/dev/null || { echo "mise: no $1" >&2; exit 1; }
@@ -172,4 +174,33 @@ fn tools_that_were_deleted_are_installed_again() {
     );
     let calls = calls(&world);
     assert_eq!(calls.iter().filter(|c| c.starts_with("install")).count(), 2);
+}
+
+#[test]
+fn a_command_cannot_look_as_if_it_had_not_started() {
+    let world = world();
+    let script = "touch \"$TMPDIR/waiting\" waiting; exit 3";
+    let result = world.run_with(&["--not-started", "75"], &["sh", "-c", script]);
+    assert_eq!(result.code, 3, "{}", result.stderr);
+    assert!(!result.stderr.contains("trying again"), "{}", result.stderr);
+}
+
+#[test]
+fn a_run_that_is_stopped_before_the_command_started_did_not_start_it() {
+    let world = world();
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '10MiB'\n");
+    world.write("worker/large", "");
+    let result = world.run_with(&["--not-started", "75"], &["touch", "started"]);
+    assert_eq!(result.code, 75, "{}", result.stderr);
+    assert!(result.stderr.contains("not started"), "{}", result.stderr);
+    fs::remove_file(world.dir.path().join("worker/large")).unwrap();
+    // An interrupt is still reported as one, not as what mise made of it.
+    world.write("worker/slow", "");
+    let args = ["run", "--not-started", "75", "--", "touch", "started"];
+    let mut child = world.entrepot(&args).spawn().unwrap();
+    wait_ready(&mut child);
+    signal(child.id(), libc::SIGINT);
+    let result = finish(child);
+    assert_eq!(result.code, 130, "{}", result.stderr);
+    assert!(world.in_copies("started").is_empty());
 }
