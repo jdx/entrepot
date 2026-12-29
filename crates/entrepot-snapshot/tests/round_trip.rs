@@ -1497,6 +1497,13 @@ fn files_of_the_copy_that_a_command_replaced_are_made_again() {
             unchanged(what);
         }
     }
+    // Git doesn't take it for a repository then.
+    for part in ["objects", "refs", "info"] {
+        remove_all(&dir.join("scan.git").join(part)).unwrap();
+        write(&dir.join("scan.git").join(part), "a file");
+        apply::hand_over(&world.copy()).unwrap();
+        world.apply(&world.take());
+    }
     // Reading it would wait forever.
     fs::remove_file(dir.join("state")).unwrap();
     let made = Command::new("mkfifo").arg(dir.join("state")).status();

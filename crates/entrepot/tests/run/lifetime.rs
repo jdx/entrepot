@@ -1,7 +1,7 @@
 //! Commands end when they should, whatever happens to either side.
 
 use crate::world::{World, eventually, finish, processes, read_until, signal};
-use entrepot_core::protocol::{FromWorker, MAGIC, SILENCE, STARTUP, Sender};
+use entrepot_core::protocol::{Frame, FromWorker, MAGIC, SILENCE, STARTUP, Sender, receive};
 use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -493,23 +493,28 @@ fn an_interrupt_in_the_last_attempt_is_not_a_failure() {
     // What the worker says about the fifth request arrives late.
     let rest = format!(
         "if [ \"$n\" -eq 5 ]; then\n\
-         tee \"$0.sent\" | \"$@\" | {{ head -c {}; until [ -e \"$0.go\" ]; do sleep 0.02; done; cat; }}\n\
+         \"$@\" | tee \"$0.said\" | {{ head -c {}; until [ -e \"$0.go\" ]; do sleep 0.02; done; cat; }}\n\
          exit\nfi",
         MAGIC.len()
     );
     keep_changing(&mut world, &rest);
-    let marker = unique();
-    let child = world.start(&format!("echo {marker}"));
-    eventually("the last request is sent", || {
-        let sent = fs::read(world.dir.path().join("changing.sent")).unwrap_or_default();
-        String::from_utf8_lossy(&sent).contains(&marker)
+    let child = world.start("echo never");
+    eventually("the worker asks for the file", || {
+        let said = fs::read(world.dir.path().join("changing.said")).unwrap_or_default();
+        let mut said = said.get(MAGIC.len()..).unwrap_or_default();
+        // Up to a message that isn't complete yet.
+        std::iter::from_fn(|| receive(&mut said).ok().flatten()).any(|frame| {
+            matches!(frame, Frame::Message(FromWorker::Need { files, .. }) if !files.is_empty())
+        })
     });
-    // Until it has asked for the file.
-    std::thread::sleep(Duration::from_millis(500));
+    // So that it can't answer the interrupt first.
+    let server = server(&world);
+    signal(server, libc::SIGSTOP);
     signal(child.id(), libc::SIGINT);
     std::thread::sleep(Duration::from_millis(200));
     world.write("changing.go", "");
     let result = finish(child);
+    signal(server, libc::SIGCONT);
     assert_eq!(result.code, 130, "{}", result.stderr);
 }
 

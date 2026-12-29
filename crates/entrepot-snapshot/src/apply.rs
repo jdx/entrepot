@@ -532,8 +532,13 @@ fn remove_like_git(copy: &CopyDir, path: &[u8]) -> Result<bool> {
 /// Whether the repository of [`prepare_scan`] is there, without links.
 fn has_scan(copy: &CopyDir) -> Result<bool> {
     let scan = copy.scan();
-    if !usable_dir(&scan)? || !usable_dir(&scan.join("info"))? {
+    if !usable_dir(&scan)? {
         return Ok(false);
+    }
+    for dir in ["objects", "refs", "info"] {
+        if !usable_dir(&scan.join(dir))? {
+            return Ok(false);
+        }
     }
     for file in ["HEAD", "config", "info/exclude"] {
         if !lstat(&scan.join(file))?.is_some_and(|meta| meta.is_file()) {
