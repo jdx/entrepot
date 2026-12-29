@@ -71,7 +71,14 @@ impl World {
     }
 
     pub fn git(&self, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let mut git = Command::new("git");
+        // In a Git hook they name the repository that is being committed to.
+        for (name, _) in std::env::vars_os() {
+            if name.as_encoded_bytes().starts_with(b"GIT_") {
+                git.env_remove(name);
+            }
+        }
+        let out = git
             .current_dir(self.repo())
             .args(["-c", "user.name=a", "-c", "user.email=a@example.com"])
             .args(args)

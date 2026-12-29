@@ -7,7 +7,7 @@ mod identity;
 mod run;
 mod ssh;
 
-pub use run::{RunOptions, clean, run};
+pub use run::{RunOptions, clean, run, say};
 
 /// The exit code when entrepot itself failed, so the command has no result.
 /// `docker run`, `env` and `timeout` use the same one.

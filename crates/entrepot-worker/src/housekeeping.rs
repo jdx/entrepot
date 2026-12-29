@@ -21,7 +21,8 @@ pub fn run(store: &Store, config: &Config) -> Result<()> {
 
     for copy in store.copies() {
         if copy.idle() > config.max_idle {
-            copy.delete_if_idle()?;
+            // Whatever fails here must not keep the rest from being tidied.
+            let _ = copy.delete_if_idle();
         }
     }
     for project in store.projects() {
@@ -29,7 +30,7 @@ pub fn run(store: &Store, config: &Config) -> Result<()> {
             continue;
         };
         if project.copies().is_empty() && old(&project.dir, config.max_idle) {
-            store.discard(&project.dir)?;
+            let _ = store.discard(&project.dir);
             continue;
         }
         // The copies have their content by now. A file that another worktree
@@ -44,7 +45,7 @@ pub fn run(store: &Store, config: &Config) -> Result<()> {
             }
         }
         if project.git().join("HEAD").exists() {
-            Objects::tidy(&project.git())?;
+            let _ = Objects::tidy(&project.git());
         }
     }
     for binary in fs::read_dir(store.root.join("bin"))?.flatten() {
@@ -66,7 +67,7 @@ pub fn run(store: &Store, config: &Config) -> Result<()> {
         if total <= config.max_size {
             break;
         }
-        if copy.delete_if_idle()? {
+        if copy.delete_if_idle().unwrap_or(false) {
             total -= size;
         }
     }
@@ -74,7 +75,7 @@ pub fn run(store: &Store, config: &Config) -> Result<()> {
         if total <= config.max_size {
             break;
         }
-        if project.delete_if_unused()? {
+        if project.delete_if_unused().unwrap_or(false) {
             total -= size;
         }
     }

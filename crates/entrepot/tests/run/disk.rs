@@ -1,8 +1,10 @@
 //! Limits on the worker's disk.
 
 use crate::world::{World, eventually};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 #[test]
 fn nothing_starts_when_too_little_is_free() {
@@ -169,4 +171,34 @@ fn a_disk_that_fills_up_is_not_taken_for_a_failing_command() {
         "{}",
         result.stderr
     );
+}
+
+#[test]
+fn a_copy_that_a_command_made_read_only_can_be_replaced() {
+    let world = World::new();
+    world.sh("echo x >x.ignored; chmod 555 .");
+    let result = world.run_with(&["--fresh"], &["ls"]);
+    assert_eq!(result.stdout, "file\n", "{}", result.stderr);
+    world.sh("chmod 555 . ..");
+    assert!(world.entrepot(&["clean"]).status().unwrap().success());
+    assert_eq!(world.copies(), 0);
+}
+
+#[test]
+fn something_that_cannot_be_deleted_does_not_stop_the_tidying() {
+    let world = World::new();
+    world.sh("true");
+    let root = world.root();
+    let bad = root.join("projects/bad-1");
+    std::fs::create_dir_all(bad.join("1/repo")).unwrap();
+    let read_only = std::fs::Permissions::from_mode(0o555);
+    std::fs::set_permissions(&bad, read_only).unwrap();
+    let old = root.join("bin/entrepot-old");
+    std::fs::write(&old, "").unwrap();
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+    let file = std::fs::File::options().write(true).open(&old).unwrap();
+    file.set_modified(long_ago).unwrap();
+    world.sh("true");
+    eventually("the old build is deleted", || !old.exists());
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
 }

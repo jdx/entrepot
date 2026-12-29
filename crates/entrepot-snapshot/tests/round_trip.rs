@@ -1369,3 +1369,29 @@ fn a_socket_that_appears_during_the_snapshot_is_named() {
     assert!(snapshot.manifest.get(b"a").is_none());
     assert_eq!(snapshot.left_out, ["a"]);
 }
+
+#[test]
+fn first_runs_at_once_find_complete_git_storage() {
+    let world = World::new();
+    let state = world.take().git;
+    for round in 0..15 {
+        let dir = world.dir.path().join(format!("storage-{round}"));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    Objects::open(&dir, &state).unwrap();
+                    let out = git_in(&dir)
+                        .arg("--git-dir")
+                        .arg(&dir)
+                        .args(["cat-file", "--batch-all-objects", "--batch-check"])
+                        .output()
+                        .unwrap();
+                    assert!(out.status.success(), "{out:?}");
+                });
+            }
+        });
+    }
+    let names = fs::read_dir(world.dir.path()).unwrap().flatten();
+    let left = names.filter(|e| e.file_name().to_string_lossy().contains(".tmp"));
+    assert_eq!(left.count(), 0);
+}

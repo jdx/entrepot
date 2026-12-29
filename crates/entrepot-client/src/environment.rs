@@ -19,7 +19,9 @@ const NAMES: &[&str] = &[
     "FORCE_COLOR",
     "LANG",
     "LANGUAGE",
+    "MIRIFLAGS",
     "NO_COLOR",
+    "RUSTC_BOOTSTRAP",
     "RUSTDOCFLAGS",
     "RUSTFLAGS",
     "RUSTUP_TOOLCHAIN",
@@ -53,7 +55,9 @@ const LOCAL: &[&str] = &[
 const SECRET: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "API_KEY"];
 
 fn is_sent(name: &str) -> bool {
-    (NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p)))
+    // The same as `RUSTFLAGS`, for one target.
+    let flags = name.starts_with("CARGO_TARGET_") && name.ends_with("FLAGS");
+    (flags || NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p)))
         && !LOCAL.contains(&name)
         && !SECRET.iter().any(|s| name.contains(s))
 }
@@ -98,6 +102,8 @@ mod tests {
             ("RUSTFLAGS", "-D warnings"),
             ("RUST_LOG", "debug"),
             ("CARGO_REGISTRY_TOKEN", "x"),
+            ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "-C a"),
+            ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "/x"),
             ("RUST_SECRET", "x"),
             ("CARGO_BUILD_TARGET_DIR", "/x"),
             ("GITHUB_TOKEN", "x"),
@@ -121,7 +127,14 @@ mod tests {
 
     #[test]
     fn options_are_sent_and_secrets_are_not() {
-        assert_eq!(names(&[]), ["RUSTFLAGS=-D warnings", "RUST_LOG=debug"]);
+        assert_eq!(
+            names(&[]),
+            [
+                "RUSTFLAGS=-D warnings",
+                "RUST_LOG=debug",
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C a"
+            ]
+        );
     }
 
     #[test]
@@ -130,6 +143,7 @@ mod tests {
             names(&["DATABASE_URL", "RUST_LOG=info", "NEW=a=b"]),
             [
                 "RUSTFLAGS=-D warnings",
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C a",
                 "DATABASE_URL=x",
                 "RUST_LOG=info",
                 "NEW=a=b"

@@ -1,8 +1,10 @@
 //! Commands end when they should, whatever happens to either side.
 
 use crate::world::{World, eventually, finish, processes, signal};
+use std::fs;
 use std::io::{BufRead as _, BufReader};
-use std::os::unix::process::ExitStatusExt as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::Child;
 use std::time::{Duration, Instant};
 
@@ -249,4 +251,157 @@ fn nothing_stays_in_the_temporary_directory() {
     let dir = std::path::PathBuf::from(result.stdout.trim_end());
     assert!(dir.is_absolute() && dir != std::env::temp_dir());
     eventually("it is deleted", || !dir.exists());
+}
+
+#[test]
+fn a_snapshot_that_takes_long_does_not_lose_the_connection() {
+    // Git runs this script when it lists the files. It is slower than the time
+    // after which a silent connection counts as lost.
+    let world = World::new();
+    world.write(
+        "slow",
+        "#!/bin/sh\n[ -e \"$0.done\" ] || { >\"$0.done\"; sleep 13; }\nexit 1\n",
+    );
+    let slow = world.dir.path().join("slow");
+    fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+    world.git(&["config", "core.fsmonitor", slow.to_str().unwrap()]);
+    let begin = Instant::now();
+    let result = world.sh("echo fine");
+    assert!(begin.elapsed() > Duration::from_secs(12));
+    assert_eq!(
+        (result.code, &*result.stdout),
+        (0, "fine\n"),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn waiting_for_a_project_that_is_being_tidied_can_be_interrupted() {
+    let world = World::new();
+    world.sh("true");
+    let project = fs::read_dir(world.root().join("projects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name();
+    let lock = fs::File::open(world.root().join("locks").join(project)).unwrap();
+    // Housekeeping after the run has it for a moment.
+    lock.lock().unwrap();
+    let child = world.start("echo never");
+    std::thread::sleep(Duration::from_secs(1));
+    let begin = Instant::now();
+    signal(child.id(), libc::SIGINT);
+    let result = finish(child);
+    assert_eq!((result.code, &*result.stdout), (130, ""));
+    assert!(
+        begin.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        begin.elapsed()
+    );
+}
+
+#[test]
+fn files_of_another_worktree_go_even_if_the_first_run_is_interrupted() {
+    let world = World::new();
+    world.worker_config("max_jobs = 1\nmin_free = '1MiB'\nmin_free_memory = '1MiB'");
+    let run = |dir: &std::path::Path, script: &str| {
+        let mut command = world.entrepot(&["run", "--", "sh", "-c", script]);
+        command.current_dir(dir).process_group(0);
+        command
+    };
+    let worktree = |name: &str| {
+        world.git(&["worktree", "add", "-q", "-b", name, &format!("../{name}")]);
+        world.dir.path().join(name)
+    };
+    let gone = worktree("gone");
+    let out = run(&gone, "echo secret >x.ignored").output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+
+    // The only slot is taken, so the next one gets the copy and then waits.
+    let mut first = start(&world, "echo ready; sleep 60");
+    world.git(&["worktree", "remove", "--force", "../gone"]);
+    let next = worktree("next");
+    let mut second = run(&next, "true").spawn().unwrap();
+    let mut err = BufReader::new(second.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("waiting for a free slot") {
+        line.clear();
+        assert_ne!(err.read_line(&mut line).unwrap(), 0);
+    }
+    signal(second.id(), libc::SIGINT);
+    second.wait().unwrap();
+    first.kill().unwrap();
+    first.wait().unwrap();
+
+    let out = run(&next, "ls").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "file\n");
+}
+
+#[test]
+fn a_repository_reached_through_a_link_keeps_its_copy() {
+    let world = World::new();
+    std::os::unix::fs::symlink("repo", world.dir.path().join("link")).unwrap();
+    for linked in [true, false, true] {
+        let dir = world.dir.path().join(if linked { "link" } else { "repo" });
+        let mut command = world.entrepot(&["run", "--", "sh", "-c", "ls; echo x >x.ignored"]);
+        command.current_dir(&dir).env("PWD", &dir);
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+    }
+    assert_eq!(world.sh("ls").stdout, "file\nx.ignored\n");
+    assert_eq!(world.copies(), 1);
+}
+
+#[test]
+fn an_interrupt_during_the_snapshot_ends_it() {
+    let world = World::new();
+    world.write("slow", "#!/bin/sh\n>\"$0.started\"; sleep 8; exit 1\n");
+    let slow = world.dir.path().join("slow");
+    fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+    world.git(&["config", "core.fsmonitor", slow.to_str().unwrap()]);
+    let mut child = world.start("echo never");
+    let started = world.dir.path().join("slow.started");
+    eventually("it lists files", || started.exists());
+    std::thread::sleep(Duration::from_millis(300));
+    let begin = Instant::now();
+    signal(child.id(), libc::SIGINT);
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGINT));
+    assert!(
+        begin.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        begin.elapsed()
+    );
+}
+
+#[test]
+fn a_failure_of_the_worker_ends_the_command() {
+    let world = World::new();
+    world.sh("true");
+    let sleep = unique();
+    let root = world.root();
+    let result = world.sh(&format!(
+        "mv {0} {0}.gone; sleep {sleep} & sleep {sleep}",
+        root.display()
+    ));
+    assert_eq!(result.code, 125, "{}", result.stderr);
+    eventually("all processes end", || world.alive(&sleep).is_empty());
+}
+
+#[test]
+fn many_first_runs_at_once_all_work() {
+    let world = World::new();
+    world.write("repo/file", "two\n");
+    world.commit();
+    std::thread::scope(|scope| {
+        for n in 0..8 {
+            let world = &world;
+            scope.spawn(move || {
+                let result = world.sh(&format!("git log --oneline | wc -l; echo {n}"));
+                assert_eq!(result.code, 0, "{}", result.stderr);
+                assert!(result.stdout.ends_with(&format!("{n}\n")));
+            });
+        }
+    });
 }

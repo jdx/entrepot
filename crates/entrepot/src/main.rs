@@ -1,12 +1,12 @@
 //! Run commands on another machine as if they ran here.
 
-use entrepot_client::{FAILED, RunOptions, config};
+use entrepot_client::{FAILED, RunOptions, config, say};
 use eyre::Result;
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use usage_rs::{Args, Cli, Subcommands};
+use usage_rs::{Args, Cli, Error, Subcommands};
 
 /// Run commands on another machine as if they ran here
 #[derive(Debug, Cli)]
@@ -101,14 +101,37 @@ struct Worker {
 }
 
 fn main() -> ExitCode {
-    // A closed pipe is an error to handle here, not a reason to die.
-    match dispatch(Entrepot::parse().command) {
-        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
-        Err(error) => {
-            eprintln!("entrepot: error: {error:#}");
-            ExitCode::from(u8::try_from(FAILED).unwrap_or(1))
+    let failed = |error: &str| {
+        say(&format!("entrepot: error: {error}"));
+        FAILED
+    };
+    let code = match parse() {
+        Ok(args) => dispatch(args.command).unwrap_or_else(|e| failed(&format!("{e:#}"))),
+        Err(message) => failed(message.trim_start_matches("error: ").trim_end()),
+    };
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
+}
+
+/// A mistake in the arguments of `run` must not look like the command's own
+/// failure, so it doesn't get the usual exit code 2.
+fn parse() -> Result<Entrepot, String> {
+    let args: Vec<_> = std::env::args_os().collect();
+    let args: Vec<_> = args.iter().map(OsString::as_os_str).collect();
+    if args.get(1).is_some_and(|arg| *arg == "run") {
+        match Entrepot::try_parse_from(&args) {
+            // The parser answers these below.
+            Err(Error::Help { .. } | Error::HelpAll { .. } | Error::Version { .. }) => {}
+            Err(error) => {
+                return Err(usage_rs::render_failure_plain(
+                    Entrepot::spec(),
+                    &args[1..],
+                    &error,
+                ));
+            }
+            Ok(parsed) => return Ok(parsed),
         }
     }
+    Ok(Entrepot::parse())
 }
 
 fn dispatch(command: Commands) -> Result<i32> {

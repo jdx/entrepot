@@ -218,9 +218,26 @@ impl Job<'_> {
     }
 }
 
+/// Whether [`wait`] goes on, because the run still has processes.
+static COLLECTING: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process may start others again. Before that, [`wait`] would
+/// take their exit status away from whoever started them.
+pub fn all_collected() -> bool {
+    let start = Instant::now();
+    while COLLECTING.load(Ordering::Relaxed) {
+        if start.elapsed() > Duration::from_secs(1) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
 /// Collect every child that ends, and report how `pid` did.
 fn wait(pid: libc::pid_t) -> mpsc::Receiver<Exit> {
     let (tx, rx) = mpsc::channel();
+    COLLECTING.store(true, Ordering::Relaxed);
     std::thread::spawn(move || {
         loop {
             let mut status = 0;
@@ -234,6 +251,7 @@ fn wait(pid: libc::pid_t) -> mpsc::Receiver<Exit> {
                 });
             }
             if ended < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                COLLECTING.store(false, Ordering::Relaxed);
                 return;
             }
         }
@@ -246,15 +264,16 @@ fn wait(pid: libc::pid_t) -> mpsc::Receiver<Exit> {
 fn pump(link: &Link, stream: Stream, pipe: OwnedFd, ended: &AtomicBool) {
     let mut pipe = fs::File::from(pipe);
     let mut buffer = vec![0; CHUNK];
-    let mut ended_at: Option<Instant> = None;
+    // When the command ended, and how much of its output was left here then.
+    let mut end: Option<(Instant, usize)> = None;
     loop {
         if link.is_closed(stream) {
             // Dropping the pipe tells the command, as it would locally.
             return;
         }
         if ended.load(Ordering::Relaxed) {
-            let since = ended_at.get_or_insert_with(Instant::now);
-            if since.elapsed() > DRAIN {
+            let (since, left) = end.get_or_insert_with(|| (Instant::now(), waiting_in(&pipe)));
+            if *left == 0 && since.elapsed() > DRAIN {
                 return;
             }
         }
@@ -270,6 +289,9 @@ fn pump(link: &Link, stream: Stream, pipe: OwnedFd, ended: &AtomicBool) {
         match pipe.read(&mut buffer) {
             Ok(0) => return,
             Ok(n) => {
+                if let Some((_, left)) = &mut end {
+                    *left = left.saturating_sub(n);
+                }
                 if link.sender.output(stream, &buffer[..n]).is_err() {
                     link.stop(Stop::Gone);
                     return;
@@ -279,6 +301,14 @@ fn pump(link: &Link, stream: Stream, pipe: OwnedFd, ended: &AtomicBool) {
             Err(_) => return,
         }
     }
+}
+
+/// How many bytes a pipe holds.
+fn waiting_in(pipe: &fs::File) -> usize {
+    let mut bytes: libc::c_int = 0;
+    // SAFETY: the pipe is open and `bytes` is writable for the call.
+    unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &raw mut bytes) };
+    usize::try_from(bytes).unwrap_or(0)
 }
 
 /// Every process of a run: those with its marker, those in their sessions, and

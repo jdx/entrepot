@@ -20,7 +20,7 @@ use entrepot_snapshot::{CopyDir, remove_all};
 use eyre::{Context as _, Result, ensure};
 use std::fs::{self, File, TryLockError};
 use std::io;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
@@ -45,10 +45,14 @@ impl Lock {
         Ok(Self(file))
     }
 
-    pub fn shared(path: &Path) -> io::Result<Self> {
+    /// None while someone has it exclusively.
+    pub fn try_shared(path: &Path) -> io::Result<Option<Self>> {
         let file = open_lock(path)?;
-        file.lock_shared()?;
-        Ok(Self(file))
+        match file.try_lock_shared() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
     }
 
     /// None when someone else has it.
@@ -132,7 +136,15 @@ impl Store {
             .join("trash")
             .join(format!("{}-{n}", std::process::id()));
         remove_all(&to)?;
-        match fs::rename(path, &to) {
+        let moved = fs::rename(path, &to).or_else(|e| {
+            if e.kind() != io::ErrorKind::PermissionDenied {
+                return Err(e);
+            }
+            // A directory that a command made read-only can't be moved.
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            fs::rename(path, &to)
+        });
+        match moved {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             other => other,
         }
@@ -156,14 +168,15 @@ impl Store {
             if !disk::Space::of(&self.root)?.below(wanted) {
                 return Ok(true);
             }
-            copy.delete_if_idle()?;
+            // One that can't be deleted must not keep the others.
+            let _ = copy.delete_if_idle();
             self.empty_trash();
         }
         for project in self.projects() {
             if !disk::Space::of(&self.root)?.below(wanted) {
                 return Ok(true);
             }
-            project.delete_if_unused()?;
+            let _ = project.delete_if_unused();
             self.empty_trash();
         }
         Ok(!disk::Space::of(&self.root)?.below(wanted))
@@ -246,7 +259,8 @@ impl ProjectDir {
             let choosing = Lock::exclusive(&self.store.lock_path(&format!("{}.choose", self.id)))?;
             let copies = self.copies();
             for copy in &copies {
-                if copy.owner().is_some_and(|o| !live.contains(&o)) {
+                let gone = |owner: String| owner != worktree && !live.contains(&owner);
+                if copy.owner().is_some_and(gone) {
                     let _ = fs::remove_file(copy.dir.join("owner"));
                 }
             }
@@ -255,11 +269,20 @@ impl ProjectDir {
                 .find(|copy| copy.owner().as_deref() == Some(worktree))
             {
                 if let Some(lock) = copy.try_lock()? {
+                    if !copy.dir.exists() {
+                        // Deleted since it was listed.
+                        continue;
+                    }
                     let _ = fs::remove_file(copy.dir.join("wanted"));
+                    let origin = if copy.is_inherited() {
+                        Origin::Inherited
+                    } else {
+                        Origin::Own
+                    };
                     return Ok(Chosen {
                         copy: copy.clone(),
                         lock,
-                        origin: Origin::Own,
+                        origin,
                     });
                 }
                 // Background processes of the last run may go on until someone
@@ -274,7 +297,11 @@ impl ProjectDir {
             for copy in by_usefulness(copies.clone()) {
                 if (copy.owner().is_none() || copy.idle() > BORROW_AFTER)
                     && let Some(lock) = copy.try_lock()?
+                    && copy.dir.exists()
                 {
+                    // Until the run gets to it, which it may never do.
+                    fs::write(copy.dir.join("inherited"), "")?;
+                    let _ = fs::remove_file(copy.dir.join("wanted"));
                     copy.set_owner(worktree)?;
                     return Ok(Chosen {
                         copy,
@@ -287,6 +314,7 @@ impl ProjectDir {
                 let copy = self.copy(n);
                 if !copy.dir.exists()
                     && let Some(lock) = copy.try_lock()?
+                    && !copy.dir.exists()
                 {
                     fs::create_dir_all(&copy.dir)?;
                     copy.set_owner(worktree)?;
@@ -345,6 +373,19 @@ impl Copy {
     fn set_owner(&self, worktree: &str) -> io::Result<()> {
         fs::write(self.dir.join("owner"), worktree)?;
         self.touch()
+    }
+
+    /// Whether it still has everything of the worktree that had it before.
+    fn is_inherited(&self) -> bool {
+        self.dir.join("inherited").exists()
+    }
+
+    /// Only what the new worktree may have is left.
+    pub fn handed_over(&self) -> io::Result<()> {
+        match fs::remove_file(self.dir.join("inherited")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
     }
 
     pub fn touch(&self) -> io::Result<()> {

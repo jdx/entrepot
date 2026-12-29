@@ -46,7 +46,7 @@ Bringing a copy up to date follows these rules:
 - **Ignored files that a command made stay,** as they would locally.
 - **Content is hashed again as it is written,** and paths never lead through a link out of the copy.
 
-**A new worktree inherits build output.** It takes over the copy of a worktree that was deleted, or one that nobody used for an hour, before it starts an empty one. Everything ignored is deleted first except directories marked with [`CACHEDIR.TAG`](https://bford.info/cachedir/), such as Cargo's `target`.
+**A new worktree inherits build output.** It takes over the copy of a worktree that was deleted, or one that nobody used for an hour, before it starts an empty one. Everything ignored is deleted first except directories marked with [`CACHEDIR.TAG`](https://bford.info/cachedir/), such as Cargo's `target`. The copy is marked until that is done, so that an interrupted run doesn't leave the other worktree's files to the next one.
 
 ## What is where on the worker
 
@@ -68,7 +68,7 @@ Commands get a temporary directory of their own, `/tmp/entrepot-<id>`, which is 
 
 ## The environment
 
-A command gets the worker account's basic variables, such as `HOME` and `PATH`, plus those from here that are known to be options: `RUSTFLAGS`, `RUST_*`, `CARGO_PROFILE_*`, `CI`, `LANG` and similar. Leaving `RUSTFLAGS="-D warnings"` behind silently would be a wrong pass; sending everything would send credentials. Others are sent with `--env`.
+A command gets the worker account's basic variables, such as `HOME` and `PATH`, plus those from here that are known to be options: `RUSTFLAGS`, `RUST_*`, `CARGO_TARGET_*_RUSTFLAGS`, `CARGO_PROFILE_*`, `CI`, `LANG` and similar. Leaving `RUSTFLAGS="-D warnings"` behind silently would be a wrong pass; sending everything would send credentials. Others are sent with `--env`.
 
 If the project has a [mise](https://mise.jdx.dev) configuration and the worker has mise, tools are installed beforehand and the command runs under `mise exec`. Installing is a separate step, so that a failed download isn't reported as a failed command.
 
@@ -87,6 +87,7 @@ Commands run at a lower priority than other work on the machine.
 | Ctrl-C, or `SIGTERM`, `SIGHUP`, `SIGQUIT` | Passes the signal to the command. After 5 seconds, or at a second signal, it kills it |
 | `entrepot` is killed, or the connection closes | The worker does the same, starting with `SIGTERM` |
 | The connection goes silent | Both ends give up after 30 seconds |
+| The worker's process fails | The command is killed, and the run here fails with 125 |
 | The worker's process is killed | The run here fails with 125. The next run ends what is left of it |
 | The output's reader goes away, as with `\| head` | The command's pipe is closed too |
 
@@ -98,7 +99,7 @@ Background processes that a command leaves behind don't delay its result. They m
 
 The command's exit code is passed through. If a signal ended it, the code is 128 plus the signal's number, as in a shell.
 
-**Exit code 125 with a message starting with `entrepot: error:` means that entrepot failed and the command has no result.** That includes a disk that fills up while a command runs. The command would fail with an error that looks like its own, so entrepot watches free space and reports this instead. It watches the disks that hold its own directory and the command's temporary directory, not others that a command may write to.
+**Exit code 125 with a message starting with `entrepot: error:` means that entrepot failed and the command has no result.** That includes mistakes in the arguments of `entrepot run`, and a disk that fills up while a command runs. The command would fail with an error that looks like its own, so entrepot watches free space and reports this instead. It watches the disks that hold its own directory and the command's temporary directory, not others that a command may write to.
 
 A command can end with 125 too. entrepot then says so in the last line: `entrepot: the command itself ended with exit code 125`.
 

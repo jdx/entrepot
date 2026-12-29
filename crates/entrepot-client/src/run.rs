@@ -14,7 +14,9 @@ use entrepot_snapshot::{Options, Snapshot, take, take::open};
 use eyre::{Context as _, Result, bail, ensure};
 use signal_hook::iterator::Signals;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{self, BufReader, Read, Write as _};
+use std::os::fd::FromRawFd as _;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout};
@@ -68,6 +70,19 @@ fn cache_dir() -> Option<PathBuf> {
     Some(dir.join("entrepot/worktrees"))
 }
 
+/// Delete what is known about worktrees that nobody used for a month. Most of
+/// them are gone by then, and the rest only loses some time.
+fn forget_old(dir: &Path) {
+    const MONTH: Duration = Duration::from_secs(30 * 24 * 3600);
+    for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let changed = file.metadata().and_then(|meta| meta.modified()).ok();
+        let age = changed.and_then(|time| time.elapsed().ok());
+        if age.is_some_and(|age| age > MONTH) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
 fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Attempt> {
     let begin = Instant::now();
     let repo = Repo::find(dir)?;
@@ -84,14 +99,19 @@ fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Atte
             .collect::<Result<_>>()?,
         cache: cache.clone(),
     };
-    // Signing in takes a while, so don't wait until the snapshot is done.
-    let (snapshot, connection) = std::thread::scope(|scope| {
-        let connection = scope.spawn(|| ssh::connect(worker));
+    // Signing in takes a while, so don't wait until the snapshot is done. That
+    // can take long as well, and the session shows the worker that we are here.
+    let (snapshot, session) = std::thread::scope(|scope| {
+        let session = scope
+            .spawn(|| -> Result<_> { Ok(Session::new(worker, ssh::connect(worker)?, options)) });
         let snapshot = take(dir, &snapshot_options);
-        (snapshot, connection.join().expect("connecting panicked"))
+        (snapshot, session.join().expect("connecting panicked"))
     });
     let snapshot = snapshot?;
-    let connection = connection?;
+    let mut session = session?;
+    if let Some(dir) = cache_dir() {
+        forget_old(&dir);
+    }
     let left_out = LeftOut::new(&snapshot, cache.as_deref());
     if !options.quiet {
         left_out.tell_if_new();
@@ -123,7 +143,6 @@ fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Atte
         project,
         fresh: options.fresh,
     };
-    let mut session = Session::new(worker, connection, options);
     let ready = begin.elapsed();
     session.send(&ToWorker::Request(Request::Run(Box::new(request))))?;
     session.forward_signals()?;
@@ -133,18 +152,20 @@ fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Atte
         Answer::Cleaned { .. } => bail!("the worker answered another question"),
     };
     if options.verbose {
-        eprintln!(
+        say(&format!(
             "entrepot: snapshot and connection {:.2}s, total {:.2}s",
             ready.as_secs_f64(),
             begin.elapsed().as_secs_f64()
-        );
+        ));
     }
     if code != 0 && code < 128 && !options.quiet {
         left_out.tell();
     }
     if code == FAILED {
         // Even when quiet: nothing else tells it from a failure of entrepot.
-        eprintln!("entrepot: the command itself ended with exit code {FAILED}");
+        say(&format!(
+            "entrepot: the command itself ended with exit code {FAILED}"
+        ));
     }
     Ok(Attempt::Done(code))
 }
@@ -160,13 +181,14 @@ pub fn clean(worker: &Worker) -> Result<()> {
     let Answer::Cleaned { copies, bytes } = session.converse(None)? else {
         bail!("the worker answered another question");
     };
-    println!(
-        "deleted {copies} {} of {} on {} ({})",
+    let done = format!(
+        "deleted {copies} {} of {} on {} ({})\n",
         if copies == 1 { "copy" } else { "copies" },
         project.name,
         worker.name,
         Size(bytes)
     );
+    write(Stream::Stdout, done.as_bytes())?;
     Ok(())
 }
 
@@ -252,7 +274,7 @@ impl LeftOut {
 
     fn tell(&self) {
         if let Some(message) = &self.message {
-            eprintln!("{message}");
+            say(message);
         }
     }
 
@@ -323,9 +345,9 @@ impl<'a> Session<'a> {
                     && !watch.over.load(Ordering::Relaxed)
                 {
                     // The main thread is stuck reading, so end it all here.
-                    eprintln!(
+                    say(&format!(
                         "entrepot: error: worker `{name}` stopped answering, so the command has no result"
-                    );
+                    ));
                     std::process::exit(FAILED);
                 }
             }
@@ -395,7 +417,7 @@ impl<'a> Session<'a> {
 
     fn note(&self, message: &str) {
         if !self.options.quiet {
-            eprintln!("entrepot: {message}");
+            say(&format!("entrepot: {message}"));
         }
     }
 
@@ -558,15 +580,41 @@ fn still_open(result: io::Result<()>) -> Result<bool> {
     }
 }
 
-fn write(stream: Stream, data: &[u8]) -> io::Result<()> {
-    match stream {
-        Stream::Stdout => {
-            let mut out = io::stdout().lock();
-            out.write_all(data)?;
-            out.flush()
+/// Print a line for the person who waits. That nobody reads it is no reason to
+/// fail, and even less to panic as `eprintln!` does.
+pub fn say(line: &str) {
+    let _ = write(Stream::Stderr, format!("{line}\n").as_bytes());
+}
+
+/// Write all of `data`, also to a pipe that doesn't wait for its reader. Whoever
+/// started us may have made it so.
+fn write(stream: Stream, mut data: &[u8]) -> io::Result<()> {
+    let fd = match stream {
+        Stream::Stdout => 1,
+        Stream::Stderr => 2,
+    };
+    // SAFETY: the file is never closed here, so the descriptor stays open.
+    let out = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+    while !data.is_empty() {
+        match (&*out).write(data) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let mut poll = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: `poll` is one valid entry.
+                unsafe { libc::poll(&raw mut poll, 1, -1) };
+            }
+            // Closed from the start, so nobody wants it.
+            Err(e) if e.raw_os_error() == Some(libc::EBADF) => return Ok(()),
+            Err(e) => return Err(e),
         }
-        Stream::Stderr => io::stderr().lock().write_all(data),
     }
+    Ok(())
 }
 
 fn is_ignored(signal: libc::c_int) -> bool {

@@ -122,7 +122,7 @@ impl<'a> Server<'a> {
     fn run(&self, request: RunRequest) -> Result<()> {
         ensure!(!request.command.argv.is_empty(), "there is no command");
         let project = self.store.project(&request.project)?;
-        let using = Lock::shared(&project.lock_path())?;
+        let using = self.use_project(&project)?;
         if !self.store.make_room(self.config.min_free)? {
             let space = Space::of(&self.store.root)?;
             bail!(
@@ -159,6 +159,7 @@ impl<'a> Server<'a> {
         } else if chosen.origin == Origin::Inherited {
             apply::hand_over(&tree)?;
         }
+        copy.handed_over()?;
         let source = Source {
             blobs: &project.blobs(),
             objects: &objects,
@@ -176,6 +177,10 @@ impl<'a> Server<'a> {
         // The next run may start; it is likely to be waiting for this copy.
         // None of this may fail the run, which has its result.
         let _ = ticket.ended();
+        if result.is_err() {
+            // The command has no result, so there is no use in its processes.
+            job::clear(&ticket.job);
+        }
         let stopped = self.link.is_stopped();
         let leftovers = !job::processes(&ticket.job).is_empty();
         let mut lock = Some(chosen.lock);
@@ -210,8 +215,29 @@ impl<'a> Server<'a> {
         }
         drop((lock, ticket, using));
         self.store.empty_trash();
-        let _ = housekeeping::run(&self.store, &self.config);
+        if job::all_collected() {
+            let _ = housekeeping::run(&self.store, &self.config);
+        }
         Ok(())
+    }
+
+    /// Keep the project from being deleted. Tidying one with a long history
+    /// takes a while, and meanwhile this run can't start.
+    fn use_project(&self, project: &ProjectDir) -> Result<Lock> {
+        let start = Instant::now();
+        let mut told = false;
+        loop {
+            if let Some(lock) = Lock::try_shared(&project.lock_path())? {
+                return Ok(lock);
+            }
+            if !told && start.elapsed() > Duration::from_secs(1) {
+                self.link
+                    .status("waiting while this project's files are tidied");
+                told = true;
+            }
+            self.link.check()?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Get what the snapshot needs and isn't here yet. Returns where its Git
@@ -367,7 +393,11 @@ impl<'a> Server<'a> {
             )));
         }
         // Often the same filesystem, but it can be a small one of its own.
-        let space = Space::of(tmp)?;
+        let space = match Space::of(tmp) {
+            // The command may delete it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            space => space?,
+        };
         if space.below(full.min(space.total / 100)) {
             return Ok(Some(format!(
                 "the worker's temporary directory filled up while the command ran ({} free), so its result says nothing about the code",
@@ -457,6 +487,11 @@ fn mise_config(manifest: &Manifest, cwd: &Option<entrepot_core::RelPath>) -> Opt
     for entry in manifest.entries() {
         let path = entry.path.as_path();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
+        // This one is for the configuration of any tool.
+        let shared = path.parent().is_some_and(|dir| dir.ends_with(".config"));
+        if shared && !name.starts_with("mise.") {
+            continue;
+        }
         let mut dir = path.parent().unwrap_or(Path::new(""));
         let is_config = if [".config", ".mise", "mise", "conf.d", "locks"]
             .iter()
@@ -544,7 +579,13 @@ mod tests {
             assert!(config(&[path], ""), "{path}");
             assert!(config(&[path], "a/b"), "{path}");
         }
-        for path in ["Cargo.toml", "x/mise.toml", "src/mise.rs", "mise-tasks/x"] {
+        for path in [
+            "Cargo.toml",
+            "x/mise.toml",
+            "src/mise.rs",
+            "mise-tasks/x",
+            ".config/nextest.toml",
+        ] {
             assert!(!config(&[path], ""), "{path}");
         }
         assert!(config(&["x/mise.toml"], "x/y"));
