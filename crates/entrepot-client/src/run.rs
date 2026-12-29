@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
@@ -70,6 +70,26 @@ fn interrupted() -> Option<i32> {
     match INTERRUPT.load(Ordering::SeqCst) {
         0 => None,
         signal => Some(128 + signal as i32),
+    }
+}
+
+/// When the last signal arrived.
+static INTERRUPTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Like [`interrupted`], for when the connection has just closed. Whoever stops
+/// a whole tree of processes may get to `ssh` a moment before they get to us. A
+/// signal from longer ago isn't why it closed.
+fn interrupted_just_now() -> Option<i32> {
+    let closed = Instant::now();
+    loop {
+        let at = *INTERRUPTED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if at.is_some_and(|at| closed.saturating_duration_since(at) < Duration::from_secs(1)) {
+            return interrupted();
+        }
+        if closed.elapsed() > Duration::from_millis(500) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -433,6 +453,7 @@ impl<'a> Session<'a> {
         let shared = Arc::clone(&self.shared);
         std::thread::spawn(move || {
             for (count, signal) in signals.forever().enumerate() {
+                *INTERRUPTED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 let code = 128 + signal;
                 if count >= 2 {
                     std::process::exit(code);
@@ -450,11 +471,12 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    fn next(&self) -> Result<Frame<FromWorker>> {
+    /// None if the connection closed.
+    fn next(&self) -> Result<Option<Frame<FromWorker>>> {
         match self.frames.recv() {
-            Ok(Ok(Some(frame))) => Ok(frame),
+            Ok(Ok(Some(frame))) => Ok(Some(frame)),
             Ok(Err(e)) if !e.is::<io::Error>() => Err(e),
-            Ok(Ok(None) | Err(_)) | Err(_) => Err(self.lost()),
+            Ok(Ok(None) | Err(_)) | Err(_) => Ok(None),
         }
     }
 
@@ -467,7 +489,13 @@ impl<'a> Session<'a> {
     fn converse(&self, snapshot: Option<&Snapshot>) -> Result<Answer> {
         let mut closed = [false; 2];
         loop {
-            match self.next()? {
+            let Some(frame) = self.next()? else {
+                return match interrupted_just_now() {
+                    Some(code) => Ok(Answer::Exit(code)),
+                    None => Err(self.lost()),
+                };
+            };
+            match frame {
                 Frame::Output(stream, data) => {
                     let closed = &mut closed[stream as usize];
                     if *closed {
