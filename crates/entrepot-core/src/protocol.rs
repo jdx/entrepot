@@ -140,6 +140,8 @@ pub enum FromWorker {
     Exit(Exit),
     /// entrepot, not the command, failed.
     Failed(String),
+    /// Like `Failed`, after `Started`, but the command certainly didn't start.
+    NotStarted(String),
     Cleaned {
         copies: u32,
         bytes: u64,

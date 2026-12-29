@@ -107,6 +107,7 @@ dependencies = [
  "libc",
  "serde",
  "signal-hook",
+ "tempfile",
  "toml",
 ]
 

@@ -648,6 +648,10 @@ impl<'a> Session<'a> {
                         MAY_HAVE_STARTED.store(started, Ordering::SeqCst);
                         bail!("on worker `{}`: {message}", self.worker.name)
                     }
+                    FromWorker::NotStarted(message) => {
+                        MAY_HAVE_STARTED.store(false, Ordering::SeqCst);
+                        bail!("on worker `{}`: {message}", self.worker.name)
+                    }
                     FromWorker::Cleaned { copies, bytes } => {
                         return Ok(Answer::Cleaned { copies, bytes });
                     }

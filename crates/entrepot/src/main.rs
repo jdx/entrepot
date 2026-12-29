@@ -122,6 +122,9 @@ struct Worker {
 /// Start a command on the worker, after tools were set up for it
 #[derive(Debug, Args)]
 struct Launch {
+    /// File to delete just before the command starts
+    #[usage(long)]
+    waiting: Option<PathBuf>,
     #[usage(double_dash = "required", required)]
     command: Vec<OsString>,
 }
@@ -213,6 +216,9 @@ fn dispatch(command: Commands) -> Result<i32> {
             entrepot_worker::serve(&worker.root)?;
             Ok(0)
         }
-        Commands::Launch(launch) => Ok(entrepot_worker::launch(&launch.command)),
+        Commands::Launch(launch) => {
+            let waiting = launch.waiting.as_deref();
+            Ok(entrepot_worker::launch(waiting, &launch.command))
+        }
     }
 }

@@ -445,16 +445,20 @@ impl<'a> Server<'a> {
             open_files: request.command.open_files,
             nice: self.config.nice,
         };
-        if let Some(tools) = mise_config(&request.manifest, &request.command.cwd)
-            && let Some(mise) = find_program(&job.env, "mise")
-        {
-            self.install_tools(&mut job, copy, &mise, tools)?;
-            let own = std::env::current_exe()?;
-            job.argv = vec![mise.into(), "exec".into(), "--".into(), own.into()];
-            job.argv.extend(["launch".into(), "--".into()]);
-        }
         let argv = request.command.argv.iter().cloned();
-        job.argv.extend(argv.map(OsString::from_vec));
+        let argv: Vec<_> = argv.map(OsString::from_vec).collect();
+        // Not in the command's temporary directory: the command must not be able
+        // to make one by accident.
+        let waiting = copy.dir.join("waiting");
+        let tools = mise_config(&request.manifest, &request.command.cwd)
+            .and_then(|config| Some((config, find_program(&job.env, "mise")?)));
+        if let Some((config, mise)) = &tools {
+            self.install_tools(&mut job, copy, mise, *config)?;
+            job.argv = with_mise(mise, &waiting, &argv)?;
+            copy.write("waiting", "")?;
+        } else {
+            job.argv = argv.clone();
+        }
 
         growth.ready(|| self.link.check())?;
         started.prepared = begin.elapsed();
@@ -463,7 +467,59 @@ impl<'a> Server<'a> {
             None => Ok(growth.check()),
             full => Ok(full),
         };
-        let outcome = job.run(self.link, &mut guard)?;
+        let mut outcome = job.run(self.link, &mut guard);
+        if let Some((config, mise)) = &tools {
+            // Only one side can delete the file. If it was the launcher, the
+            // command may have started. If not, the launcher won't start it.
+            let claim = || match fs::remove_file(&waiting) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                // The launcher can't delete it either. Once nothing is left that
+                // could, the file tells what happened. The temporary directory
+                // stays, for another try.
+                Err(_) => {
+                    process::kill_all(&ticket.job);
+                    waiting
+                        .try_exists()
+                        .wrap_err("could not find out whether the command was started")
+                }
+            };
+            let mut unstarted = claim()?;
+            if unstarted {
+                // What mise left would be in the way of another try.
+                process::kill_all(&ticket.job);
+            }
+            // The tools may have been deleted since they were installed.
+            if unstarted
+                && matches!(outcome, Ok(Outcome::Exit(_)))
+                && !self.link.is_stopped()
+                && job::all_collected()
+            {
+                self.link
+                    .status("mise could not start the command, trying again");
+                let prepared = (|| {
+                    copy.write("tools", "")?;
+                    self.install_tools(&mut job, copy, mise, *config)?;
+                    job.argv = with_mise(mise, &waiting, &argv)?;
+                    copy.write("waiting", "")?;
+                    Ok(())
+                })();
+                outcome = match prepared {
+                    Ok(()) => {
+                        let outcome = job.run(self.link, &mut guard);
+                        unstarted = claim()?;
+                        outcome
+                    }
+                    Err(e) => Err(e),
+                };
+            }
+            if unstarted {
+                // Whatever mise left has nothing to do any more.
+                job::clear(&ticket.job);
+                return self.not_started(outcome);
+            }
+        }
+        let outcome = outcome?;
         // Not worth losing the result for, as on a full disk.
         let _ = apply::finished(tree);
         let result = match outcome {
@@ -486,13 +542,29 @@ impl<'a> Server<'a> {
         Ok(result)
     }
 
+    /// What to report when mise didn't get as far as the command.
+    fn not_started(&self, outcome: Result<Outcome>) -> Result<FromWorker> {
+        match self.link.stops().first() {
+            // It was interrupted, whatever mise made of that.
+            Some(Stop::Signal(signal)) => return Ok(FromWorker::Exit(Exit::Signal(*signal))),
+            Some(Stop::Gone) => return Err(Stop::Gone.into()),
+            None => {}
+        }
+        let why = match outcome {
+            Ok(Outcome::Guard(reason)) => format!("the command was not started: {reason}"),
+            Ok(_) => "`mise exec` failed, so the command was not started".into(),
+            Err(e) => format!("{e:#}"),
+        };
+        Ok(FromWorker::NotStarted(why))
+    }
+
     /// Why the disk is too full to go on, after deleting what can be deleted.
     fn watch_disk(&self, tmp: &Path) -> Result<Option<String>> {
         let full = self.config.full();
         if Space::of(&self.store.root)?.below(full) && !self.store.make_room(full)? {
             let free = Space::of(&self.store.root)?.free;
             return Ok(Some(format!(
-                "the worker's disk filled up while the command ran ({} free), so its result says nothing about the code",
+                "the worker's disk filled up during the run ({} free), so its result says nothing about the code",
                 Size(free)
             )));
         }
@@ -504,7 +576,7 @@ impl<'a> Server<'a> {
         };
         if space.below(full.min(space.total / 100)) {
             return Ok(Some(format!(
-                "the worker's temporary directory filled up while the command ran ({} free), so its result says nothing about the code",
+                "the worker's temporary directory filled up during the run ({} free), so its result says nothing about the code",
                 Size(space.free)
             )));
         }
@@ -579,6 +651,17 @@ impl<'a> Server<'a> {
         copy.write("tools", &config.hex())?;
         Ok(())
     }
+}
+
+/// The command line that runs `argv` with the project's tools. [`job::launch`]
+/// deletes `waiting` when mise gets that far.
+fn with_mise(mise: &Path, waiting: &Path, argv: &[OsString]) -> Result<Vec<OsString>> {
+    let own = std::env::current_exe()?;
+    let mut all = vec![mise.into(), "exec".into(), "--".into(), own.into()];
+    all.extend(["launch".into(), "--waiting".into(), waiting.into()]);
+    all.push("--".into());
+    all.extend_from_slice(argv);
+    Ok(all)
 }
 
 /// How long a run may wait before its command starts.

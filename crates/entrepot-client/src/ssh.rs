@@ -90,6 +90,9 @@ fn system() -> Result<String> {
 
 /// Start entrepot on the worker, copying this very program there if needed, so
 /// that both ends are always the same build.
+///
+/// `ln` doesn't replace a copy that another run made meanwhile. That run may
+/// still need to find its own program by its path.
 fn script(worker: &Worker, hash: &Hash, size: usize) -> String {
     let root = worker.shell_root();
     let need = String::from_utf8_lossy(NEED_BINARY).replace('\0', "\\0");
@@ -100,7 +103,9 @@ if [ ! -x "$b" ]; then
   read -r answer && [ "$answer" = send ] || exit 1
   umask 077
   mkdir -p "$r/bin" && head -c {size} >"$b.$$" && [ "$(wc -c <"$b.$$")" -eq {size} ] &&
-    chmod 700 "$b.$$" && mv "$b.$$" "$b" || {{ rm -f "$b.$$"; exit 1; }}
+    chmod 700 "$b.$$" && {{ ln "$b.$$" "$b" 2>/dev/null || [ -x "$b" ] || mv "$b.$$" "$b"; }} ||
+    {{ rm -f "$b.$$"; exit 1; }}
+  rm -f "$b.$$"
 fi
 exec "$b" worker --root "$r""#,
         hash = &hash.hex()[..16],
@@ -261,5 +266,49 @@ mod tests {
         assert_eq!(wait_for(&mut from, &[MAGIC, NEED_BINARY]).unwrap(), Some(0));
         assert_eq!(from, b"rest");
         assert_eq!(wait_for(&mut from, &[MAGIC]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_copy_that_another_run_uses_is_not_replaced() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Worker {
+            name: "oak".into(),
+            host: "oak".into(),
+            root: dir.path().join("root").to_str().unwrap().into(),
+        };
+        let program = b"#!/bin/sh\necho started\n";
+        let hash = Hash::of(program);
+        let script = script(&worker, &hash, program.len());
+        let start = || {
+            let mut child = Command::new("sh")
+                .args(["-c", &script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // It has seen that there is no copy yet.
+            let mut out = BufReader::new(child.stdout.take().unwrap());
+            wait_for(&mut out, &[NEED_BINARY]).unwrap().unwrap();
+            (child, out)
+        };
+        let finish = |(mut child, mut out): (Child, BufReader<ChildStdout>)| {
+            let mut input = child.stdin.take().unwrap();
+            input.write_all(b"send\n").unwrap();
+            input.write_all(program).unwrap();
+            drop(input);
+            let mut rest = String::new();
+            out.read_to_string(&mut rest).unwrap();
+            assert!(rest.ends_with("started\n"), "{rest}");
+            assert!(child.wait().unwrap().success());
+        };
+        let bin = dir.path().join("root/bin");
+        let copy = bin.join(format!("entrepot-{}", &hash.hex()[..16]));
+        let (first, second) = (start(), start());
+        finish(first);
+        let before = fs::metadata(&copy).unwrap().ino();
+        finish(second);
+        assert_eq!(fs::metadata(&copy).unwrap().ino(), before);
+        assert_eq!(fs::read_dir(bin).unwrap().count(), 1);
     }
 }

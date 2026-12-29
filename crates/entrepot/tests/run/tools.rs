@@ -1,6 +1,6 @@
 //! Projects that use mise, with a stand-in for it on the worker.
 
-use crate::world::{World, eventually, servers};
+use crate::world::{World, eventually, finish, servers, signal, wait_ready};
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 
@@ -8,7 +8,15 @@ use std::os::unix::fs::PermissionsExt as _;
 /// program that it should start doesn't exist.
 const MISE: &str = r#"#!/bin/sh
 echo "$*" >>"$HOME/calls"
+if [ "$1" = install ] && [ -e "$HOME/repairable" ]; then rm "$HOME/unusable" "$HOME/repairable"; fi
 [ "$1" = exec ] || { [ ! -e "$HOME/broken" ]; exit; }
+[ ! -e "$HOME/large" ] || { head -c 30000000 /dev/zero >"$TMPDIR/large"; echo ready; sleep 61.25; }
+[ ! -e "$HOME/slow" ] || { trap 'exit 1' INT; echo ready; while :; do sleep 0.1; done; }
+[ ! -e "$HOME/locked" ] || chmod "$(cat "$HOME/locked")" ../..
+[ ! -e "$HOME/locked-once" ] || { rm "$HOME/locked-once"; chmod 555 ../..; }
+[ ! -e "$HOME/background-once" ] || { rm "$HOME/background-once"; sleep 61.125 >/dev/null 2>&1 & exit 1; }
+[ ! -e "$HOME/background" ] || { sleep 61.375 >/dev/null 2>&1 & exit 1; }
+[ ! -e "$HOME/unusable" ] || { echo "mise: a tool is missing" >&2; exit 1; }
 shift 2
 command -v "$1" >/dev/null || { echo "mise: no $1" >&2; exit 1; }
 FROM_MISE=yes exec "$@"
@@ -134,4 +142,138 @@ fn a_missing_program_gives_the_same_code_when_nobody_reads_the_message() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(127));
+}
+
+#[test]
+fn a_failure_of_mise_is_not_the_commands() {
+    let world = world();
+    assert_eq!(world.sh("true").code, 0);
+    world.write("worker/unusable", "");
+    for (flags, code) in [(&[][..], 125), (&["--not-started", "75"][..], 75)] {
+        let result = world.run_with(flags, &["touch", "started"]);
+        assert_eq!(result.code, code, "{}", result.stderr);
+        for expected in ["mise: a tool is missing", "the command was not started"] {
+            assert!(result.stderr.contains(expected), "{}", result.stderr);
+        }
+    }
+    // Nor is a failure to install them again.
+    world.write("worker/broken", "");
+    let result = world.run_with(&["--not-started", "75"], &["touch", "started"]);
+    assert_eq!(result.code, 75, "{}", result.stderr);
+    assert!(world.in_copies("started").is_empty());
+}
+
+#[test]
+fn tools_that_were_deleted_are_installed_again() {
+    let world = world();
+    assert_eq!(world.sh("true").code, 0);
+    world.write("worker/unusable", "");
+    world.write("worker/repairable", "");
+    let result = world.sh("echo $FROM_MISE; ls -A \"$TMPDIR\"; exit 3");
+    assert_eq!(
+        (result.code, &*result.stdout),
+        (3, "yes\n"),
+        "{}",
+        result.stderr
+    );
+    let calls = calls(&world);
+    assert_eq!(calls.iter().filter(|c| c.starts_with("install")).count(), 2);
+}
+
+#[test]
+fn a_command_cannot_look_as_if_it_had_not_started() {
+    let world = world();
+    let script = "touch \"$TMPDIR/waiting\" waiting; exit 3";
+    let result = world.run_with(&["--not-started", "75"], &["sh", "-c", script]);
+    assert_eq!(result.code, 3, "{}", result.stderr);
+    assert!(!result.stderr.contains("trying again"), "{}", result.stderr);
+}
+
+#[test]
+fn a_run_that_is_stopped_before_the_command_started_did_not_start_it() {
+    let world = world();
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '10MiB'\n");
+    world.write("worker/large", "");
+    let result = world.run_with(&["--not-started", "75"], &["touch", "started"]);
+    assert_eq!(result.code, 75, "{}", result.stderr);
+    for expected in ["the command was not started", "max_run_size"] {
+        assert!(result.stderr.contains(expected), "{}", result.stderr);
+    }
+    fs::remove_file(world.dir.path().join("worker/large")).unwrap();
+    // An interrupt is still reported as one, not as what mise made of it.
+    world.write("worker/slow", "");
+    let args = ["run", "--not-started", "75", "--", "touch", "started"];
+    let mut child = world.entrepot(&args).spawn().unwrap();
+    wait_ready(&mut child);
+    signal(child.id(), libc::SIGINT);
+    let result = finish(child);
+    assert_eq!(result.code, 130, "{}", result.stderr);
+    assert!(world.in_copies("started").is_empty());
+}
+
+#[test]
+fn a_command_does_not_start_after_the_worker_gave_up_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let launch = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_entrepot"))
+            .args(["launch", "--waiting", "waiting", "--", "touch", "started"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .code()
+    };
+    // The worker deleted the file first.
+    assert_eq!(launch(), Some(126));
+    assert!(!dir.path().join("started").exists());
+    fs::write(dir.path().join("waiting"), "").unwrap();
+    assert_eq!(launch(), Some(0));
+    assert!(dir.path().join("started").exists());
+    assert!(!dir.path().join("waiting").exists());
+}
+
+#[test]
+fn a_command_that_the_launcher_refused_has_no_result() {
+    // Without permission to look into the directory, nobody can tell.
+    for (mode, code) in [("555", 75), ("000", 125)] {
+        let world = world();
+        assert_eq!(world.sh("true").code, 0);
+        // Tidying up makes the directory writable again.
+        eventually("it settles", || servers(&world).is_empty());
+        let git = world.in_copies(".git");
+        let copy = git[0].ancestors().nth(3).unwrap();
+        world.write("worker/locked", mode);
+        let result = world.run_with(&["--not-started", "75"], &["touch", "started"]);
+        fs::set_permissions(copy, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(result.code, code, "{}", result.stderr);
+        assert!(world.in_copies("started").is_empty());
+    }
+}
+
+#[test]
+fn another_try_has_the_temporary_directory() {
+    let world = world();
+    assert_eq!(world.sh("true").code, 0);
+    eventually("it settles", || servers(&world).is_empty());
+    world.write("worker/locked-once", "");
+    let result = world.sh("touch \"$TMPDIR/file\" && exit 3");
+    assert_eq!(result.code, 3, "{}", result.stderr);
+    assert!(result.stderr.contains("trying again"), "{}", result.stderr);
+}
+
+#[test]
+fn nothing_of_mise_goes_on_when_the_command_did_not_start() {
+    let world = world();
+    world.write("worker/background", "");
+    let result = world.run_with(&["--not-started", "75"], &["true"]);
+    assert_eq!(result.code, 75, "{}", result.stderr);
+    assert!(world.alive("61.375").is_empty());
+}
+
+#[test]
+fn a_process_that_mise_left_does_not_prevent_another_try() {
+    let world = world();
+    world.write("worker/background-once", "");
+    let result = world.sh("exit 3");
+    assert_eq!(result.code, 3, "{}", result.stderr);
+    assert!(world.alive("61.125").is_empty());
 }

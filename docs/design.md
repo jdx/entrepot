@@ -71,7 +71,7 @@ Commands get a temporary directory of their own, `/tmp/entrepot-<id>`, which is 
 
 A command gets the worker account's basic variables, such as `HOME` and `PATH`, plus those from here that are known to be options: `RUSTFLAGS`, `RUST_*`, `CARGO_TARGET_*_RUSTFLAGS`, `CARGO_PROFILE_*`, `CI`, `LANG` and similar. Leaving `RUSTFLAGS="-D warnings"` behind silently would be a wrong pass; sending everything would send credentials. Others are sent with `--env`.
 
-If the project has a [mise](https://mise.jdx.dev) configuration and the worker has mise, tools are installed beforehand and the command runs under `mise exec`. Installing is a separate step, so that a failed download isn't reported as a failed command.
+If the project has a [mise](https://mise.jdx.dev) configuration and the worker has mise, tools are installed beforehand and the command runs under `mise exec`. Installing is a separate step, so that a failed download isn't reported as a failed command. `mise exec` itself can fail too, for example because the tools were deleted since. entrepot then installs them again and tries once more. If mise still doesn't get as far as the command, entrepot says that the command wasn't started.
 
 Only tools that the project declares are installed. When a command ends with 127, entrepot adds that the project has to declare the missing program. Installing it on the worker by hand would help until the next machine.
 
@@ -112,7 +112,7 @@ The command's exit code is passed through. If a signal ended it, the code is 128
 
 A command can end with 125 too. entrepot then says so in the last line: `entrepot: the command itself ended with exit code 125`.
 
-**A caller may want to run the command itself when entrepot can't.** It must not do that after 125, since the command may have started, or even finished. With `--not-started 75`, entrepot ends with 75 instead when the command certainly didn't start: the worker couldn't be reached, the connection was lost before everything was sent, or the worker said that it gave up earlier. If the connection is lost later than that, only the worker knows, so it stays 125.
+**A caller may want to run the command itself when entrepot can't.** It must not do that after 125, since the command may have started, or even finished. With `--not-started 75`, entrepot ends with 75 instead when the command certainly didn't start: the worker couldn't be reached, the connection was lost before everything was sent, the worker said that it gave up earlier, or mise failed before it got to the command. If the connection is lost later than that, only the worker knows, so it stays 125.
 
 A program that doesn't exist on the worker gives 127, and one that can't be executed 126.
 
