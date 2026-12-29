@@ -17,7 +17,7 @@ entrepot-client = { path = "crates/entrepot-client" }
 entrepot-core = { path = "crates/entrepot-core" }
 entrepot-snapshot = { path = "crates/entrepot-snapshot" }
 entrepot-worker = { path = "crates/entrepot-worker" }
-eyre = "0.6"
+jdx-err = "0.1"
 libc = "0.2"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }

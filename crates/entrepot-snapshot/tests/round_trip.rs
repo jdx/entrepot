@@ -719,7 +719,7 @@ fn an_interrupted_update_is_finished_by_the_next() {
             source,
             &|| {
                 left.set(left.get() - 1);
-                eyre::ensure!(left.get() > 0, "stop");
+                jdx_err::ensure!(left.get() > 0, "stop");
                 Ok(())
             },
         );
@@ -1009,7 +1009,7 @@ fn an_included_file_from_an_interrupted_update_goes_away() {
         &snapshot.git,
         source,
         &|| {
-            eyre::ensure!(!there.exists(), "stop");
+            jdx_err::ensure!(!there.exists(), "stop");
             Ok(())
         },
     );
@@ -1343,7 +1343,7 @@ fn a_file_from_1970_is_not_taken_for_one_that_was_written_here() {
         &snapshot.manifest,
         &snapshot.git,
         source,
-        &|| Err(eyre::eyre!("stop")),
+        &|| Err(jdx_err::err!("stop")),
     );
     assert!(result.is_err());
     world.sync();

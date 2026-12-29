@@ -1,7 +1,7 @@
 //! Run commands on another machine as if they ran here.
 
-use entrepot_client::{FAILED, RunOptions, config, say};
-use eyre::Result;
+use entrepot_client::{FAILED, RunOptions, config};
+use jdx_err::{PanicHook, Renderer, Report, Result};
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
@@ -110,15 +110,26 @@ struct Launch {
 }
 
 fn main() -> ExitCode {
-    let failed = |error: &str| {
-        say(&format!("entrepot: error: {error}"));
-        FAILED
+    PanicHook::new()
+        .app("entrepot", env!("CARGO_PKG_VERSION"))
+        .issues_url("https://github.com/jdx/entrepot/issues")
+        .install();
+
+    let renderer = Renderer::new().redactor(|text| format!("entrepot: {text}"));
+    let result = match parse() {
+        Ok(args) => match dispatch(args.command) {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(Report::exit(code)),
+            Err(err) if err.is_broken_pipe() || err.is_cancelled() => {
+                Err(Report::msg(format!("{err:#}")).exit_code(FAILED))
+            }
+            Err(err) => Err(err.exit_code(FAILED)),
+        },
+        Err(message) => {
+            Err(Report::msg(message.trim_start_matches("error: ").trim_end()).exit_code(FAILED))
+        }
     };
-    let code = match parse() {
-        Ok(args) => dispatch(args.command).unwrap_or_else(|e| failed(&format!("{e:#}"))),
-        Err(message) => failed(message.trim_start_matches("error: ").trim_end()),
-    };
-    ExitCode::from(u8::try_from(code).unwrap_or(1))
+    renderer.handle_exit(result)
 }
 
 /// A mistake in the arguments of `run` must not look like the command's own

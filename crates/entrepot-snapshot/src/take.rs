@@ -7,7 +7,7 @@ use crate::git::{self, IndexEntry, Repo};
 use crate::tree::{self, SECOND, Stat};
 use entrepot_core::protocol::GitState;
 use entrepot_core::{Entry, Hash, Kind, Manifest, RelPath, write_atomic};
-use eyre::{Context as _, Result, bail};
+use jdx_err::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;

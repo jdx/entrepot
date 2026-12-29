@@ -4,7 +4,7 @@ use crate::git::{self, plain};
 use crate::tree::remove_all;
 use entrepot_core::protocol::GitState;
 use entrepot_core::{Hash, write_atomic};
-use eyre::{Context as _, Result, ensure};
+use jdx_err::{Context as _, Result, ensure};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};

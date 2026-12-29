@@ -4,7 +4,7 @@ use entrepot_core::Hash;
 use entrepot_core::protocol::{
     Frame, FromWorker, HEARTBEAT, Listener, Sender, Silence, Stream, ToWorker, receive,
 };
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::fs::File;
 use std::io::{self, Read};
 use std::sync::mpsc::{self, Receiver, SyncSender};

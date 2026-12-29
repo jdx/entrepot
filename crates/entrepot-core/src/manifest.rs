@@ -1,6 +1,6 @@
 //! What a snapshot contains: every file in the worktree, by the hash of its bytes.
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fmt;
@@ -73,7 +73,7 @@ impl RelPath {
 }
 
 impl TryFrom<Vec<u8>> for RelPath {
-    type Error = eyre::Report;
+    type Error = jdx_err::Report;
 
     fn try_from(bytes: Vec<u8>) -> Result<Self> {
         Self::new(bytes)
@@ -175,7 +175,7 @@ impl Manifest {
 }
 
 impl TryFrom<Vec<Entry>> for Manifest {
-    type Error = eyre::Report;
+    type Error = jdx_err::Report;
 
     fn try_from(entries: Vec<Entry>) -> Result<Self> {
         Self::new(entries)
