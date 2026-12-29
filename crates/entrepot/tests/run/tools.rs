@@ -12,6 +12,8 @@ if [ "$1" = install ] && [ -e "$HOME/repairable" ]; then rm "$HOME/unusable" "$H
 [ "$1" = exec ] || { [ ! -e "$HOME/broken" ]; exit; }
 [ ! -e "$HOME/large" ] || { head -c 30000000 /dev/zero >"$TMPDIR/large"; echo ready; sleep 61.25; }
 [ ! -e "$HOME/slow" ] || { trap 'exit 1' INT; echo ready; while :; do sleep 0.1; done; }
+[ ! -e "$HOME/locked" ] || chmod 555 ../..
+[ ! -e "$HOME/background" ] || { sleep 61.375 >/dev/null 2>&1 & exit 1; }
 [ ! -e "$HOME/unusable" ] || { echo "mise: a tool is missing" >&2; exit 1; }
 shift 2
 command -v "$1" >/dev/null || { echo "mise: no $1" >&2; exit 1; }
@@ -225,4 +227,28 @@ fn a_command_does_not_start_after_the_worker_gave_up_on_it() {
     assert_eq!(launch(), Some(0));
     assert!(dir.path().join("started").exists());
     assert!(!dir.path().join("waiting").exists());
+}
+
+#[test]
+fn a_command_that_the_launcher_refused_did_not_start() {
+    let world = world();
+    assert_eq!(world.sh("true").code, 0);
+    // Tidying up makes the directory writable again.
+    eventually("it settles", || servers(&world).is_empty());
+    let git = world.in_copies(".git");
+    let copy = git[0].ancestors().nth(3).unwrap();
+    world.write("worker/locked", "");
+    let result = world.run_with(&["--not-started", "75"], &["touch", "started"]);
+    fs::set_permissions(copy, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(result.code, 75, "{}", result.stderr);
+    assert!(world.in_copies("started").is_empty());
+}
+
+#[test]
+fn nothing_of_mise_goes_on_when_the_command_did_not_start() {
+    let world = world();
+    world.write("worker/background", "");
+    let result = world.run_with(&["--not-started", "75"], &["true"]);
+    assert_eq!(result.code, 75, "{}", result.stderr);
+    assert!(world.alive("61.375").is_empty());
 }

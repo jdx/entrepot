@@ -470,7 +470,16 @@ impl<'a> Server<'a> {
         if let Some((config, mise)) = &tools {
             // Only one side can delete the file. If it was the launcher, the
             // command may have started. If not, the launcher won't start it.
-            let claim = || fs::remove_file(&waiting).is_ok();
+            let claim = || match fs::remove_file(&waiting) {
+                Ok(()) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                // The launcher can't delete it either. Once nothing is left that
+                // could, the file tells what happened.
+                Err(_) => {
+                    job::clear(&ticket.job);
+                    waiting.exists()
+                }
+            };
             let mut unstarted = claim();
             // The tools may have been deleted since they were installed.
             if unstarted
@@ -497,6 +506,8 @@ impl<'a> Server<'a> {
                 };
             }
             if unstarted {
+                // Whatever mise left has nothing to do any more.
+                job::clear(&ticket.job);
                 return self.not_started(outcome);
             }
         }
