@@ -192,7 +192,9 @@ fn a_run_that_is_stopped_before_the_command_started_did_not_start_it() {
     world.write("worker/large", "");
     let result = world.run_with(&["--not-started", "75"], &["touch", "started"]);
     assert_eq!(result.code, 75, "{}", result.stderr);
-    assert!(result.stderr.contains("not started"), "{}", result.stderr);
+    for expected in ["the command was not started", "max_run_size"] {
+        assert!(result.stderr.contains(expected), "{}", result.stderr);
+    }
     fs::remove_file(world.dir.path().join("worker/large")).unwrap();
     // An interrupt is still reported as one, not as what mise made of it.
     world.write("worker/slow", "");

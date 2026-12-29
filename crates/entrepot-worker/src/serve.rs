@@ -520,7 +520,7 @@ impl<'a> Server<'a> {
             None => {}
         }
         let why = match outcome {
-            Ok(Outcome::Guard(_)) => "it ran out of space while mise was starting the command, so the command was not started".into(),
+            Ok(Outcome::Guard(reason)) => format!("the command was not started: {reason}"),
             Ok(_) => "`mise exec` failed, so the command was not started".into(),
             Err(e) => format!("{e:#}"),
         };
@@ -533,7 +533,7 @@ impl<'a> Server<'a> {
         if Space::of(&self.store.root)?.below(full) && !self.store.make_room(full)? {
             let free = Space::of(&self.store.root)?.free;
             return Ok(Some(format!(
-                "the worker's disk filled up while the command ran ({} free), so its result says nothing about the code",
+                "the worker's disk filled up during the run ({} free), so its result says nothing about the code",
                 Size(free)
             )));
         }
@@ -545,7 +545,7 @@ impl<'a> Server<'a> {
         };
         if space.below(full.min(space.total / 100)) {
             return Ok(Some(format!(
-                "the worker's temporary directory filled up while the command ran ({} free), so its result says nothing about the code",
+                "the worker's temporary directory filled up during the run ({} free), so its result says nothing about the code",
                 Size(space.free)
             )));
         }

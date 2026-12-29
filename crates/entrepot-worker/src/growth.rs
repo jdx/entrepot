@@ -180,7 +180,7 @@ impl<'a> Growth<'a> {
             .still_reserved(self.reserved.saturating_sub(added));
         (added > self.limit).then(|| {
             format!(
-                "the command was stopped because it had added {} to the worker's disk, and one run may add {} (`max_run_size` in worker.toml there)",
+                "the run was stopped because it had added {} to the worker's disk, and one run may add {} (`max_run_size` in worker.toml there)",
                 Size(added),
                 Size(self.limit)
             )
