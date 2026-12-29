@@ -173,6 +173,21 @@ fn closed_directories_hide_nothing_that_a_run_adds() {
 }
 
 #[test]
+fn what_a_snapshot_deletes_makes_no_room_for_a_run() {
+    let world = World::new();
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
+    for file in ["a", "b"] {
+        let script = format!("head -c 15M /dev/zero >{file}.ignored");
+        assert_eq!(world.sh(&script).code, 0);
+        eventually("it settles", || !busy(&world));
+    }
+    // Now they aren't ignored any more, and so they go.
+    world.write("repo/.gitignore", "");
+    let result = world.sh("ls *.ignored; head -c 25M /dev/zero >c; sleep 20; echo done");
+    assert_eq!((result.code, &*result.stdout), (125, ""));
+}
+
+#[test]
 fn what_is_deleted_from_an_inherited_copy_makes_no_room_for_a_run() {
     let world = World::new();
     world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
@@ -256,7 +271,7 @@ fn directories_of_other_tools_are_watched() {
     // A new limit counts at once.
     let notes = world.root().join("notes");
     let note = |name: &str| notes.join(name).exists();
-    assert!(note("shared-bad"));
+    assert!(note("shared-bad.dir"));
     let config = |max: &str| {
         world.worker_config(&format!(
             "min_free = '1MiB'\nmin_free_memory = '1MiB'\n[shared.bad]\npath = '~/bad'\nmax_size = '{max}'\n"
@@ -265,9 +280,9 @@ fn directories_of_other_tools_are_watched() {
         eventually("it settles", || !busy(&world));
     };
     config("9MiB");
-    assert!(!note("shared-bad"));
+    assert!(!note("shared-bad.dir"));
     config("1MiB");
-    assert!(note("shared-bad"));
+    assert!(note("shared-bad.dir"));
     // What isn't watched any more isn't talked about either, nor is what a
     // process that was killed was about to write.
     world.write("worker/.cache/entrepot/notes/disk.1.tmp", "half a");
@@ -275,7 +290,7 @@ fn directories_of_other_tools_are_watched() {
     world.sh("true");
     eventually("it settles", || !busy(&world));
     assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0);
-    assert!(!world.root().join("shared-bad").exists());
+    assert!(!world.root().join("shared-bad.dir").exists());
 }
 
 /// Whether a run is still tidying up.

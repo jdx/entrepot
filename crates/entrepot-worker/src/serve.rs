@@ -210,6 +210,9 @@ impl<'a> Server<'a> {
         };
         let applied = self.apply(&tree, &request, source)?;
         drop(sent);
+        if chosen.origin == Origin::Own && !request.fresh {
+            growth.updated(applied.added);
+        }
         let started = Started {
             new_copy: chosen.origin == Origin::New || request.fresh,
             written: applied.written,

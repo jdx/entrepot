@@ -8,7 +8,7 @@
 //! notes/  told          what to tell whoever runs a command next, and when it was
 //! disk                  how full the disk was lately
 //! deleted*              there are deleted copies that other tools don't know of
-//! shared-<name>         the size of a directory that belongs to another tool, and
+//! shared-<name>.dir     the size of a directory that belongs to another tool, and
 //!                       its settings then
 //! projects/<project>/
 //!     git/              Git objects, shared by the project's copies

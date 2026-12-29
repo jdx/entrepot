@@ -344,14 +344,14 @@ pub fn processes(id: &str) -> Vec<libc::pid_t> {
     let mut found = HashSet::new();
     let entries = fs::read_dir("/proc").into_iter().flatten().flatten();
     for pid in entries.filter_map(|e| e.file_name().to_str()?.parse().ok()) {
-        let Some((state, parent, session)) = stat(pid) else {
+        let Some(stat) = stat(pid) else {
             continue;
         };
-        if state == 'Z' || pid == own {
+        if stat.dead() || pid == own {
             continue;
         }
-        parents.insert(pid, parent);
-        sessions.insert(pid, session);
+        parents.insert(pid, stat.parent);
+        sessions.insert(pid, stat.session);
         let environ = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
         if environ.split(|b| *b == 0).any(|v| v == marker.as_bytes()) {
             found.insert(pid);
@@ -379,51 +379,78 @@ pub fn processes(id: &str) -> Vec<libc::pid_t> {
     }
 }
 
-/// State, parent and session from `/proc/<pid>/stat`.
-fn stat(pid: libc::pid_t) -> Option<(char, libc::pid_t, libc::pid_t)> {
+/// From `/proc/<pid>/stat`.
+struct ProcessStat {
+    state: char,
+    parent: libc::pid_t,
+    session: libc::pid_t,
+    /// With the number, this tells a process from a later one that has the same
+    /// number.
+    started: u64,
+}
+
+impl ProcessStat {
+    /// Whether it runs none of its own code any more, after a `SIGSTOP`.
+    fn halted(&self) -> bool {
+        // `D` waits in the kernel, and stops before it gets back out of it.
+        matches!(self.state, 'T' | 't' | 'D') || self.dead()
+    }
+
+    fn dead(&self) -> bool {
+        matches!(self.state, 'Z' | 'X')
+    }
+}
+
+fn stat(pid: libc::pid_t) -> Option<ProcessStat> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The name before it is in parentheses and can contain anything.
     let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    let parent = fields.next()?.parse().ok()?;
-    let session = fields.nth(1)?.parse().ok()?;
-    Some((state, parent, session))
-}
-
-/// Whether a process that was sent `SIGSTOP` runs none of its own code any more.
-fn halted(pid: libc::pid_t) -> bool {
-    // `D` waits in the kernel, and stops before it gets back out of it.
-    stat(pid).is_none_or(|(state, ..)| matches!(state, 'T' | 't' | 'D' | 'Z' | 'X'))
+    Some(ProcessStat {
+        state: fields.next()?.chars().next()?,
+        parent: fields.next()?.parse().ok()?,
+        session: fields.nth(1)?.parse().ok()?,
+        started: fields.nth(15)?.parse().ok()?,
+    })
 }
 
 /// Kill all of a run's processes, including any they start meanwhile. Gives up
 /// on one that the kernel can't end, such as one waiting for a broken disk.
 pub fn kill_all(id: &str) {
-    let send = |pids: &[libc::pid_t], signal| {
-        for pid in pids {
-            // SAFETY: no memory is involved.
-            unsafe { libc::kill(*pid, signal) };
-        }
-    };
+    // SAFETY: no memory is involved.
+    let send = |pid, signal| unsafe { libc::kill(pid, signal) };
     let start = Instant::now();
-    let mut stopped = HashSet::new();
+    // Those that were told to stop, with their start. One of them can have
+    // started another program since it was found, so that nothing tells any more
+    // that it belongs to the run.
+    let mut told = HashMap::new();
     while start.elapsed() < Duration::from_secs(5) {
-        let processes = processes(id);
-        if processes.is_empty() {
-            return;
-        }
         // Stop all of them first. Else a shell whose program is killed before it
         // would go on with the next line of its script.
-        let mut running = processes.clone();
-        running.retain(|pid| !stopped.contains(pid) || !halted(*pid));
-        if !running.is_empty() && start.elapsed() < Duration::from_secs(1) {
-            send(&running, libc::SIGSTOP);
-            stopped.extend(running);
+        let mut running = false;
+        for pid in processes(id) {
+            if let Some(stat) = stat(pid)
+                && told.insert(pid, stat.started) != Some(stat.started)
+            {
+                send(pid, libc::SIGSTOP);
+                running = true;
+            }
+        }
+        told.retain(|pid, started| {
+            let now = stat(*pid).filter(|now| now.started == *started && !now.dead());
+            running |= now.as_ref().is_some_and(|now| !now.halted());
+            now.is_some()
+        });
+        if told.is_empty() {
+            return;
+        }
+        if running && start.elapsed() < Duration::from_secs(1) {
             // It takes a moment, and they may have started others before that.
             std::thread::sleep(Duration::from_millis(1));
             continue;
         }
-        send(&processes, libc::SIGKILL);
+        for pid in told.keys() {
+            send(*pid, libc::SIGKILL);
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
 }

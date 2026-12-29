@@ -111,6 +111,12 @@ impl<'a> Growth<'a> {
         }
     }
 
+    /// The copy takes this much more than before because of its new snapshot. That
+    /// isn't what the command adds.
+    pub fn updated(&mut self, added: i64) {
+        self.before = self.before.map(|size| size.saturating_add_signed(added));
+    }
+
     /// Call this when the copy is ready, before the command starts. If the size
     /// isn't known, it is measured now, since what the command writes before that
     /// wouldn't count. That includes what is in closed directories, since the

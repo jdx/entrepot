@@ -73,16 +73,7 @@ pub fn run(store: &Store, config: &Config, env: &[(OsString, OsString)]) -> Resu
             if counts { size } else { 0 }
         })
         .sum();
-    let space = Space::of(&store.root)?;
-    // What a command is writing would look like something unknown.
-    if quiet.is_some() && quiet_since(store)? == quiet {
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)?
-            .as_secs();
-        let file = store.root.join("disk");
-        let warning = unexplained::check(&file, now, space, recorded + shared)?;
-        store.set_note("disk", warning.as_deref())?;
-    }
+    let reported = report_unexplained(store, quiet, recorded + shared);
 
     // Last, since these start other programs.
     let telling = store.telling_marker();
@@ -90,6 +81,22 @@ pub fn run(store: &Store, config: &Config, env: &[(OsString, OsString)]) -> Resu
     // It keeps a note of every configuration that it was told to trust.
     if telling.exists() && tidy(store, &["mise", "prune", "--configs", "--yes"], env) {
         let _ = fs::remove_file(&telling);
+    }
+    // On a full disk this fails, and tidying up is needed most then.
+    reported
+}
+
+/// Warn if something that isn't known here takes more and more space. `quiet` is
+/// what [`quiet_since`] gave before `known` was measured.
+fn report_unexplained(store: &Store, quiet: Option<SystemTime>, known: u64) -> Result<()> {
+    let space = Space::of(&store.root)?;
+    // What a command is writing would look like something unknown.
+    if quiet.is_some() && quiet_since(store)? == quiet {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_secs();
+        let warning = unexplained::check(&store.root.join("disk"), now, space, known)?;
+        store.set_note("disk", warning.as_deref())?;
     }
     Ok(())
 }
@@ -157,7 +164,8 @@ fn shrink(store: &Store, config: &Config) -> Result<u64> {
 
 /// What is known about a shared directory is in files of this name.
 fn shared_name(shared: &Shared) -> String {
-    format!("shared-{}", shared.name.replace('/', "-"))
+    // A name that ends in `.tmp` would look like a file that is being written.
+    format!("shared-{}.dir", shared.name.replace('/', "-"))
 }
 
 /// Delete what is known about shared directories that aren't in the settings any
@@ -352,5 +360,35 @@ mod tests {
         let env = [("PATH".into(), std::env::var_os("PATH").unwrap())];
         assert!(tidy(&store, &["touch", done.to_str().unwrap()], &env));
         assert!(done.exists());
+    }
+
+    #[test]
+    fn a_shared_directory_may_have_any_name() {
+        let (dir, store, _project) = project();
+        let mut config = config(u64::MAX, 0);
+        config.shared.push(Shared {
+            name: "cache.123.tmp".into(),
+            path: dir.path().to_owned(),
+            max_size: 1,
+            clean: vec![],
+        });
+        check_shared(&store, &config.shared[0], &[]);
+        forget(&store, &config);
+        assert_eq!(store.notes().len(), 1);
+    }
+
+    #[test]
+    fn other_tools_tidy_up_even_when_disk_use_cannot_be_recorded() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, store, _project) = project();
+        drop(store.mark_run().unwrap());
+        fs::create_dir(store.root.join("disk")).unwrap();
+        fs::write(store.deleted_marker(), "").unwrap();
+        let mise = dir.path().join("mise");
+        fs::write(&mise, "#!/bin/sh\n: >\"$0.done\"\n").unwrap();
+        fs::set_permissions(&mise, fs::Permissions::from_mode(0o755)).unwrap();
+        let env = [("PATH".into(), dir.path().into())];
+        assert!(run(&store, &config(u64::MAX, 0), &env).is_err());
+        assert!(dir.path().join("mise.done").exists());
     }
 }
