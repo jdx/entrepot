@@ -468,23 +468,35 @@ impl<'a> Server<'a> {
         };
         let mut outcome = job.run(self.link, &mut guard);
         if let Some((config, mise)) = &tools {
+            // Only one side can delete the file. If it was the launcher, the
+            // command may have started. If not, the launcher won't start it.
+            let claim = || fs::remove_file(&waiting).is_ok();
+            let mut unstarted = claim();
             // The tools may have been deleted since they were installed.
-            if waiting.exists()
+            if unstarted
                 && matches!(outcome, Ok(Outcome::Exit(_)))
                 && !self.link.is_stopped()
                 && job::all_collected()
             {
                 self.link
                     .status("mise could not start the command, trying again");
-                outcome = (|| {
+                let prepared = (|| {
                     copy.write("tools", "")?;
                     self.install_tools(&mut job, copy, mise, *config)?;
                     job.argv = with_mise(mise, &waiting, &argv)?;
-                    job.run(self.link, &mut guard)
+                    copy.write("waiting", "")?;
+                    Ok(())
                 })();
+                outcome = match prepared {
+                    Ok(()) => {
+                        let outcome = job.run(self.link, &mut guard);
+                        unstarted = claim();
+                        outcome
+                    }
+                    Err(e) => Err(e),
+                };
             }
-            if waiting.exists() {
-                let _ = fs::remove_file(&waiting);
+            if unstarted {
                 return self.not_started(outcome);
             }
         }

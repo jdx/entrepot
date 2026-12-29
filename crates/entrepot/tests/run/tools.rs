@@ -206,3 +206,23 @@ fn a_run_that_is_stopped_before_the_command_started_did_not_start_it() {
     assert_eq!(result.code, 130, "{}", result.stderr);
     assert!(world.in_copies("started").is_empty());
 }
+
+#[test]
+fn a_command_does_not_start_after_the_worker_gave_up_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let launch = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_entrepot"))
+            .args(["launch", "--waiting", "waiting", "--", "touch", "started"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .code()
+    };
+    // The worker deleted the file first.
+    assert_eq!(launch(), Some(126));
+    assert!(!dir.path().join("started").exists());
+    fs::write(dir.path().join("waiting"), "").unwrap();
+    assert_eq!(launch(), Some(0));
+    assert!(dir.path().join("started").exists());
+    assert!(!dir.path().join("waiting").exists());
+}
