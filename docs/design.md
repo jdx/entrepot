@@ -86,7 +86,7 @@ Commands run at a lower priority than other work on the machine.
 | --- | --- |
 | Ctrl-C, or `SIGTERM`, `SIGHUP`, `SIGQUIT` | Passes the signal to the command. After 5 seconds, or at a second signal, it kills it |
 | `entrepot` is killed, or the connection closes | The worker does the same, starting with `SIGTERM` |
-| The connection goes silent | Both ends give up after 30 seconds |
+| The connection goes silent | Both ends give up after 30 seconds without a single byte |
 | The worker's process fails | The command is killed, and the run here fails with 125 |
 | The worker's process is killed | The run here fails with 125. The next run ends what is left of it |
 | The output's reader goes away, as with `\| head` | The command's pipe is closed too |

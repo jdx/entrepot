@@ -19,9 +19,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
-use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::DirBuilderExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -270,7 +270,12 @@ impl<'a> Server<'a> {
                     fs::rename(&tmp, blobs.join(hash.hex()))?;
                 }
                 Incoming::Message(ToWorker::Pack) => {
-                    objects.receive(&mut DataReader::new(self.link, self.rx), &tips)?;
+                    let mut pack = DataReader::new(self.link, self.rx);
+                    if let Err(error) = objects.receive(&mut pack, &tips) {
+                        // To Git, an interrupt looks like a pack that ends early.
+                        self.link.check()?;
+                        return Err(error);
+                    }
                 }
                 Incoming::Message(ToWorker::Sent) => return Ok(project.git()),
                 _ => bail!("the snapshot was not sent as expected"),
@@ -479,51 +484,107 @@ impl Link {
     }
 }
 
+/// Directories that mise's configuration can be in.
+const MISE_DIRS: [&str; 5] = [".config", ".mise", "mise", "conf.d", "locks"];
+
+fn is_mise_dir(dir: &Path) -> bool {
+    MISE_DIRS
+        .iter()
+        .any(|d| dir.file_name() == Some(OsStr::new(d)))
+}
+
 /// A hash of the mise configuration that applies in `cwd`; none without one.
 fn mise_config(manifest: &Manifest, cwd: &Option<entrepot_core::RelPath>) -> Option<Hash> {
     let cwd = cwd.as_ref().map_or(Path::new(""), |c| c.as_path());
     let mut hasher = blake3::Hasher::new();
     let mut found = false;
+    let mut add = |path: &Path, content: &[u8]| {
+        if is_mise_config(path, cwd) {
+            found = true;
+            for part in [path.as_os_str().as_bytes(), content] {
+                hasher.update(&(part.len() as u64).to_le_bytes());
+                hasher.update(part);
+            }
+        }
+    };
     for entry in manifest.entries() {
         let path = entry.path.as_path();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        // This one is for the configuration of any tool.
-        let shared = path.parent().is_some_and(|dir| dir.ends_with(".config"));
-        if shared && !name.starts_with("mise.") {
-            continue;
-        }
-        let mut dir = path.parent().unwrap_or(Path::new(""));
-        let is_config = if [".config", ".mise", "mise", "conf.d", "locks"]
-            .iter()
-            .any(|d| dir.file_name() == Some(OsStr::new(d)))
-        {
-            let inside = dir.components().any(|c| {
-                let c = c.as_os_str().to_string_lossy();
-                c == ".mise" || c == "mise" || c == ".config"
-            });
-            while dir.file_name().is_some_and(|n| {
-                [".config", ".mise", "mise", "conf.d", "locks"]
-                    .iter()
-                    .any(|d| n == *d)
-            }) {
-                dir = dir.parent().unwrap_or(Path::new(""));
-            }
-            inside && (name.ends_with(".toml") || name.ends_with(".lock"))
-        } else {
-            let name = name.strip_prefix('.').unwrap_or(&name);
-            name == "tool-versions"
-                || name.starts_with("mise.") && (name.ends_with(".toml") || name.ends_with(".lock"))
-        };
-        if is_config
-            && cwd.starts_with(dir)
-            && let Kind::File { hash, .. } = &entry.kind
-        {
-            found = true;
-            hasher.update(entry.path.as_bytes());
-            hasher.update(&hash.0);
+        match &entry.kind {
+            Kind::File { hash, .. } => add(path, &hash.0),
+            Kind::Symlink { target } => match follow(manifest, path, target) {
+                Some(Followed::File(hash)) => add(path, &hash.0),
+                Some(Followed::Dir(dir)) if is_mise_dir(path) => {
+                    for entry in manifest.entries() {
+                        if let Kind::File { hash, .. } = &entry.kind
+                            && let Ok(below) = entry.path.as_path().strip_prefix(&dir)
+                        {
+                            add(&path.join(below), &hash.0);
+                        }
+                    }
+                }
+                Some(Followed::Dir(_)) => {}
+                // mise may still find something there.
+                None => add(path, target),
+            },
+            Kind::Dir => {}
         }
     }
     found.then(|| Hash(*hasher.finalize().as_bytes()))
+}
+
+/// Whether mise reads the file at `path` when it runs in `cwd`.
+fn is_mise_config(path: &Path, cwd: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut dir = path.parent().unwrap_or(Path::new(""));
+    // This one is for the configuration of any tool.
+    if dir.ends_with(".config") && !name.starts_with("mise.") {
+        return false;
+    }
+    let is_config = if is_mise_dir(dir) {
+        let inside = dir.components().any(|c| {
+            let c = c.as_os_str();
+            c == ".mise" || c == "mise" || c == ".config"
+        });
+        while is_mise_dir(dir) {
+            dir = dir.parent().unwrap_or(Path::new(""));
+        }
+        inside && (name.ends_with(".toml") || name.ends_with(".lock"))
+    } else {
+        let name = name.strip_prefix('.').unwrap_or(&name);
+        name == "tool-versions"
+            || name.starts_with("mise.") && (name.ends_with(".toml") || name.ends_with(".lock"))
+    };
+    is_config && cwd.starts_with(dir)
+}
+
+enum Followed {
+    File(Hash),
+    Dir(PathBuf),
+}
+
+/// What a link in the snapshot leads to; none if that isn't in the snapshot.
+fn follow(manifest: &Manifest, link: &Path, target: &[u8]) -> Option<Followed> {
+    let (mut link, mut target) = (link.to_path_buf(), target);
+    // As many as Linux follows.
+    for _ in 0..40 {
+        let mut path = link.parent()?.to_path_buf();
+        for part in Path::new(OsStr::from_bytes(target)).components() {
+            match part {
+                Component::Normal(name) => path.push(name),
+                Component::CurDir => {}
+                Component::ParentDir if path.pop() => {}
+                _ => return None,
+            }
+        }
+        let bytes = path.as_os_str().as_bytes();
+        match manifest.get(bytes).map(|entry| &entry.kind) {
+            Some(Kind::File { hash, .. }) => return Some(Followed::File(*hash)),
+            Some(Kind::Symlink { target: next }) => (link, target) = (path, next),
+            Some(Kind::Dir) => return None,
+            None => return manifest.has_below(bytes).then_some(Followed::Dir(path)),
+        }
+    }
+    None
 }
 
 fn find_program(env: &[(OsString, OsString)], name: &str) -> Option<PathBuf> {
@@ -589,6 +650,44 @@ mod tests {
             assert!(!config(&[path], ""), "{path}");
         }
         assert!(config(&["x/mise.toml"], "x/y"));
+    }
+
+    #[test]
+    fn mise_configuration_may_be_a_link() {
+        let hash = |links: &[(&str, &str)], content: &[u8]| {
+            let mut entries = vec![Entry {
+                path: RelPath::new("shared/tools/config.toml").unwrap(),
+                kind: Kind::File {
+                    hash: Hash::of(content),
+                    size: 0,
+                    mode: 0o644,
+                },
+            }];
+            entries.extend(links.iter().map(|(path, target)| Entry {
+                path: RelPath::new(*path).unwrap(),
+                kind: Kind::Symlink {
+                    target: target.as_bytes().to_vec(),
+                },
+            }));
+            mise_config(&Manifest::new(entries).unwrap(), &None)
+        };
+        assert_eq!(hash(&[], b"a"), None);
+        for links in [
+            &[("mise.toml", "shared/tools/config.toml")][..],
+            &[(".config/mise.toml", "../shared/./tools/config.toml")],
+            &[("mise.toml", "b"), ("b", "shared/tools/config.toml")],
+            &[(".mise", "shared/tools")],
+            &[(".config/mise", "../shared/tools")],
+        ] {
+            assert!(hash(links, b"a").is_some(), "{links:?}");
+            // Other tools may have to be installed then.
+            assert_ne!(hash(links, b"a"), hash(links, b"b"), "{links:?}");
+        }
+        // These lead to nothing that was sent.
+        for target in ["/etc/mise.toml", "../mise.toml", "missing", "mise.toml"] {
+            assert!(hash(&[("mise.toml", target)], b"a").is_some(), "{target}");
+        }
+        assert_eq!(hash(&[("other", "shared/tools")], b"a"), None);
     }
 
     #[test]

@@ -2,14 +2,13 @@
 
 use entrepot_core::Hash;
 use entrepot_core::protocol::{
-    Frame, FromWorker, HEARTBEAT, SILENCE, Sender, Stream, ToWorker, receive,
+    Frame, FromWorker, HEARTBEAT, Listener, Sender, Silence, Stream, ToWorker, receive,
 };
 use eyre::{Result, bail};
 use std::fs::File;
 use std::io::{self, Read};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 /// Why a run ends before its command does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,13 +34,12 @@ impl std::error::Error for Stop {}
 struct State {
     stops: Vec<Stop>,
     closed: Vec<Stream>,
-    /// When the reader began to wait for the frame it doesn't have yet.
-    waiting_since: Option<Instant>,
 }
 
 pub struct Link {
     pub sender: Sender<File>,
     state: Mutex<State>,
+    silence: Silence,
 }
 
 /// What the other end sends, apart from what [`Link`] takes care of.
@@ -52,11 +50,16 @@ pub enum Incoming {
 }
 
 impl Link {
-    pub fn start(mut input: File, output: File) -> (Arc<Self>, Receiver<Incoming>) {
+    pub fn start(input: File, output: File) -> (Arc<Self>, Receiver<Incoming>) {
         let link = Arc::new(Self {
             sender: Sender::new(output),
             state: Mutex::default(),
+            silence: Silence::default(),
         });
+        let mut input = Listener {
+            reader: input,
+            silence: link.silence.clone(),
+        };
         // Bounded, so that a slow disk slows the sender down.
         let (tx, rx) = mpsc::sync_channel(8);
         let reader = Arc::clone(&link);
@@ -73,12 +76,9 @@ impl Link {
         (link, rx)
     }
 
-    fn read(&self, input: &mut File, tx: &SyncSender<Incoming>) -> Result<()> {
+    fn read(&self, input: &mut impl Read, tx: &SyncSender<Incoming>) -> Result<()> {
         loop {
-            self.state.lock().unwrap().waiting_since = Some(Instant::now());
-            let frame = receive::<ToWorker>(input)?;
-            self.state.lock().unwrap().waiting_since = None;
-            match frame {
+            match receive::<ToWorker>(input)? {
                 None => return Ok(()),
                 Some(Frame::Message(ToWorker::Ping)) => {}
                 Some(Frame::Message(ToWorker::Signal(signal))) => self.stop(Stop::Signal(signal)),
@@ -98,9 +98,8 @@ impl Link {
 
     /// All reasons to stop so far, oldest first.
     pub fn stops(&self) -> Vec<Stop> {
-        let state = self.state.lock().unwrap();
-        let mut stops = state.stops.clone();
-        if state.waiting_since.is_some_and(|t| t.elapsed() > SILENCE) {
+        let mut stops = self.state.lock().unwrap().stops.clone();
+        if self.silence.is_too_long() {
             stops.push(Stop::Gone);
         }
         stops
@@ -192,5 +191,38 @@ impl Read for DataReader<'_> {
         out[..n].copy_from_slice(&self.buffer[self.at..self.at + n]);
         self.at += n;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entrepot_core::protocol::SILENCE;
+    use std::io::Write as _;
+    use std::os::fd::OwnedFd;
+    use std::time::Duration;
+
+    #[test]
+    fn a_message_that_arrives_slowly_is_not_silence() {
+        let mut bytes = Vec::new();
+        Sender::new(&mut bytes)
+            .send(&ToWorker::Signal(libc::SIGINT))
+            .unwrap();
+        Sender::new(&mut bytes).data(&[7; 100]).unwrap();
+        let (input, mut client) = io::pipe().unwrap();
+        // The signal, and the length of the data.
+        let (first, rest) = bytes.split_at(bytes.len() - 100);
+        client.write_all(first).unwrap();
+        let null = File::options().write(true).open("/dev/null").unwrap();
+        let (link, rx) = Link::start(File::from(OwnedFd::from(input)), null);
+        let pieces = u32::try_from(rest.len() / 10).unwrap();
+        for piece in rest.chunks(10) {
+            std::thread::sleep(SILENCE * 12 / 10 / pieces);
+            assert_eq!(link.stops(), [Stop::Signal(libc::SIGINT)]);
+            client.write_all(piece).unwrap();
+        }
+        let received = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(received, Incoming::Data(data) if data == [7; 100]));
+        assert_eq!(link.stops(), [Stop::Signal(libc::SIGINT)]);
     }
 }

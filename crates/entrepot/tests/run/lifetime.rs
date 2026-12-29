@@ -405,3 +405,73 @@ fn many_first_runs_at_once_all_work() {
         }
     });
 }
+
+/// Put an executable script in this world, and return its path.
+fn script(world: &World, name: &str, text: &str) -> String {
+    world.write(name, text);
+    let path = world.dir.path().join(name);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.display().to_string()
+}
+
+#[test]
+fn a_worker_that_goes_silent_while_it_is_sent_something_is_reported() {
+    let mut world = World::new();
+    // Takes nothing, so that sending blocks once the pipe is full.
+    world.wrapper = script(
+        &world,
+        "stuck",
+        "#!/bin/sh\nprintf '\\0entrepot worker ready\\n'\nexec sleep 40\n",
+    );
+    let mut child = world
+        .entrepot(&["run", "--env", "A", "--env", "B", "--", "true"])
+        .env("A", "a".repeat(100_000))
+        .env("B", "b".repeat(100_000))
+        .spawn()
+        .unwrap();
+    let begin = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if begin.elapsed() > Duration::from_secs(20) {
+            child.kill().unwrap();
+            panic!("still waiting for the worker");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let result = finish(child);
+    assert_eq!(result.code, 125, "{}", result.stderr);
+    assert!(
+        result.stderr.contains("stopped answering"),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn an_interrupt_while_the_history_is_sent_is_not_a_failure() {
+    use std::os::unix::fs::FileExt as _;
+    let world = World::new();
+    // Hard to compress, so that there is enough of it to send slowly.
+    let noise = fs::File::create(world.repo().join("noise")).unwrap();
+    let mut block = blake3::hash(b"noise");
+    for i in 0..32_768 {
+        noise.write_all_at(block.as_bytes(), i * 32).unwrap();
+        block = blake3::hash(block.as_bytes());
+    }
+    world.commit();
+    let sending = world.dir.path().join("sending");
+    script(
+        &world,
+        "bin/git",
+        &format!(
+            "#!/bin/sh\nPATH=${{PATH#*:}}\ncase \"$*\" in\n*pack-objects*)\n\tgit \"$@\" | while dd bs=4096 count=1 2>/dev/null; do >'{}'; sleep 0.1; done ;;\n*) exec git \"$@\" ;;\nesac\n",
+            sending.display()
+        ),
+    );
+    let child = world.start("echo never");
+    eventually("the history is being sent", || sending.exists());
+    std::thread::sleep(Duration::from_millis(500));
+    signal(child.id(), libc::SIGINT);
+    let result = finish(child);
+    assert_eq!(result.code, 130, "{}", result.stderr);
+    assert!(!result.stderr.contains("error"), "{}", result.stderr);
+}

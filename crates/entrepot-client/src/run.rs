@@ -4,8 +4,8 @@ use crate::config::Worker;
 use crate::ssh::{self, Connection, Errors};
 use crate::{FAILED, environment, identity};
 use entrepot_core::protocol::{
-    CHUNK, Command, Frame, FromWorker, HEARTBEAT, Request, RunRequest, SILENCE, Sender, Stream,
-    ToWorker, receive,
+    CHUNK, Command, Frame, FromWorker, HEARTBEAT, Listener, Request, RunRequest, Sender, Silence,
+    Stream, ToWorker, receive,
 };
 use entrepot_core::size::Size;
 use entrepot_core::{Hash, Kind, RelPath};
@@ -15,13 +15,14 @@ use eyre::{Context as _, Result, bail, ensure};
 use signal_hook::iterator::Signals;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write as _};
+use std::io::{self, Read, Write as _};
 use std::os::fd::FromRawFd as _;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout};
+use std::process::{Child, ChildStdin};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
@@ -108,7 +109,7 @@ fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Atte
         (snapshot, session.join().expect("connecting panicked"))
     });
     let snapshot = snapshot?;
-    let mut session = session?;
+    let session = session?;
     if let Some(dir) = cache_dir() {
         forget_old(&dir);
     }
@@ -176,7 +177,7 @@ pub fn clean(worker: &Worker) -> Result<()> {
     let project = identity::project(&repo);
     let connection = ssh::connect(worker)?;
     let options = RunOptions::default();
-    let mut session = Session::new(worker, connection, &options);
+    let session = Session::new(worker, connection, &options);
     session.send(&ToWorker::Request(Request::Clean(project.clone())))?;
     let Answer::Cleaned { copies, bytes } = session.converse(None)? else {
         bail!("the worker answered another question");
@@ -299,10 +300,8 @@ enum Answer {
 /// State that the threads of a session share.
 struct Shared {
     sender: Sender<ChildStdin>,
-    /// Since when the main thread has been waiting for the worker. None while
-    /// it does something else, such as waiting for a reader of our output.
-    waiting_since: Mutex<Option<Instant>>,
-    /// The worker sent the command's result.
+    silence: Silence,
+    /// The worker sent the command's result, or we no longer want one.
     over: AtomicBool,
 }
 
@@ -310,13 +309,14 @@ struct Session<'a> {
     worker: &'a Worker,
     options: &'a RunOptions,
     child: Child,
-    stdout: BufReader<ChildStdout>,
+    frames: Receiver<Result<Option<Frame<FromWorker>>>>,
     errors: Errors,
     shared: Arc<Shared>,
 }
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
+        self.shared.over.store(true, Ordering::Relaxed);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -326,7 +326,7 @@ impl<'a> Session<'a> {
     fn new(worker: &'a Worker, connection: Connection, options: &'a RunOptions) -> Self {
         let shared = Arc::new(Shared {
             sender: Sender::new(connection.stdin),
-            waiting_since: Mutex::new(None),
+            silence: Silence::default(),
             over: AtomicBool::new(false),
         });
         let beat = Arc::clone(&shared);
@@ -335,16 +335,34 @@ impl<'a> Session<'a> {
                 std::thread::sleep(HEARTBEAT);
             }
         });
+        let mut input = Listener {
+            reader: connection.stdout,
+            silence: shared.silence.clone(),
+        };
+        let reader = Arc::clone(&shared);
+        // Bounded, so that whoever reads our output slows the command down.
+        let (tx, frames) = mpsc::sync_channel(8);
+        // A thread of its own also listens while we send. Otherwise a worker that
+        // takes nothing and says nothing would be waited for forever.
+        std::thread::spawn(move || {
+            loop {
+                let frame = receive(&mut input);
+                let last = !matches!(frame, Ok(Some(_)));
+                if matches!(frame, Ok(Some(Frame::Message(FromWorker::Exit(_))))) {
+                    reader.over.store(true, Ordering::Relaxed);
+                }
+                if tx.send(frame).is_err() || last {
+                    break;
+                }
+            }
+        });
         let watch = Arc::clone(&shared);
         let name = worker.name.clone();
         std::thread::spawn(move || {
-            loop {
+            while !watch.over.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_secs(1));
-                let since = *watch.waiting_since.lock().unwrap();
-                if since.is_some_and(|t| t.elapsed() > SILENCE)
-                    && !watch.over.load(Ordering::Relaxed)
-                {
-                    // The main thread is stuck reading, so end it all here.
+                if watch.silence.is_too_long() && !watch.over.load(Ordering::Relaxed) {
+                    // The main thread may be stuck sending, so end it all here.
                     say(&format!(
                         "entrepot: error: worker `{name}` stopped answering, so the command has no result"
                     ));
@@ -356,7 +374,7 @@ impl<'a> Session<'a> {
             worker,
             options,
             child: connection.child,
-            stdout: connection.stdout,
+            frames,
             errors: connection.errors,
             shared,
         }
@@ -403,15 +421,11 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    fn next(&mut self) -> Result<Frame<FromWorker>> {
-        *self.shared.waiting_since.lock().unwrap() = Some(Instant::now());
-        let frame = receive(&mut self.stdout);
-        *self.shared.waiting_since.lock().unwrap() = None;
-        match frame {
-            Ok(Some(frame)) => Ok(frame),
-            Ok(None) => Err(self.lost()),
-            Err(e) if e.is::<io::Error>() => Err(self.lost()),
-            Err(e) => Err(e),
+    fn next(&self) -> Result<Frame<FromWorker>> {
+        match self.frames.recv() {
+            Ok(Ok(Some(frame))) => Ok(frame),
+            Ok(Err(e)) if !e.is::<io::Error>() => Err(e),
+            Ok(Ok(None) | Err(_)) | Err(_) => Err(self.lost()),
         }
     }
 
@@ -421,7 +435,7 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn converse(&mut self, snapshot: Option<&Snapshot>) -> Result<Answer> {
+    fn converse(&self, snapshot: Option<&Snapshot>) -> Result<Answer> {
         let mut closed = [false; 2];
         loop {
             match self.next()? {
@@ -462,10 +476,7 @@ impl<'a> Session<'a> {
                             ));
                         }
                     }
-                    FromWorker::Exit(exit) => {
-                        self.shared.over.store(true, Ordering::Relaxed);
-                        return Ok(Answer::Exit(exit.code()));
-                    }
+                    FromWorker::Exit(exit) => return Ok(Answer::Exit(exit.code())),
                     FromWorker::Failed(message) => {
                         bail!("on worker `{}`: {message}", self.worker.name)
                     }
