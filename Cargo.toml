@@ -24,7 +24,7 @@ serde = { version = "1", features = ["derive"] }
 signal-hook = "0.4"
 tempfile = "3"
 toml = "1"
-usage-rs = { version = "7", features = ["diagnostics", "completions"] }
+usage-rs = { version = "8", features = ["diagnostics", "completions"] }
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
