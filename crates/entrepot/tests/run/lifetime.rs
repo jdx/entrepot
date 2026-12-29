@@ -142,6 +142,21 @@ fn an_interrupt_that_also_closes_the_connection_is_still_an_interrupt() {
 }
 
 #[test]
+fn an_interrupt_counts_although_slow_output_hides_that_the_connection_closed() {
+    let world = World::new();
+    let mut child = world.start_ready("echo ready; exec cat /dev/zero");
+    // Until every buffer on the way is full.
+    std::thread::sleep(Duration::from_secs(1));
+    signal(server(&world), libc::SIGKILL);
+    signal(child.id(), libc::SIGTERM);
+    std::thread::sleep(Duration::from_secs(2));
+    let mut out = child.stdout.take().unwrap();
+    std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+    let result = finish(child);
+    assert_eq!(result.code, 143, "{}", result.stderr);
+}
+
+#[test]
 fn an_old_interrupt_does_not_hide_a_lost_connection() {
     let world = World::new();
     let sleep = unique();

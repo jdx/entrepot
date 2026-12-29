@@ -72,6 +72,22 @@ fn a_command_that_started_may_have_done_something() {
 }
 
 #[test]
+fn a_connection_lost_while_sending_started_nothing() {
+    let world = World::new();
+    // Too much for the buffers on the way, so it is still being sent.
+    std::fs::write(world.repo().join("large"), vec![7; 300 << 20]).unwrap();
+    let args = ["run", "--not-started", "75", "--", "touch", "started"];
+    let child = world.entrepot(&args).spawn().unwrap();
+    crate::world::eventually("it is being sent", || !servers(&world).is_empty());
+    for server in servers(&world) {
+        signal(server as u32, libc::SIGKILL);
+    }
+    let result = finish(child);
+    assert_eq!(result.code, 75, "{}", result.stderr);
+    assert!(world.in_copies("started").is_empty());
+}
+
+#[test]
 fn the_commands_own_result_is_not_changed() {
     let world = World::new();
     for code in [0, 3, 127] {

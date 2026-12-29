@@ -15,11 +15,11 @@ use jdx_err::{Context as _, Result, bail, ensure};
 use signal_hook::iterator::Signals;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read, Write as _};
-use std::os::fd::FromRawFd as _;
+use std::io::{self, BufReader, Read, Write as _};
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin};
+use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -102,16 +102,51 @@ static INTERRUPTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 /// a whole tree of processes may get to `ssh` a moment before they get to us. A
 /// signal from longer ago isn't why it closed.
 fn interrupted_just_now() -> Option<i32> {
-    let closed = Instant::now();
+    let now = Instant::now();
+    let closed = CLOSED_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+    let closed = closed.unwrap_or(now);
     loop {
         let at = *INTERRUPTED_AT.lock().unwrap_or_else(|e| e.into_inner());
         if at.is_some_and(|at| closed.saturating_duration_since(at) < Duration::from_secs(1)) {
             return interrupted();
         }
-        if closed.elapsed() > Duration::from_millis(500) {
+        if now.elapsed() > Duration::from_millis(500) {
             return None;
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The earliest time at which the connection can have closed.
+static CLOSED_AFTER: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Finds [`CLOSED_AFTER`]. We may notice much later that the connection closed,
+/// because nothing is read while whoever takes our output is slow, and what is
+/// left in the pipe comes first.
+struct Watched {
+    reader: BufReader<ChildStdout>,
+    /// When there was last nothing to read, not even the end.
+    open: Instant,
+}
+
+impl Read for Watched {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut poll = libc::pollfd {
+            fd: self.reader.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll` is one valid entry.
+        let empty = unsafe { libc::poll(&mut poll, 1, 0) } == 0;
+        let waits = empty && self.reader.buffer().is_empty();
+        let result = self.reader.read(buffer);
+        if waits {
+            self.open = Instant::now();
+        }
+        if matches!(result, Ok(0)) {
+            *CLOSED_AFTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.open);
+        }
+        result
     }
 }
 
@@ -399,7 +434,10 @@ impl<'a> Session<'a> {
             }
         });
         let mut input = Listener {
-            reader: connection.stdout,
+            reader: Watched {
+                reader: connection.stdout,
+                open: Instant::now(),
+            },
             silence: shared.silence.clone(),
         };
         let reader = Arc::clone(&shared);
@@ -614,7 +652,10 @@ impl<'a> Session<'a> {
             self.upload_pack(snapshot, tips, have)?;
         }
         MAY_HAVE_STARTED.store(true, Ordering::SeqCst);
-        self.send(&ToWorker::Sent)?;
+        if !still_open(self.shared.sender.send(&ToWorker::Sent))? {
+            // The worker never got it, so it is still waiting for it.
+            MAY_HAVE_STARTED.store(false, Ordering::SeqCst);
+        }
         Ok(None)
     }
 
