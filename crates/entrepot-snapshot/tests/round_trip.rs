@@ -1255,3 +1255,45 @@ fn a_renamed_file_is_not_named_as_left_out() {
     assert_eq!(world.take().left_out, [] as [&str; 0]);
     world.sync();
 }
+
+#[test]
+fn a_file_replaced_before_it_is_read() {
+    let world = World::new();
+    // Git runs this for `diff-index`, which comes after the files are listed
+    // and before they are read.
+    let script = world.dir.path().join("replace");
+    git(
+        &world.repo(),
+        &["config", "core.fsmonitor", script.to_str().unwrap()],
+    );
+    for (replace, expected) in [
+        ("mkdir a; echo x >a/below", Some("a/below")),
+        ("mkfifo a", None),
+    ] {
+        let _ = fs::remove_dir_all(world.repo().join("a"));
+        world.write("a", "read by nobody\n");
+        write(
+            &script,
+            &format!(
+                "#!/bin/sh\ncase $(ps -o args= -p $PPID) in *diff-index*)\n\
+                 [ -f a ] && {{ rm a; {replace}; }} ;;\nesac\nexit 1\n"
+            ),
+        );
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let snapshot = world.take();
+        assert!(!world.repo().join("a").is_file(), "it was replaced");
+        let found = snapshot
+            .manifest
+            .entries()
+            .iter()
+            .map(|entry| entry.path.to_string())
+            .find(|path| path.starts_with('a'));
+        assert_eq!(found.as_deref(), expected);
+        world.apply(&snapshot);
+        assert_eq!(
+            world.copy().tree().join("a").exists(),
+            expected.is_some(),
+            "{replace}"
+        );
+    }
+}
