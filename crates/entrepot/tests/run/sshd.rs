@@ -98,7 +98,7 @@ fn through_a_real_ssh_connection() {
         let mut child = world.start(&script);
         let mut out = BufReader::new(child.stdout.take().unwrap());
         out.read_line(&mut String::new()).unwrap();
-        assert!(world.alive(&sleep).len() >= 2);
+        eventually("all processes run", || world.alive(&sleep).len() >= 2);
         if number == libc::SIGINT {
             // As a terminal does it, so ssh gets it as well.
             signal_group(child.id(), number);

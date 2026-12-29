@@ -495,47 +495,77 @@ fn is_mise_dir(dir: &Path) -> bool {
 
 /// A hash of the mise configuration that applies in `cwd`; none without one.
 fn mise_config(manifest: &Manifest, cwd: &Option<entrepot_core::RelPath>) -> Option<Hash> {
-    let cwd = cwd.as_ref().map_or(Path::new(""), |c| c.as_path());
-    let mut hasher = blake3::Hasher::new();
-    let mut found = false;
-    let mut add = |path: &Path, content: &[u8]| {
-        if is_mise_config(path, cwd) {
-            found = true;
-            for part in [path.as_os_str().as_bytes(), content] {
-                hasher.update(&(part.len() as u64).to_le_bytes());
-                hasher.update(part);
+    let mut search = MiseSearch {
+        manifest,
+        cwd: cwd.as_ref().map_or(Path::new(""), |c| c.as_path()),
+        hasher: blake3::Hasher::new(),
+        found: false,
+    };
+    search.dir(Path::new(""), Path::new(""), 0);
+    let hash = Hash(*search.hasher.finalize().as_bytes());
+    search.found.then_some(hash)
+}
+
+struct MiseSearch<'a> {
+    manifest: &'a Manifest,
+    cwd: &'a Path,
+    hasher: blake3::Hasher,
+    found: bool,
+}
+
+impl MiseSearch<'_> {
+    /// Look at everything in `dir`, which mise sees at `seen`.
+    fn dir(&mut self, seen: &Path, dir: &Path, links: usize) {
+        for entry in self.manifest.entries() {
+            let path = entry.path.as_path();
+            let Ok(below) = path.strip_prefix(dir) else {
+                continue;
+            };
+            let seen = seen.join(below);
+            match &entry.kind {
+                Kind::File { hash, .. } => self.file(&seen, &hash.0),
+                Kind::Symlink { target } => match resolve(self.manifest, path) {
+                    Some(Resolved::File(hash)) => self.file(&seen, &hash.0),
+                    // As deep as mise's directories go. Links can form a circle.
+                    Some(Resolved::Dir(dir))
+                        if links < 4
+                            && is_mise_dir(&seen)
+                            && self.cwd.starts_with(configured_dir(&seen)) =>
+                    {
+                        self.dir(&seen, &dir, links + 1);
+                    }
+                    Some(Resolved::Dir(_)) => {}
+                    // mise may still find something there.
+                    None => self.file(&seen, target),
+                },
+                Kind::Dir => {}
             }
         }
-    };
-    for entry in manifest.entries() {
-        let path = entry.path.as_path();
-        match &entry.kind {
-            Kind::File { hash, .. } => add(path, &hash.0),
-            Kind::Symlink { target } => match follow(manifest, path, target) {
-                Some(Followed::File(hash)) => add(path, &hash.0),
-                Some(Followed::Dir(dir)) if is_mise_dir(path) => {
-                    for entry in manifest.entries() {
-                        if let Kind::File { hash, .. } = &entry.kind
-                            && let Ok(below) = entry.path.as_path().strip_prefix(&dir)
-                        {
-                            add(&path.join(below), &hash.0);
-                        }
-                    }
-                }
-                Some(Followed::Dir(_)) => {}
-                // mise may still find something there.
-                None => add(path, target),
-            },
-            Kind::Dir => {}
+    }
+
+    fn file(&mut self, path: &Path, content: &[u8]) {
+        if is_mise_config(path, self.cwd) {
+            self.found = true;
+            for part in [path.as_os_str().as_bytes(), content] {
+                self.hasher.update(&(part.len() as u64).to_le_bytes());
+                self.hasher.update(part);
+            }
         }
     }
-    found.then(|| Hash(*hasher.finalize().as_bytes()))
+}
+
+/// The directory whose mise configuration `dir` belongs to.
+fn configured_dir(mut dir: &Path) -> &Path {
+    while is_mise_dir(dir) {
+        dir = dir.parent().unwrap_or(Path::new(""));
+    }
+    dir
 }
 
 /// Whether mise reads the file at `path` when it runs in `cwd`.
 fn is_mise_config(path: &Path, cwd: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let mut dir = path.parent().unwrap_or(Path::new(""));
+    let dir = path.parent().unwrap_or(Path::new(""));
     // This one is for the configuration of any tool.
     if dir.ends_with(".config") && !name.starts_with("mise.") {
         return false;
@@ -545,46 +575,51 @@ fn is_mise_config(path: &Path, cwd: &Path) -> bool {
             let c = c.as_os_str();
             c == ".mise" || c == "mise" || c == ".config"
         });
-        while is_mise_dir(dir) {
-            dir = dir.parent().unwrap_or(Path::new(""));
-        }
         inside && (name.ends_with(".toml") || name.ends_with(".lock"))
     } else {
         let name = name.strip_prefix('.').unwrap_or(&name);
         name == "tool-versions"
             || name.starts_with("mise.") && (name.ends_with(".toml") || name.ends_with(".lock"))
     };
-    is_config && cwd.starts_with(dir)
+    is_config && cwd.starts_with(configured_dir(dir))
 }
 
-enum Followed {
+enum Resolved {
     File(Hash),
     Dir(PathBuf),
 }
 
-/// What a link in the snapshot leads to; none if that isn't in the snapshot.
-fn follow(manifest: &Manifest, link: &Path, target: &[u8]) -> Option<Followed> {
-    let (mut link, mut target) = (link.to_path_buf(), target);
-    // As many as Linux follows.
-    for _ in 0..40 {
-        let mut path = link.parent()?.to_path_buf();
-        for part in Path::new(OsStr::from_bytes(target)).components() {
-            match part {
-                Component::Normal(name) => path.push(name),
-                Component::CurDir => {}
-                Component::ParentDir if path.pop() => {}
-                _ => return None,
-            }
+/// What is at `path` once all links on the way are followed; none if that isn't
+/// in the snapshot.
+fn resolve(manifest: &Manifest, path: &Path) -> Option<Resolved> {
+    // The parts that are still to be walked, the next one last.
+    let mut left: Vec<Component<'_>> = path.components().rev().collect();
+    let mut at = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = left.pop() {
+        match part {
+            Component::Normal(name) => at.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if at.pop() => {}
+            _ => return None,
         }
-        let bytes = path.as_os_str().as_bytes();
-        match manifest.get(bytes).map(|entry| &entry.kind) {
-            Some(Kind::File { hash, .. }) => return Some(Followed::File(*hash)),
-            Some(Kind::Symlink { target: next }) => (link, target) = (path, next),
-            Some(Kind::Dir) => return None,
-            None => return manifest.has_below(bytes).then_some(Followed::Dir(path)),
+        let entry = manifest.get(at.as_os_str().as_bytes());
+        if let Some(Kind::Symlink { target }) = entry.map(|entry| &entry.kind) {
+            links += 1;
+            // As many as Linux follows.
+            if links > 40 {
+                return None;
+            }
+            at.pop();
+            left.extend(Path::new(OsStr::from_bytes(target)).components().rev());
         }
     }
-    None
+    let bytes = at.as_os_str().as_bytes();
+    match manifest.get(bytes).map(|entry| &entry.kind) {
+        Some(Kind::File { hash, .. }) => Some(Resolved::File(*hash)),
+        None if bytes.is_empty() || manifest.has_below(bytes) => Some(Resolved::Dir(at)),
+        _ => None,
+    }
 }
 
 fn find_program(env: &[(OsString, OsString)], name: &str) -> Option<PathBuf> {
@@ -678,6 +713,19 @@ mod tests {
             &[("mise.toml", "b"), ("b", "shared/tools/config.toml")],
             &[(".mise", "shared/tools")],
             &[(".config/mise", "../shared/tools")],
+            // Through a link to a directory
+            &[("mise.toml", "dir/tools/config.toml"), ("dir", "shared")],
+            &[
+                (".mise", "a/../b/tools"),
+                ("a", "shared/tools"),
+                ("shared/b", "."),
+            ],
+            // Links inside a linked directory
+            &[
+                (".mise", "own"),
+                ("own/config.toml", "../shared/tools/config.toml"),
+            ],
+            &[(".mise", "own"), ("own/conf.d", "../shared/tools")],
         ] {
             assert!(hash(links, b"a").is_some(), "{links:?}");
             // Other tools may have to be installed then.
@@ -688,6 +736,9 @@ mod tests {
             assert!(hash(&[("mise.toml", target)], b"a").is_some(), "{target}");
         }
         assert_eq!(hash(&[("other", "shared/tools")], b"a"), None);
+        // Around in circles
+        let circle = [(".mise", "."), ("mise", ".mise"), ("conf.d", "mise")];
+        assert_eq!(hash(&circle, b"a"), None);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Commands end when they should, whatever happens to either side.
 
 use crate::world::{World, eventually, finish, processes, signal};
+use entrepot_core::protocol::{FromWorker, Sender};
 use std::fs;
 use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::PermissionsExt as _;
@@ -43,7 +44,7 @@ fn an_interrupt_ends_the_command() {
         let world = World::new();
         let sleep = unique();
         let child = start(&world, &hiding(&sleep));
-        assert!(world.alive(&sleep).len() >= 5);
+        eventually("all processes run", || world.alive(&sleep).len() >= 5);
         let begin = Instant::now();
         signal(child.id(), number);
         assert_eq!(finish(child).code, 128 + number);
@@ -417,11 +418,15 @@ fn script(world: &World, name: &str, text: &str) -> String {
 #[test]
 fn a_worker_that_goes_silent_while_it_is_sent_something_is_reported() {
     let mut world = World::new();
-    // Takes nothing, so that sending blocks once the pipe is full.
+    // Takes nothing, so that sending blocks once the pipe is full. Before that it
+    // says more often that it is there than anything here waits for.
+    let mut ping = Vec::new();
+    Sender::new(&mut ping).send(&FromWorker::Ping).unwrap();
+    fs::write(world.dir.path().join("pings"), ping.repeat(100)).unwrap();
     world.wrapper = script(
         &world,
         "stuck",
-        "#!/bin/sh\nprintf '\\0entrepot worker ready\\n'\nexec sleep 40\n",
+        "#!/bin/sh\nprintf '\\0entrepot worker ready\\n'\ncat \"${0%/*}/pings\"\nexec sleep 40\n",
     );
     let mut child = world
         .entrepot(&["run", "--env", "A", "--env", "B", "--", "true"])

@@ -347,6 +347,11 @@ impl<'a> Session<'a> {
         std::thread::spawn(move || {
             loop {
                 let frame = receive(&mut input);
+                if matches!(frame, Ok(Some(Frame::Message(FromWorker::Ping)))) {
+                    // Nobody takes frames while a snapshot is taken or sent, and
+                    // then these would fill the channel and end the listening.
+                    continue;
+                }
                 let last = !matches!(frame, Ok(Some(_)));
                 if matches!(frame, Ok(Some(Frame::Message(FromWorker::Exit(_))))) {
                     reader.over.store(true, Ordering::Relaxed);
