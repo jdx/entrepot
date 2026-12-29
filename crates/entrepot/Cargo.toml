@@ -12,5 +12,13 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+entrepot-client.workspace = true
+entrepot-worker.workspace = true
 eyre.workspace = true
 usage-rs.workspace = true
+
+[dev-dependencies]
+blake3 = { workspace = true }
+tempfile.workspace = true
+entrepot-core.workspace = true
+libc.workspace = true

@@ -1,0 +1,324 @@
+//! Limits on the worker's disk.
+
+use crate::world::{World, eventually};
+use std::os::unix::fs::PermissionsExt as _;
+use std::process::Command;
+use std::time::Duration;
+
+#[test]
+fn nothing_starts_when_too_little_is_free() {
+    let world = World::new();
+    world.sh("true");
+    assert_eq!(world.copies(), 1);
+    // More than any disk has.
+    world.worker_config("min_free = '100000TiB'");
+    let result = world.sh("echo ran");
+    assert_eq!((result.code, &*result.stdout), (125, ""));
+    assert!(
+        result.stderr.contains("the worker's disk is nearly full"),
+        "{}",
+        result.stderr
+    );
+    // It tried to make room first.
+    assert_eq!(world.copies(), 0);
+}
+
+#[test]
+fn copies_beyond_the_limit_are_deleted_oldest_first() {
+    let world = World::new();
+    let config = "min_free = '1MiB'\nmin_free_memory = '1MiB'\n";
+    world.worker_config(&format!("{config}max_size = '25MiB'\n"));
+    let run = |name: &str| {
+        let dir = format!("../{name}");
+        world.git(&["worktree", "add", "-q", "-b", name, &dir]);
+        let script = "head -c 10000000 /dev/urandom >big.ignored";
+        let mut command = world.entrepot(&["run", "--", "sh", "-c", script]);
+        command.current_dir(world.dir.path().join(name));
+        assert!(command.output().unwrap().status.success());
+    };
+    run("first");
+    let first = world.in_copies(".");
+    run("second");
+    eventually("it settles", || !busy(&world));
+    let second = world.in_copies(".");
+    assert_eq!((first.len(), second.len()), (1, 2));
+    run("third");
+    eventually("the oldest is deleted", || {
+        !busy(&world) && world.copies() == 2
+    });
+    let gone: Vec<_> = second.iter().filter(|path| !path.exists()).collect();
+    assert_eq!(gone, [&first[0]]);
+}
+
+#[test]
+fn what_a_project_leaves_behind_counts_too() {
+    let world = World::new();
+    // Its history alone is beyond the limit.
+    let noise: Vec<u8> = (0..400_000_u32)
+        .flat_map(|n| scramble(n).to_le_bytes())
+        .collect();
+    std::fs::write(world.repo().join("noise"), noise).unwrap();
+    world.git(&["add", "-A"]);
+    world.git(&["commit", "-qm", "noise"]);
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_size = '1MiB'\n");
+    assert_eq!(world.sh("true").code, 0);
+    let projects = world.root().join("projects");
+    eventually("nothing is left", || {
+        !busy(&world) && std::fs::read_dir(&projects).unwrap().count() == 0
+    });
+    // And it can start again from nothing.
+    assert_eq!(world.sh("git log -1 --format=%s").stdout, "noise\n");
+}
+
+/// Bytes that don't compress.
+fn scramble(n: u32) -> u64 {
+    let x = (u64::from(n) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^ (x >> 27)
+}
+
+/// Whether a run is still tidying up.
+fn busy(world: &World) -> bool {
+    let root = world.root().display().to_string();
+    !crate::world::processes(|c| c.contains(&root)).is_empty()
+}
+
+#[test]
+fn copies_that_are_not_used_are_deleted() {
+    let world = World::new();
+    world.sh("true");
+    world.git(&["worktree", "add", "-q", "-b", "other", "../other"]);
+    eventually("it settles", || !busy(&world));
+    let used = world.in_copies("../../used").pop().unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(73 * 3600);
+    let file = std::fs::File::options().write(true).open(&used).unwrap();
+    file.set_modified(old).unwrap();
+    // A run elsewhere, in another project so that it can't take the copy over.
+    world.write("repo2/file", "x");
+    for args in [&["init", "-q"][..], &["add", "-A"]] {
+        let dir = world.dir.path().join("repo2");
+        Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap();
+    }
+    let mut command = world.entrepot(&["run", "--", "true"]);
+    command.current_dir(world.dir.path().join("repo2"));
+    assert!(command.output().unwrap().status.success());
+    eventually("it is deleted", || !used.exists());
+}
+
+/// A real filesystem that is too small: one that the environment names, else a
+/// new one in a namespace, where the machine allows that.
+fn small_disk(world: &mut World) -> bool {
+    if let Some(disk) = std::env::var_os("ENTREPOT_TEST_SMALL_DISK") {
+        world.elsewhere = Some(tempfile::tempdir_in(disk).unwrap());
+        let config = format!(
+            "worker = 'oak'\n[workers.oak]\nroot = '{}'\n",
+            world.root().display()
+        );
+        world.write("home/.config/entrepot/config.toml", &config);
+        return true;
+    }
+    let root = world.root();
+    std::fs::create_dir_all(&root).unwrap();
+    let size = 200 * 1024 * 1024;
+    world.wrapper = format!(
+        "bwrap --dev-bind / / --size {size} --tmpfs {}",
+        root.display()
+    );
+    let works = Command::new("sh")
+        .args(["-c", &format!("{} true", world.wrapper)])
+        .status()
+        .is_ok_and(|status| status.success());
+    if !works {
+        eprintln!("skipped: no small filesystem to test with");
+    }
+    works
+}
+
+#[test]
+fn a_disk_that_fills_up_is_not_taken_for_a_failing_command() {
+    let mut world = World::new();
+    if !small_disk(&mut world) {
+        return;
+    }
+    world.worker_config("min_free = '20MiB'\nmin_free_memory = '1MiB'");
+    // It fails by itself with "no space left on device".
+    let result = world.sh("cat /dev/zero >big.ignored; exit 1");
+    assert_eq!(result.code, 125, "{}", result.stderr);
+    assert!(result.stderr.contains("filled up"), "{}", result.stderr);
+    // It doesn't mind.
+    let result = world.sh("cat /dev/zero >big.ignored; exit 0");
+    assert_eq!(result.code, 125, "{}", result.stderr);
+    assert!(result.stderr.contains("filled up"), "{}", result.stderr);
+    // It would go on for a long time.
+    let result = world.sh("cat /dev/zero >big.ignored; sleep 600");
+    assert_eq!(result.code, 125, "{}", result.stderr);
+    assert!(result.stderr.contains("filled up"), "{}", result.stderr);
+    // Afterwards there is room again.
+    let result = world.sh("echo fine");
+    assert_eq!(
+        (result.code, &*result.stdout),
+        (0, "fine\n"),
+        "{}",
+        result.stderr
+    );
+
+    // Too much to send.
+    let big = vec![7; 300 * 1024 * 1024];
+    std::fs::write(world.repo().join("big"), big).unwrap();
+    let result = world.sh("true");
+    assert_eq!(result.code, 125, "{}", result.stderr);
+    assert!(
+        result.stderr.contains("the worker's disk is full"),
+        "{}",
+        result.stderr
+    );
+    eventually("it settles", || !busy(&world));
+}
+
+#[test]
+fn a_project_may_have_the_name_of_any_file_of_entrepot() {
+    let world = World::new();
+    for name in [
+        "owner",
+        "used",
+        "size",
+        "wanted",
+        "inherited",
+        "tools",
+        "state",
+        "incoming",
+        "scan.git",
+        "work",
+        "1",
+    ] {
+        world.git(&["clone", "-q", ".", &format!("../{name}")]);
+        for n in 1..3 {
+            let mut command = world.entrepot(&[
+                "run",
+                "--",
+                "sh",
+                "-c",
+                "echo x >>n.ignored; wc -l <n.ignored; cat file",
+            ]);
+            command.current_dir(world.dir.path().join(name));
+            let result = crate::world::Result::from(command.output().unwrap());
+            assert_eq!(
+                (result.code, result.stdout),
+                (0, format!("{n}\none\n")),
+                "{name}: {}",
+                result.stderr
+            );
+        }
+    }
+}
+
+#[test]
+fn a_copy_that_a_command_made_read_only_can_be_replaced() {
+    let world = World::new();
+    world.sh("echo x >x.ignored; chmod 555 .");
+    let result = world.run_with(&["--fresh"], &["ls"]);
+    assert_eq!(result.stdout, "file\n", "{}", result.stderr);
+    world.sh("chmod 555 . ..");
+    let result = world.run_with(&["--fresh"], &["ls"]);
+    assert_eq!(result.stdout, "file\n", "{}", result.stderr);
+    world.sh("chmod 555 . ..");
+    assert!(world.entrepot(&["clean"]).status().unwrap().success());
+    assert_eq!(world.copies(), 0);
+}
+
+#[test]
+fn a_copy_whose_own_directory_is_read_only_can_be_used() {
+    let world = World::new();
+    for flags in [&[][..], &["--fresh"]] {
+        world.sh("chmod 555 . .. ../..");
+        let result = world.run_with(flags, &["ls"]);
+        assert_eq!(result.stdout, "file\n", "{flags:?}: {}", result.stderr);
+    }
+}
+
+#[test]
+fn a_copy_that_a_command_closed_is_opened_again() {
+    let world = World::new();
+    world.sh("touch kept.ignored; chmod 000 ../..");
+    let result = world.sh("ls");
+    // The same copy, with what was built there.
+    assert_eq!(result.stdout, "file\nkept.ignored\n", "{}", result.stderr);
+    assert_eq!(world.copies(), 1);
+}
+
+#[test]
+fn nothing_is_written_through_a_link_in_place_of_a_copy() {
+    let world = World::new();
+    let outside = world.dir.path().join("outside");
+    let names = ["owner", "used", "wanted", "inherited", "size", "tools"];
+    for name in names {
+        world.write(&format!("outside/{name}"), "theirs");
+    }
+    let unchanged = |when: &str| {
+        let mut found: Vec<_> = std::fs::read_dir(&outside).unwrap().flatten().collect();
+        found.retain(|file| std::fs::read(file.path()).is_ok_and(|text| text == b"theirs"));
+        assert_eq!(found.len(), names.len(), "{when}");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), names.len());
+    };
+    // Replaced while it is in use.
+    world.sh(&format!(
+        "cd ../.. && mv \"$PWD\" '{}' && ln -s '{}' \"$PWD\"",
+        world.dir.path().join("moved").display(),
+        outside.display()
+    ));
+    eventually("it settles", || !busy(&world));
+    unchanged("at the end of the run");
+    let result = world.sh("ls");
+    assert_eq!(result.stdout, "file\n", "{}", result.stderr);
+    eventually("it settles", || !busy(&world));
+    unchanged("in the next run");
+    assert_eq!(world.copies(), 1);
+}
+
+#[test]
+fn nothing_is_deleted_through_a_link_in_a_read_only_copy() {
+    let world = World::new();
+    for flags in [&[][..], &["--fresh"]] {
+        world.write("outside/repo/precious", "x");
+        let outside = world.dir.path().join("outside");
+        for dir in [&outside, &outside.join("repo")] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        world.sh(&format!(
+            "cd ../.. && mv work old && ln -s '{}' work && chmod 555 .",
+            outside.display()
+        ));
+        let result = world.run_with(flags, &["ls"]);
+        assert!(outside.join("repo/precious").exists(), "{flags:?}");
+        for dir in [&outside, &outside.join("repo")] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "{flags:?}");
+        }
+        assert_eq!(result.stdout, "file\n", "{flags:?}: {}", result.stderr);
+        // For the next round.
+        assert!(world.entrepot(&["clean"]).status().unwrap().success());
+    }
+}
+
+#[test]
+fn something_that_cannot_be_deleted_does_not_stop_the_tidying() {
+    let world = World::new();
+    world.sh("true");
+    let root = world.root();
+    let bad = root.join("projects/bad-1");
+    std::fs::create_dir_all(bad.join("1/repo")).unwrap();
+    let read_only = std::fs::Permissions::from_mode(0o555);
+    std::fs::set_permissions(&bad, read_only).unwrap();
+    let old = root.join("bin/entrepot-old");
+    std::fs::write(&old, "").unwrap();
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+    let file = std::fs::File::options().write(true).open(&old).unwrap();
+    file.set_modified(long_ago).unwrap();
+    world.sh("true");
+    eventually("the old build is deleted", || !old.exists());
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+}

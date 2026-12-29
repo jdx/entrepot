@@ -6,7 +6,8 @@ pub mod size;
 
 pub use manifest::{Entry, Hash, Kind, Manifest, RelPath};
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Write as _};
 use std::path::Path;
 
 /// Write `data` to `path` so that a reader sees the old file or the new one,
@@ -15,7 +16,13 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = Path::new(&tmp);
-    let result = std::fs::write(tmp, data).and_then(|()| std::fs::rename(tmp, path));
+    let write = || {
+        // Whatever is there isn't ours, and may be a link to something else.
+        let _ = std::fs::remove_file(tmp);
+        File::create_new(tmp)?.write_all(data)?;
+        std::fs::rename(tmp, path)
+    };
+    let result = write();
     if result.is_err() {
         let _ = std::fs::remove_file(tmp);
     }
@@ -35,6 +42,18 @@ mod tests {
     fn sh_quote_keeps_quotes() {
         assert_eq!(sh_quote("a b"), "'a b'");
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn write_atomic_does_not_follow_a_link_at_the_temporary_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = dir.path().join("theirs");
+        std::fs::write(&theirs, "theirs").unwrap();
+        let tmp = format!("f.{}.tmp", std::process::id());
+        std::os::unix::fs::symlink(&theirs, dir.path().join(tmp)).unwrap();
+        write_atomic(&dir.path().join("f"), b"ours").unwrap();
+        assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
     }
 
     #[test]

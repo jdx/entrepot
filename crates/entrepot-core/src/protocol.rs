@@ -7,8 +7,8 @@ use crate::{Hash, Manifest, RelPath};
 use eyre::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The worker's first bytes. Anything before them came from the login shell.
 pub const MAGIC: &[u8] = b"\0entrepot worker ready\n";
@@ -21,6 +21,11 @@ pub const HEARTBEAT: Duration = Duration::from_secs(if cfg!(debug_assertions) { 
 /// How long an end may be silent before the other gives up on it. Debug builds
 /// are less patient, so that tests don't take minutes.
 pub const SILENCE: Duration = Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 30 });
+
+/// How long the worker may take for one step before it is ready. More than
+/// [`SILENCE`], since its login shell may do slow things first, or someone has
+/// to touch a security key.
+pub const STARTUP: Duration = Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 60 });
 
 /// Far above any real manifest; a larger length means the stream is corrupt.
 const MAX_FRAME: u32 = 1 << 30;
@@ -217,6 +222,39 @@ impl<W: Write> Sender<W> {
             Stream::Stderr => TAG_STDERR,
         };
         self.frame(tag, data)
+    }
+}
+
+/// Tells how long the other end has been silent.
+#[derive(Debug, Clone, Default)]
+pub struct Silence(Arc<Mutex<Option<Instant>>>);
+
+impl Silence {
+    /// Whether nothing came for so long that nobody can be there any more. Only
+    /// time spent waiting counts, not what the reader does in between.
+    pub fn is_too_long(&self) -> bool {
+        let since = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        since.is_some_and(|since| since.elapsed() > SILENCE)
+    }
+
+    fn set(&self, since: Option<Instant>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = since;
+    }
+}
+
+/// Reads from the other end. Every byte counts as a sign of life: on a slow
+/// connection, one message can take longer than [`SILENCE`].
+pub struct Listener<R> {
+    pub reader: R,
+    pub silence: Silence,
+}
+
+impl<R: Read> Read for Listener<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.silence.set(Some(Instant::now()));
+        let result = self.reader.read(buffer);
+        self.silence.set(None);
+        result
     }
 }
 

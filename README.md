@@ -9,11 +9,53 @@ Run commands on another machine as if they ran here.
 entrepot run -- cargo test
 ```
 
-This will send a snapshot of the current Git worktree, including changes that aren't committed, to a worker machine. It will run the command there, stream the output and return the same exit code. The worker keeps a copy for each worktree, so the next build is incremental.
+This sends a snapshot of the current Git worktree, including changes that aren't committed, to a worker machine. It runs the command there, streams the output and returns the same exit code. The worker keeps a copy for each worktree, so the next build is incremental.
 
 It is made for coding agents, which can keep typing normal commands while the heavy work happens elsewhere.
 
-`entrepot run` isn't here yet. The [design](docs/design.md) explains how it will work and what it does when something goes wrong.
+## Setup
+
+You need a Linux machine that `ssh` reaches without a prompt, with the same kind of processor as yours, and with Git and your build tools. entrepot copies itself there.
+
+```sh
+cargo install --git https://github.com/jdx/entrepot entrepot
+```
+
+Name the machine in `~/.config/entrepot/config.toml`:
+
+```toml
+worker = "oak"
+
+# Only if the defaults don't fit
+[workers.oak]
+host = "builder@oak.example"   # what to give `ssh`
+root = "~/.cache/entrepot"     # entrepot's directory on the worker
+```
+
+Only run code that you trust: commands are **not** isolated from the worker's account.
+
+## Things to know
+
+- **Ignored files aren't sent.** entrepot names them. Send one with `--include <path>`.
+- **Few environment variables are sent,** such as `RUSTFLAGS` and `RUST_LOG`. Send others with `--env NAME`.
+- **Exit code 125** and `entrepot: error:` mean that entrepot failed. Any other code is the command's own.
+- **Files aren't brought back.** Run commands that change files, such as `cargo fmt`, locally.
+
+`entrepot run --help` lists the options. The [design](docs/design.md) explains how it works and what it does when something goes wrong.
+
+## Limits on the worker
+
+Optional, in `~/.config/entrepot/worker.toml` on the worker:
+
+```toml
+max_jobs = 2            # commands at the same time; default: one for each 16 CPUs
+max_size = "100GiB"     # all copies together; default: a fifth of the disk, at most 100 GiB
+min_free = "50GiB"      # leave this much free; default: a tenth of the disk, at most 50 GiB
+max_idle_hours = 72     # delete copies unused for this long
+min_free_memory = "4GiB" # wait until this much is available; default: a tenth, at most 4 GiB
+nice = 5                # priority of commands, 0 to 19; higher gives way to other work
+path = ["~/tools/bin"]  # directories to put first on PATH
+```
 
 ## License
 

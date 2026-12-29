@@ -1,6 +1,7 @@
 //! The Git objects of a project on the worker, shared by its copies.
 
 use crate::git::{self, plain};
+use crate::tree::remove_all;
 use entrepot_core::protocol::GitState;
 use entrepot_core::{Hash, write_atomic};
 use eyre::{Context as _, Result, ensure};
@@ -9,9 +10,34 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// How many earlier commits to offer the other side to build a pack on.
 const HAVE: usize = 32;
+
+/// Several first runs may do this at once, and none may see a part of it. So
+/// it appears complete, and the first one counts.
+fn create(dir: &Path, object_format: &str) -> Result<()> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = dir.as_os_str().to_owned();
+    name.push(format!(".{}-{n}.tmp", std::process::id()));
+    let tmp = PathBuf::from(name);
+    remove_all(&tmp)?;
+    fs::create_dir_all(&tmp)?;
+    git::stdout(
+        plain(&tmp)
+            .args(["init", "-q", "--bare", "--template="])
+            .arg(format!("--object-format={object_format}")),
+    )?;
+    if let Err(e) = fs::rename(&tmp, dir) {
+        remove_all(&tmp)?;
+        if !dir.join("HEAD").exists() {
+            return Err(e).wrap_err_with(|| format!("could not create {}", dir.display()));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 pub struct Objects {
@@ -25,12 +51,7 @@ pub struct Objects {
 impl Objects {
     pub fn open(dir: &Path, state: &GitState) -> Result<Self> {
         if !dir.join("HEAD").exists() {
-            fs::create_dir_all(dir)?;
-            git::stdout(
-                plain(dir)
-                    .args(["init", "-q", "--bare", "--template="])
-                    .arg(format!("--object-format={}", state.object_format)),
-            )?;
+            create(dir, &state.object_format)?;
         }
         let cut = if state.shallow.is_empty() {
             "full".to_owned()

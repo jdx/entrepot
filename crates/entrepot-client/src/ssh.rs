@@ -1,0 +1,266 @@
+//! Reaching the worker, and putting entrepot there the first time.
+
+use crate::FAILED;
+use crate::config::Worker;
+use crate::run::say;
+use entrepot_core::protocol::{CHUNK, MAGIC, NEED_BINARY, STARTUP};
+use entrepot_core::{Hash, sh_quote};
+use eyre::{Context as _, Result, bail, ensure};
+use std::ffi::CStr;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write as _};
+use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+pub struct Connection {
+    pub child: Child,
+    pub stdin: ChildStdin,
+    pub stdout: BufReader<ChildStdout>,
+    pub errors: Errors,
+}
+
+/// What `ssh` said, which is only of interest when something goes wrong.
+#[derive(Clone, Default)]
+pub struct Errors(Arc<Mutex<Vec<u8>>>);
+
+impl Errors {
+    fn collect(mut from: impl Read + Send + 'static) -> Self {
+        let errors = Self::default();
+        let to = errors.clone();
+        // Not joined: a shared connection keeps stderr open after we are done.
+        std::thread::spawn(move || {
+            let mut buffer = [0; 4096];
+            while let Ok(n @ 1..) = from.read(&mut buffer) {
+                let mut text = to.0.lock().unwrap();
+                text.extend(&buffer[..n]);
+                let excess = text.len().saturating_sub(16 * 1024);
+                text.drain(..excess);
+            }
+        });
+        errors
+    }
+
+    /// The last lines, indented, after a line break; empty without any.
+    pub fn tail(&self) -> String {
+        // They may arrive just after the end of stdout.
+        std::thread::sleep(Duration::from_millis(100));
+        let text = self.0.lock().unwrap();
+        let text = String::from_utf8_lossy(&text);
+        let lines: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let tail = &lines[lines.len().saturating_sub(10)..];
+        tail.iter().map(|line| format!("\n    {line}")).collect()
+    }
+}
+
+/// Where `ssh` keeps the socket of a connection that runs share. Signing in can
+/// take a second; using an open connection takes milliseconds.
+fn control_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))?
+        .join("entrepot");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .ok()?;
+    // `%C` becomes 40 characters, ssh adds 17 more while it creates the socket,
+    // and a socket's path can't be longer than about 100. It is also a format.
+    let text = dir.to_str()?;
+    (text.len() < 45 && !text.contains(['%', ' ', '"', '$'])).then_some(dir)
+}
+
+fn system() -> Result<String> {
+    // SAFETY: an all-zero `utsname` is a valid value of that plain C struct.
+    let mut name: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: `name` is writable for the call.
+    ensure!(unsafe { libc::uname(&raw mut name) } == 0, "uname failed");
+    // SAFETY: `uname` ends each field with NUL.
+    let text = |field: &[libc::c_char]| unsafe {
+        CStr::from_ptr(field.as_ptr())
+            .to_string_lossy()
+            .into_owned()
+    };
+    Ok(format!("{} {}", text(&name.sysname), text(&name.machine)))
+}
+
+/// Start entrepot on the worker, copying this very program there if needed, so
+/// that both ends are always the same build.
+fn script(worker: &Worker, hash: &Hash, size: usize) -> String {
+    let root = worker.shell_root();
+    let need = String::from_utf8_lossy(NEED_BINARY).replace('\0', "\\0");
+    let script = format!(
+        r#"r={root}; b=$r/bin/entrepot-{hash}
+if [ ! -x "$b" ]; then
+  printf '{need}%s\n' "$(uname -sm)"
+  read -r answer && [ "$answer" = send ] || exit 1
+  umask 077
+  mkdir -p "$r/bin" && head -c {size} >"$b.$$" && [ "$(wc -c <"$b.$$")" -eq {size} ] &&
+    chmod 700 "$b.$$" && mv "$b.$$" "$b" || {{ rm -f "$b.$$"; exit 1; }}
+fi
+exec "$b" worker --root "$r""#,
+        hash = &hash.hex()[..16],
+    );
+    format!("sh -c {}", sh_quote(&script))
+}
+
+/// Gives up on a worker that takes more than [`STARTUP`] for one step before it
+/// is ready. `ssh` only notices when the machine itself is gone.
+struct Patience(Arc<Mutex<Option<Instant>>>);
+
+impl Patience {
+    fn new(worker: &str, ssh: &Child, errors: &Errors) -> Self {
+        let since = Arc::new(Mutex::new(Some(Instant::now())));
+        let (watched, worker, errors) = (Arc::clone(&since), worker.to_owned(), errors.clone());
+        let ssh = ssh.id() as libc::pid_t;
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                // Kept until the end, so that a step can't finish meanwhile.
+                let since = watched.lock().unwrap();
+                match *since {
+                    None => return,
+                    Some(since) if since.elapsed() <= STARTUP => {}
+                    // The main thread is stuck, so end it all here.
+                    Some(_) => {
+                        let message = format!(
+                            "entrepot: error: worker `{worker}` did not get ready, so the command has no result{}",
+                            errors.tail()
+                        );
+                        // SAFETY: no memory is involved. Nobody has waited for
+                        // it yet, so no other process has its number.
+                        unsafe { libc::kill(ssh, libc::SIGKILL) };
+                        // Writing it takes forever if nobody reads.
+                        let (said, wait) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            say(&message);
+                            let _ = said.send(());
+                        });
+                        let _ = wait.recv_timeout(Duration::from_secs(1));
+                        std::process::exit(FAILED);
+                    }
+                }
+            }
+        });
+        Self(since)
+    }
+
+    /// Another step begins.
+    fn renew(&self) {
+        *self.0.lock().unwrap() = Some(Instant::now());
+    }
+}
+
+impl Drop for Patience {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+pub fn connect(worker: &Worker) -> Result<Connection> {
+    let exe = if cfg!(target_os = "linux") {
+        // Right even after the file was replaced by a newer build.
+        PathBuf::from("/proc/self/exe")
+    } else {
+        std::env::current_exe()?
+    };
+    let exe = fs::read(exe).wrap_err("could not read entrepot's own program")?;
+    let mut ssh = Command::new("ssh");
+    ssh.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+        .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]);
+    if let Some(dir) = control_dir() {
+        ssh.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=600", "-o"])
+            .arg(format!("ControlPath={}/%C", dir.display()));
+    }
+    let mut child = ssh
+        // A terminal sends Ctrl-C to the whole group in the foreground. If that
+        // ended ssh, the command couldn't be told to stop. In batch mode ssh
+        // doesn't need the terminal.
+        .process_group(0)
+        .arg(&worker.host)
+        .arg(script(worker, &Hash::of(&exe), exe.len()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .wrap_err("could not run ssh")?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+    let errors = Errors::collect(child.stderr.take().expect("stderr is piped"));
+
+    let patience = Patience::new(&worker.name, &child, &errors);
+    let unreachable =
+        |what: &str| format!("{what} worker `{}` over ssh{}", worker.name, errors.tail());
+    let Some(first) = wait_for(&mut stdout, &[MAGIC, NEED_BINARY])? else {
+        bail!(unreachable("could not reach"));
+    };
+    if first == 1 {
+        patience.renew();
+        let theirs = read_line(&mut stdout)?;
+        let ours = system()?;
+        ensure!(
+            theirs == ours,
+            "worker `{}` runs {theirs}, and this entrepot was built for {ours}. For now both machines have to be of the same kind",
+            worker.name
+        );
+        let mut parts = [&b"send\n"[..]].into_iter().chain(exe.chunks(CHUNK));
+        let sent = parts.try_for_each(|part| {
+            patience.renew();
+            stdin.write_all(part)
+        });
+        patience.renew();
+        if sent.is_err() || wait_for(&mut stdout, &[MAGIC])?.is_none() {
+            bail!(unreachable("could not install entrepot on"));
+        }
+    }
+    Ok(Connection {
+        child,
+        stdin,
+        stdout,
+        errors,
+    })
+}
+
+/// Skip what the login shell prints until one of `markers`. None at the end.
+fn wait_for(from: &mut impl BufRead, markers: &[&[u8]]) -> Result<Option<usize>> {
+    let mut seen = Vec::new();
+    for byte in from.bytes() {
+        seen.push(byte?);
+        if let Some(i) = markers.iter().position(|m| seen.ends_with(m)) {
+            return Ok(Some(i));
+        }
+        if seen.len() > 64 * 1024 {
+            bail!("the worker's login shell prints too much");
+        }
+    }
+    Ok(None)
+}
+
+fn read_line(from: &mut impl BufRead) -> Result<String> {
+    let mut line = Vec::new();
+    for byte in from.take(200).bytes() {
+        match byte? {
+            b'\n' => break,
+            byte => line.push(byte),
+        }
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noise_before_the_marker_is_skipped() {
+        let mut from: &[u8] = b"Welcome!\n\0entrepot worker ready\nrest";
+        assert_eq!(wait_for(&mut from, &[MAGIC, NEED_BINARY]).unwrap(), Some(0));
+        assert_eq!(from, b"rest");
+        assert_eq!(wait_for(&mut from, &[MAGIC]).unwrap(), None);
+    }
+}

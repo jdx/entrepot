@@ -10,7 +10,7 @@
 //! edit was made there would otherwise look newer than the edit.
 
 use crate::git::{self, IndexEntry};
-use crate::tree::{self, Stat, lstat, remove_all};
+use crate::tree::{self, Stat, lstat, remove_all, remove_unless_own};
 use entrepot_core::protocol::GitState;
 use entrepot_core::{Entry, Hash, Kind, Manifest, RelPath, write_atomic};
 use eyre::{Context as _, Result, bail, ensure};
@@ -30,13 +30,19 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct CopyDir {
     pub dir: PathBuf,
-    /// The name of the worktree's directory inside `dir`.
+    /// The name of the worktree's directory, which some tools print.
     pub name: String,
 }
 
 impl CopyDir {
     pub fn tree(&self) -> PathBuf {
-        self.dir.join(&self.name)
+        self.work().join(&self.name)
+    }
+
+    /// Holds the worktree and nothing else, because a project may be called
+    /// `state` or like any other file in `dir`.
+    pub fn work(&self) -> PathBuf {
+        self.dir.join("work")
     }
 
     fn state(&self) -> PathBuf {
@@ -114,6 +120,7 @@ pub fn apply(
         latest: 0,
         behind: false,
     };
+    prepare(copy)?;
     writer.make_root()?;
     let old = load_state(copy);
     writer.recorded = old.version == STATE_VERSION;
@@ -185,6 +192,10 @@ fn note_new_files(
 /// Note that a command just finished in the copy, so that files written later
 /// get later times even when the clock is set back.
 pub fn finished(copy: &CopyDir) -> Result<()> {
+    if !usable_dir(&copy.dir)? {
+        // The command has replaced it, so this is no longer the copy.
+        return Ok(());
+    }
     let mut state = load_state(copy);
     if state.version == STATE_VERSION {
         state.latest = state.latest.max(tree::now());
@@ -194,7 +205,8 @@ pub fn finished(copy: &CopyDir) -> Result<()> {
 }
 
 fn load_state(copy: &CopyDir) -> State {
-    fs::read(copy.state())
+    remove_unless_own(&copy.state())
+        .and_then(|()| fs::read(copy.state()))
         .ok()
         .and_then(|bytes| postcard::from_bytes::<State>(&bytes).ok())
         .filter(|state| state.version == STATE_VERSION)
@@ -423,7 +435,7 @@ impl Writer<'_> {
 
 /// Whether this is a real directory. If so, files in it can be changed
 /// afterwards, also when a command made it read-only.
-fn usable_dir(dir: &Path) -> Result<bool> {
+pub fn usable_dir(dir: &Path) -> Result<bool> {
     let Some(meta) = lstat(dir)?.filter(fs::Metadata::is_dir) else {
         return Ok(false);
     };
@@ -445,6 +457,8 @@ fn remove_unless_file(full: &Path, meta: &fs::Metadata) -> io::Result<()> {
 /// Create the empty repository for [`list`], with the snapshot's ignore rules.
 fn prepare_scan(copy: &CopyDir, excludes: &[u8]) -> Result<()> {
     let scan = copy.scan();
+    // A command can have put links in it.
+    remove_all(&scan)?;
     for dir in ["objects", "refs", "info"] {
         fs::create_dir_all(scan.join(dir))?;
     }
@@ -515,13 +529,49 @@ fn remove_like_git(copy: &CopyDir, path: &[u8]) -> Result<bool> {
     Ok(like_git)
 }
 
+/// Whether the repository of [`prepare_scan`] is there, without links.
+fn has_scan(copy: &CopyDir) -> Result<bool> {
+    let scan = copy.scan();
+    if !usable_dir(&scan)? {
+        return Ok(false);
+    }
+    for dir in ["objects", "refs", "info"] {
+        if !usable_dir(&scan.join(dir))? {
+            return Ok(false);
+        }
+    }
+    for file in ["HEAD", "config", "info/exclude"] {
+        if !lstat(&scan.join(file))?.is_some_and(|meta| meta.is_file()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Undo what a command did to the directories above the worktree, before
+/// anything else is done to the copy. Through a link there, everything would
+/// happen outside the copy.
+pub fn prepare(copy: &CopyDir) -> Result<()> {
+    ensure!(
+        lstat(&copy.dir)?.is_none() || usable_dir(&copy.dir)?,
+        "{} is not a directory",
+        copy.dir.display()
+    );
+    let work = copy.work();
+    if !usable_dir(&work)? {
+        remove_all(&work).wrap_err("could not clear the copy")?;
+    }
+    Ok(())
+}
+
 /// Prepare a copy for another worktree of the same project: delete ignored
 /// files, except directories marked as caches, such as Cargo's `target`.
 ///
 /// Those keep the build fast and are checked by the tool that made them. Other
 /// ignored files belong to the worktree that made them.
 pub fn hand_over(copy: &CopyDir) -> Result<()> {
-    if !copy.scan().is_dir() || !usable_dir(&copy.tree())? {
+    prepare(copy)?;
+    if !has_scan(copy)? || !usable_dir(&copy.tree())? {
         return remove_all(&copy.tree()).wrap_err("could not clear the copy");
     }
     let ignored = list(copy, &["--ignored", "--directory"])?;

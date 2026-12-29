@@ -3,7 +3,7 @@
 
 use entrepot_core::Kind;
 use entrepot_snapshot::apply::{self, Source};
-use entrepot_snapshot::{Applied, CopyDir, Objects, Options, Snapshot, take};
+use entrepot_snapshot::{Applied, CopyDir, Objects, Options, Snapshot, remove_all, take};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _, symlink};
@@ -15,6 +15,7 @@ use tempfile::TempDir;
 struct World {
     dir: TempDir,
     include: Vec<PathBuf>,
+    name: String,
 }
 
 /// Git without what a Git hook that runs these tests has set. It would point
@@ -60,6 +61,7 @@ impl World {
         let world = Self {
             dir: tempfile::tempdir().unwrap(),
             include: vec![],
+            name: "repo".into(),
         };
         fs::create_dir(world.repo()).unwrap();
         git(&world.repo(), &["init", "-q", "-b", "main"]);
@@ -77,7 +79,7 @@ impl World {
     fn copy(&self) -> CopyDir {
         CopyDir {
             dir: self.dir.path().join("worker/1"),
-            name: "repo".into(),
+            name: self.name.clone(),
         }
     }
 
@@ -1368,4 +1370,182 @@ fn a_socket_that_appears_during_the_snapshot_is_named() {
     let snapshot = world.take();
     assert!(snapshot.manifest.get(b"a").is_none());
     assert_eq!(snapshot.left_out, ["a"]);
+}
+
+#[test]
+fn a_project_may_be_called_like_a_file_of_the_copy() {
+    let mut world = World::new();
+    for name in ["state", "incoming", "scan.git", "work"] {
+        world.name = name.into();
+        world.write("a", name);
+        world.sync();
+        world.write("a", "changed");
+        // Not everything again, so what was recorded is still there.
+        assert_eq!(world.sync().written, 1, "{name}");
+        remove_all(&world.copy().dir).unwrap();
+    }
+}
+
+#[test]
+fn a_link_above_the_worktree_is_not_followed() {
+    let world = World::new();
+    world.write("a", "one");
+    world.write(".gitignore", "*.ignored\n");
+    world.sync();
+    let work = world.copy().tree().parent().unwrap().to_owned();
+    let outside = world.dir.path().join("outside");
+    let theirs = outside.join(world.copy().tree().file_name().unwrap());
+    let replace = || {
+        remove_all(&outside).unwrap();
+        // With all that makes it look like the worktree.
+        fs::rename(&work, &outside).unwrap();
+        write(&theirs.join("b.ignored"), "theirs");
+        write(&theirs.join("a"), "theirs");
+        symlink(&outside, &work).unwrap();
+    };
+    let unchanged = || {
+        for file in ["a", "b.ignored"] {
+            assert_eq!(fs::read_to_string(theirs.join(file)).unwrap(), "theirs");
+        }
+        assert!(fs::symlink_metadata(&work).unwrap().is_dir());
+    };
+
+    replace();
+    world.sync();
+    unchanged();
+
+    replace();
+    apply::hand_over(&world.copy()).unwrap();
+    world.sync();
+    unchanged();
+}
+
+#[test]
+fn a_link_in_a_read_only_copy_is_not_followed() {
+    let world = World::new();
+    world.sync();
+    let dir = world.copy().dir;
+    let outside = world.dir.path().join("outside");
+    write(&outside.join("repo/precious"), "x");
+    for round in 0..2 {
+        fs::rename(dir.join("work"), dir.join(format!("old{round}"))).unwrap();
+        symlink(&outside, dir.join("work")).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        if round == 1 {
+            apply::hand_over(&world.copy()).unwrap();
+        }
+        world.sync();
+        assert!(outside.join("repo/precious").exists());
+    }
+}
+
+#[test]
+fn a_link_in_place_of_the_copy_is_not_written_through() {
+    let world = World::new();
+    world.sync();
+    let copy = world.copy();
+    let outside = world.dir.path().join("outside");
+    fs::rename(&copy.dir, &outside).unwrap();
+    symlink(&outside, &copy.dir).unwrap();
+    let before = fs::read(outside.join("state")).unwrap();
+    // The command that did it has ended.
+    let _ = apply::finished(&copy);
+    assert_eq!(fs::read(outside.join("state")).unwrap(), before);
+}
+
+#[test]
+fn files_of_the_copy_that_a_command_replaced_are_made_again() {
+    let world = World::new();
+    world.write(".gitignore", "*.ignored\n");
+    world.sync();
+    let dir = world.copy().dir;
+    let outside = world.dir.path().join("outside");
+    let files = ["HEAD", "config", "info/exclude", "state"];
+    for file in files {
+        write(&outside.join(file), "theirs");
+    }
+    let unchanged = |what: &str| {
+        for file in files {
+            let text = fs::read_to_string(outside.join(file)).unwrap();
+            assert_eq!(text, "theirs", "{what}: {file}");
+        }
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 4, "{what}");
+    };
+    let whole = || symlink(&outside, dir.join("scan.git")).unwrap();
+    let parts = || {
+        fs::create_dir_all(dir.join("scan.git/info")).unwrap();
+        for file in &files[..3] {
+            symlink(outside.join(file), dir.join("scan.git").join(file)).unwrap();
+        }
+    };
+    let replace: [(&str, &dyn Fn()); 2] = [("whole", &whole), ("parts", &parts)];
+    for (what, replace) in replace {
+        for hand_over in [false, true] {
+            remove_all(&dir.join("scan.git")).unwrap();
+            replace();
+            fs::remove_file(dir.join("state")).unwrap();
+            symlink(outside.join("state"), dir.join("state")).unwrap();
+            write(&world.copy().tree().join("b.ignored"), "from before");
+            apply::finished(&world.copy()).unwrap();
+            if hand_over {
+                apply::hand_over(&world.copy()).unwrap();
+                assert_eq!(world.read_copy("b.ignored"), None, "{what}");
+            }
+            world.write("a", &format!("{what} {hand_over}"));
+            world.apply(&world.take());
+            assert_eq!(world.read_copy("a"), Some(format!("{what} {hand_over}")));
+            unchanged(what);
+        }
+    }
+    // Git doesn't take it for a repository then.
+    for part in ["objects", "refs", "info"] {
+        remove_all(&dir.join("scan.git").join(part)).unwrap();
+        write(&dir.join("scan.git").join(part), "a file");
+        apply::hand_over(&world.copy()).unwrap();
+        world.apply(&world.take());
+    }
+    // Reading it would wait forever.
+    fs::remove_file(dir.join("state")).unwrap();
+    let made = Command::new("mkfifo").arg(dir.join("state")).status();
+    assert!(made.unwrap().success());
+    apply::finished(&world.copy()).unwrap();
+    world.apply(&world.take());
+}
+
+#[test]
+fn git_storage_appears_complete() {
+    let world = World::new();
+    let state = world.take().git;
+    let dir = world.dir.path().join("storage");
+    fs::create_dir(&dir).unwrap();
+    // Kept open, so that nothing else gets its number.
+    let empty = fs::File::open(&dir).unwrap();
+    Objects::open(&dir, &state).unwrap();
+    assert!(dir.join("HEAD").exists());
+    // Another run could use a directory that is filled bit by bit too early.
+    // This one was replaced by a complete one.
+    let (before, after) = (empty.metadata().unwrap(), fs::metadata(&dir).unwrap());
+    assert_ne!(before.ino(), after.ino());
+}
+
+#[test]
+fn first_runs_at_once_share_git_storage() {
+    let world = World::new();
+    let state = world.take().git;
+    for round in 0..15 {
+        let dir = world.dir.path().join(format!("storage-{round}"));
+        let begin = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    begin.wait();
+                    Objects::open(&dir, &state).unwrap();
+                });
+            }
+        });
+        assert!(dir.join("HEAD").exists());
+    }
+    let names = fs::read_dir(world.dir.path()).unwrap().flatten();
+    let left = names.filter(|e| e.file_name().to_string_lossy().contains(".tmp"));
+    assert_eq!(left.count(), 0);
 }

@@ -86,6 +86,16 @@ pub fn remove_all(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Delete what is at `path` unless it is a file that has no other name. Files
+/// of entrepot are like that. A command can put something else in their place:
+/// a link to a file that isn't entrepot's, or a pipe, which can't be read.
+pub fn remove_unless_own(path: &Path) -> io::Result<()> {
+    match lstat(path)? {
+        Some(meta) if !meta.is_file() || meta.nlink() > 1 => remove_all(path),
+        _ => Ok(()),
+    }
+}
+
 fn make_writable(dir: &Path) -> io::Result<()> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     for entry in fs::read_dir(dir)? {

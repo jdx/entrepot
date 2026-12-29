@@ -11,6 +11,55 @@ Run commands on another machine as if they ran here
 - **`-h --help`** — Print help
 - **`-V --version`** — Print version
 
+## `entrepot run`
+
+- **Usage:** `entrepot run [FLAGS] <-- COMMAND>…`
+
+Run a command on the worker against a snapshot of this worktree
+
+The snapshot holds the files as they are now, including changes that aren't
+committed. Files that Git ignores are not sent, and entrepot names them.
+
+The command's output and exit code are passed through. Exit code 125 and a
+message starting with `entrepot: error:` mean that entrepot failed and the
+command has no result.
+
+Examples:
+
+    entrepot run -- cargo test
+    entrepot run -- cargo clippy --all-targets -- -D warnings
+    entrepot run --env DATABASE_URL -- cargo test db
+    entrepot run --include ui/dist -- cargo build
+
+### Arguments
+- **`<-- COMMAND>…`** — Command and arguments to run (after --)
+
+### Flags
+- **`-w --worker <WORKER>`** — Worker to run on, as named in the configuration or for `ssh`
+
+  **Environment Variable:** `ENTREPOT_WORKER`
+- **`-e --env <NAME[=VALUE]>`** — Also send this environment variable; its value is the one set here unless `=VALUE` follows
+- **`-i --include <PATH>`** — Also send this file or directory although Git ignores it
+- **`--fresh`** — Start from an empty copy, without earlier build output
+- **`-q --quiet`** — Print only errors besides the command's output
+- **`-v --verbose`** — Print where the time goes
+- **`-h --help`** — Print help
+
+## `entrepot clean`
+
+- **Usage:** `entrepot clean [-w --worker <WORKER>]`
+
+Delete this project's copies on the worker
+
+Copies are deleted by themselves when they haven't been used for a while or
+take too much space, so this is rarely needed.
+
+### Flags
+- **`-w --worker <WORKER>`** — Worker to clean, as named in the configuration or for `ssh`
+
+  **Environment Variable:** `ENTREPOT_WORKER`
+- **`-h --help`** — Print help
+
 ## `entrepot completion`
 
 - **Usage:** `entrepot completion [--install] [--force] <SHELL>`
