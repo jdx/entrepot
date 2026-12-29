@@ -121,17 +121,27 @@ pub struct Memory {
 }
 
 #[cfg(target_os = "macos")]
+unsafe extern "C" {
+    /// The size of the pages that the system counts. Those of a program made for
+    /// Intel are smaller on Apple silicon.
+    safe static vm_kernel_page_size: libc::vm_size_t;
+}
+
+#[cfg(target_os = "macos")]
 pub fn memory() -> Option<Memory> {
+    /// Asking for it again would count one more user of it each time.
+    #[allow(deprecated)] // only moved to another crate
+    static HOST: std::sync::LazyLock<libc::mach_port_t> =
+        // SAFETY: no memory is involved.
+        std::sync::LazyLock::new(|| unsafe { libc::mach_host_self() });
     let total = crate::process::sysctl::<u64>(c"hw.memsize")?;
     // SAFETY: an all-zero value of this plain C struct is valid.
     let mut pages: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = libc::HOST_VM_INFO64_COUNT;
-    #[allow(deprecated)] // only moved to another crate
-    // SAFETY: `pages` is writable for `count` numbers. The port of the machine is
-    // the same each time, so there is nothing to give back.
+    // SAFETY: `pages` is writable for `count` numbers.
     let result = unsafe {
         libc::host_statistics64(
-            libc::mach_host_self(),
+            *HOST,
             libc::HOST_VM_INFO64,
             (&raw mut pages).cast(),
             &raw mut count,
@@ -140,8 +150,7 @@ pub fn memory() -> Option<Memory> {
     if result != libc::KERN_SUCCESS {
         return None;
     }
-    // SAFETY: no memory is involved.
-    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    let page = vm_kernel_page_size as u64;
     Some(Memory {
         total,
         available: (available_pages(&pages) * page).min(total),

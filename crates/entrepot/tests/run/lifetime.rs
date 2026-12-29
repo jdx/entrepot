@@ -400,7 +400,13 @@ fn nothing_stays_in_the_temporary_directory() {
     let result = world.sh("echo x >$TMPDIR/file; mkdir -p $TMPDIR/a/b; echo $TMPDIR");
     let dir = std::path::PathBuf::from(result.stdout.trim_end());
     // Beside those of other programs: what a sandbox allows depends on the place.
-    assert_eq!(dir.parent(), Some(&*std::env::temp_dir()));
+    // The worker doesn't get this test's TMPDIR.
+    let usual = if cfg!(target_os = "macos") {
+        world.sh("getconf DARWIN_USER_TEMP_DIR").stdout
+    } else {
+        "/tmp".into()
+    };
+    assert_eq!(dir.parent(), Some(std::path::Path::new(usual.trim_end())));
     eventually("it is deleted", || !dir.exists());
 }
 
