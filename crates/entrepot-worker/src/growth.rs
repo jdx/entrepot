@@ -36,9 +36,9 @@ fn earlier(project: &ProjectDir) -> Option<u64> {
         .ok()
 }
 
-fn measure(dirs: [PathBuf; 2]) -> Receiver<u64> {
+fn measure(dirs: [PathBuf; 2], open: bool) -> Receiver<u64> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || tx.send(disk::usage_together(&dirs)));
+    std::thread::spawn(move || tx.send(disk::usage_together(&dirs, open)));
     rx
 }
 
@@ -79,12 +79,13 @@ impl<'a> Growth<'a> {
 
     /// Call this when the copy is ready, before the command starts. If the size
     /// isn't known, it is measured now, since what the command writes before that
-    /// wouldn't count.
+    /// wouldn't count. That includes what is in closed directories, as in a size
+    /// that is known, since the command may open them.
     pub fn ready(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
         if self.before.is_some() {
             return Ok(());
         }
-        let measured = measure(self.dirs.clone());
+        let measured = measure(self.dirs.clone(), true);
         loop {
             match measured.recv_timeout(Duration::from_millis(50)) {
                 Ok(size) => self.before = Some(size),
@@ -102,7 +103,7 @@ impl<'a> Growth<'a> {
     pub fn check(&mut self) -> Option<String> {
         let Some((begin, measured)) = &self.measuring else {
             if Instant::now() >= self.next {
-                self.measuring = Some((Instant::now(), measure(self.dirs.clone())));
+                self.measuring = Some((Instant::now(), measure(self.dirs.clone(), false)));
             }
             return None;
         };

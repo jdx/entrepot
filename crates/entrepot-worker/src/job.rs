@@ -7,7 +7,7 @@ use eyre::Result;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -47,7 +47,11 @@ pub enum Outcome {
 /// without the launcher. Returns the exit code if that fails.
 pub fn launch(argv: &[OsString]) -> i32 {
     let error = Command::new(&argv[0]).args(&argv[1..]).exec();
-    eprintln!("entrepot: {}", not_started(&argv[0], &error));
+    // If nobody reads the message, the exit code has to say it alone.
+    // SAFETY: no handler is involved, and the program that would have needed the
+    // default didn't start.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    let _ = writeln!(io::stderr(), "entrepot: {}", not_started(&argv[0], &error));
     cannot_start(&error).unwrap_or(126)
 }
 

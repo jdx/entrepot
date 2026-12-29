@@ -54,10 +54,11 @@ pub fn usage(path: &Path) -> u64 {
 }
 
 /// What directories take together. A file with links in several counts once.
-pub fn usage_together(paths: &[PathBuf]) -> u64 {
+/// `open` is as for [`measure`].
+pub fn usage_together(paths: &[PathBuf], open: bool) -> u64 {
     let (mut linked, mut measured) = (HashSet::new(), Measured::default());
     for path in paths {
-        add(path, false, &mut linked, &mut measured);
+        add(path, open, &mut linked, &mut measured);
     }
     measured.bytes
 }

@@ -98,3 +98,16 @@ fn mise_is_asked_again_when_it_could_not_forget() {
         assert_eq!(prunes(), 2);
     }
 }
+
+#[test]
+fn a_missing_program_gives_the_same_code_when_nobody_reads_the_message() {
+    // As a launcher starts it, with standard error closed at the other end.
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_entrepot"))
+        .args(["launch", "--", "no-such-program"])
+        .stderr(write)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(127));
+}

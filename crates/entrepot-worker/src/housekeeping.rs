@@ -125,17 +125,18 @@ fn shrink(store: &Store, config: &Config) -> Result<u64> {
     let copies = by_usefulness(store.copies());
     let sizes: Vec<_> = copies.iter().map(|copy| copy.size()).collect();
     let projects = store.projects();
-    let sent: Vec<_> = projects.iter().map(|p| disk::usage(&p.blobs())).collect();
+    let mut sent: Vec<_> = projects.iter().map(|p| disk::usage(&p.blobs())).collect();
     let git: Vec<_> = projects.iter().map(|p| disk::usage(&p.git())).collect();
     let mut total = [&sizes, &sent, &git].into_iter().flatten().sum::<u64>();
 
-    for (project, size) in projects.iter().zip(sent) {
+    for (project, size) in projects.iter().zip(&mut sent) {
         if total > config.max_size {
-            total -= size;
+            total -= std::mem::take(size);
             // If a run is about to use them, they can go after the next one. No
             // copy has to go for them.
             if project.delete_sent(Duration::ZERO).unwrap_or(true) {
-                total += disk::usage(&project.blobs());
+                *size = disk::usage(&project.blobs());
+                total += *size;
             }
         }
     }
@@ -144,9 +145,9 @@ fn shrink(store: &Store, config: &Config) -> Result<u64> {
             total -= size;
         }
     }
-    for (project, size) in projects.iter().zip(git) {
+    for ((project, git), sent) in projects.iter().zip(git).zip(sent) {
         if total > config.max_size && project.delete_if_unused().unwrap_or(false) {
-            total -= size;
+            total -= git + sent;
         }
     }
     store.empty_trash();
@@ -319,7 +320,9 @@ mod tests {
         // `sent` is a directory, which entrepot doesn't expect there, so it stays.
         let left = shrink(&store, &config(500 * KIB, 0)).unwrap();
         assert!(!project.dir.join("1").exists());
-        assert!(left >= 1024 * KIB, "{left}");
+        // Then the project had no copies any more, and all of it went.
+        assert!(!project.dir.exists());
+        assert!(left < 100 * KIB, "{left}");
     }
 
     #[test]

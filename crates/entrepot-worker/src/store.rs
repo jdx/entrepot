@@ -139,6 +139,8 @@ impl Store {
         let told = self.root.join("told");
         let notes: Vec<_> = names(&self.root.join("notes"))
             .iter()
+            // One that is still being written, or never was finished.
+            .filter(|name| !name.ends_with(".tmp"))
             .filter_map(|name| fs::read_to_string(self.root.join("notes").join(name)).ok())
             .collect();
         let recently = modified(&told)
@@ -844,6 +846,18 @@ mod tests {
         assert!(!project.store.make_room(u64::MAX).unwrap());
         assert!(a.copy.dir.exists());
         assert_eq!(project.copies().len(), 1);
+    }
+
+    #[test]
+    fn a_note_that_is_being_written_is_not_told() {
+        let (_dir, project) = project();
+        let store = &project.store;
+        let half = store.root.join("notes/disk.123.tmp");
+        fs::write(&half, "").unwrap();
+        assert!(store.notes().is_empty());
+        // Nobody was told, so the whole note is told at once.
+        store.set_note("disk", Some("full")).unwrap();
+        assert_eq!(store.notes(), ["full"]);
     }
 
     #[test]

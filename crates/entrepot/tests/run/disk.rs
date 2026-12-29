@@ -129,6 +129,25 @@ fn only_what_a_run_adds_counts_and_all_of_it() {
 }
 
 #[test]
+fn what_a_run_only_opens_does_not_count_as_added() {
+    let world = World::new();
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
+    for script in [
+        "mkdir a.ignored; head -c 15M /dev/zero >a.ignored/1",
+        "head -c 15M /dev/zero >a.ignored/2; chmod 0 a.ignored",
+    ] {
+        let result = world.sh(script);
+        assert_eq!(result.code, 0, "{}", result.stderr);
+        eventually("it settles", || !busy(&world));
+    }
+    // The size isn't known, as after a crash.
+    fs::remove_file(world.in_copies("../../size").pop().unwrap()).unwrap();
+    let result =
+        world.sh("stat -c %a a.ignored; chmod 700 a.ignored; ls a.ignored; sleep 2; echo done");
+    assert_eq!(result.stdout, "0\n1\n2\ndone\n", "{}", result.stderr);
+}
+
+#[test]
 fn what_is_deleted_from_an_inherited_copy_makes_no_room_for_a_run() {
     let world = World::new();
     world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
