@@ -2,9 +2,11 @@
 
 use crate::world::{World, eventually, finish, processes, read_until, signal};
 use entrepot_core::protocol::{FromWorker, SILENCE, STARTUP, Sender};
+use std::ffi::CString;
 use std::fs;
-use std::io::{BufRead as _, BufReader};
-use std::os::unix::fs::PermissionsExt as _;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::time::{Duration, Instant};
 
@@ -514,4 +516,66 @@ fn a_worker_that_never_gets_ready_is_reported() {
         "{}",
         result.stderr
     );
+}
+
+#[test]
+fn a_worktree_that_is_newer_than_the_request_keeps_its_copy() {
+    let mut world = World::new();
+    world.sh("true");
+    // This run stops after it is ready, when it reads its settings.
+    let settings = world.dir.path().join("worker/.config/entrepot/worker.toml");
+    let text = fs::read(&settings).unwrap();
+    fs::remove_file(&settings).unwrap();
+    let name = CString::new(settings.as_os_str().as_bytes()).unwrap();
+    // SAFETY: it is a string that ends with a zero byte.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let sent = world.dir.path().join("sent");
+    world.wrapper = script(
+        &world,
+        "record",
+        &format!("#!/bin/sh\ntee '{}' | \"$@\"\n", sent.display()),
+    );
+    let marker = unique();
+    let early = world.start(&format!("echo {marker}"));
+    let mut waiting = None;
+    eventually("it reads its settings", || {
+        waiting = fs::File::options()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&settings)
+            .ok();
+        waiting.is_some()
+    });
+    // With the list of worktrees.
+    eventually("the request is sent", || {
+        let sent = fs::read(&sent).unwrap_or_default();
+        String::from_utf8_lossy(&sent).contains(&marker)
+    });
+
+    world.wrapper.clear();
+    fs::remove_file(&settings).unwrap();
+    fs::write(&settings, &text).unwrap();
+    world.git(&["worktree", "add", "-q", "../newer"]);
+    let newer = |script: &str| {
+        let mut command = world.entrepot(&["run", "--", "sh", "-c", script]);
+        command
+            .current_dir(world.dir.path().join("newer"))
+            .process_group(0);
+        command
+    };
+    let gate = world.dir.path().join("running");
+    let first = newer(&format!("touch '{}'; {}", gate.display(), world.gate()))
+        .spawn()
+        .unwrap();
+    eventually("the newer worktree's command runs", || gate.exists());
+
+    waiting.unwrap().write_all(&text).unwrap();
+    let early = finish(early);
+    assert_eq!(early.stdout, format!("{marker}\n"), "{}", early.stderr);
+    // It still has its copy, so another run there has to wait for it.
+    let mut second = newer("true").spawn().unwrap();
+    let _err = read_until(&mut second, "waiting for another run in this worktree");
+    world.open_gate();
+    assert_eq!(finish(first).code, 0);
+    assert!(second.wait().unwrap().success());
 }

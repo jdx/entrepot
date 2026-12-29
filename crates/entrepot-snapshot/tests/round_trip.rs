@@ -1387,35 +1387,71 @@ fn a_project_may_be_called_like_a_file_of_the_copy() {
 }
 
 #[test]
-fn first_runs_at_once_find_complete_git_storage() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+fn a_link_above_the_worktree_is_not_followed() {
+    let world = World::new();
+    world.write("a", "one");
+    world.write(".gitignore", "*.ignored\n");
+    world.sync();
+    let work = world.copy().tree().parent().unwrap().to_owned();
+    let outside = world.dir.path().join("outside");
+    let theirs = outside.join(world.copy().tree().file_name().unwrap());
+    let replace = || {
+        remove_all(&outside).unwrap();
+        // With all that makes it look like the worktree.
+        fs::rename(&work, &outside).unwrap();
+        write(&theirs.join("b.ignored"), "theirs");
+        write(&theirs.join("a"), "theirs");
+        symlink(&outside, &work).unwrap();
+    };
+    let unchanged = || {
+        for file in ["a", "b.ignored"] {
+            assert_eq!(fs::read_to_string(theirs.join(file)).unwrap(), "theirs");
+        }
+        assert!(fs::symlink_metadata(&work).unwrap().is_dir());
+    };
+
+    replace();
+    world.sync();
+    unchanged();
+
+    replace();
+    apply::hand_over(&world.copy()).unwrap();
+    world.sync();
+    unchanged();
+}
+
+#[test]
+fn git_storage_appears_complete() {
+    let world = World::new();
+    let state = world.take().git;
+    let dir = world.dir.path().join("storage");
+    fs::create_dir(&dir).unwrap();
+    // Kept open, so that nothing else gets its number.
+    let empty = fs::File::open(&dir).unwrap();
+    Objects::open(&dir, &state).unwrap();
+    assert!(dir.join("HEAD").exists());
+    // Another run could use a directory that is filled bit by bit too early.
+    // This one was replaced by a complete one.
+    let (before, after) = (empty.metadata().unwrap(), fs::metadata(&dir).unwrap());
+    assert_ne!(before.ino(), after.ino());
+}
+
+#[test]
+fn first_runs_at_once_share_git_storage() {
     let world = World::new();
     let state = world.take().git;
     for round in 0..15 {
         let dir = world.dir.path().join(format!("storage-{round}"));
-        let done = AtomicBool::new(false);
+        let begin = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
-            // Another run that looks all the time.
-            let looking = scope.spawn(|| {
-                while !done.load(Ordering::Relaxed) {
-                    if dir.join("HEAD").exists() {
-                        return dir.join("objects/pack").exists() && dir.join("config").exists();
-                    }
-                }
-                true
-            });
-            let runs: Vec<_> = (0..4)
-                .map(|_| scope.spawn(|| Objects::open(&dir, &state).unwrap()))
-                .collect();
-            for run in runs {
-                run.join().unwrap();
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    begin.wait();
+                    Objects::open(&dir, &state).unwrap();
+                });
             }
-            done.store(true, Ordering::Relaxed);
-            assert!(
-                looking.join().unwrap(),
-                "it was used before it was complete"
-            );
         });
+        assert!(dir.join("HEAD").exists());
     }
     let names = fs::read_dir(world.dir.path()).unwrap().flatten();
     let left = names.filter(|e| e.file_name().to_string_lossy().contains(".tmp"));

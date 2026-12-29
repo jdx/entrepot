@@ -120,6 +120,7 @@ pub fn apply(
         latest: 0,
         behind: false,
     };
+    own_work(copy)?;
     writer.make_root()?;
     let old = load_state(copy);
     writer.recorded = old.version == STATE_VERSION;
@@ -521,12 +522,23 @@ fn remove_like_git(copy: &CopyDir, path: &[u8]) -> Result<bool> {
     Ok(like_git)
 }
 
+/// A command can also replace the directory that holds the worktree. Through a
+/// link there, everything would happen outside the copy.
+fn own_work(copy: &CopyDir) -> Result<()> {
+    let work = copy.work();
+    if !usable_dir(&work)? {
+        remove_all(&work).wrap_err("could not clear the copy")?;
+    }
+    Ok(())
+}
+
 /// Prepare a copy for another worktree of the same project: delete ignored
 /// files, except directories marked as caches, such as Cargo's `target`.
 ///
 /// Those keep the build fast and are checked by the tool that made them. Other
 /// ignored files belong to the worktree that made them.
 pub fn hand_over(copy: &CopyDir) -> Result<()> {
+    own_work(copy)?;
     if !copy.scan().is_dir() || !usable_dir(&copy.tree())? {
         return remove_all(&copy.tree()).wrap_err("could not clear the copy");
     }

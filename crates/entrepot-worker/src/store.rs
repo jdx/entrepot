@@ -393,7 +393,14 @@ impl Copy {
     }
 
     pub fn touch(&self) -> io::Result<()> {
-        fs::write(self.dir.join("used"), "")
+        let before = self.last_used();
+        let file = File::create(self.dir.join("used"))?;
+        file.set_modified(SystemTime::now())?;
+        // Every use has a time of its own, however slowly the clock ticks.
+        if self.last_used() == before {
+            file.set_modified(before + Duration::from_millis(1))?;
+        }
+        Ok(())
     }
 
     pub fn last_used(&self) -> SystemTime {
@@ -419,7 +426,11 @@ impl Copy {
             };
             measured = disk::measure(&self.dir, true);
         }
-        self.record_size(used, measured.bytes);
+        // Too small a size would hide the copy from the limits until it is used
+        // again.
+        if !measured.partial {
+            self.record_size(used, measured.bytes);
+        }
         measured.bytes
     }
 
@@ -546,12 +557,34 @@ mod tests {
         let early = copy.size();
         assert_eq!(copy.recorded_size(used), Some(early));
         fs::write(copy.dir.join("output"), vec![1; 100_000]).unwrap();
-        // The clock of a filesystem ticks slowly.
-        std::thread::sleep(Duration::from_millis(20));
-        copy.touch().unwrap();
+        // At once, though the clock of a filesystem ticks slowly.
+        for _ in 0..20 {
+            let before = copy.last_used();
+            copy.touch().unwrap();
+            assert_ne!(copy.last_used(), before);
+        }
         // Whoever measured during the run may only get to this now.
         copy.record_size(used, early);
         assert!(copy.size() >= early + 100_000);
+    }
+
+    #[test]
+    fn a_size_that_is_too_small_is_not_kept() {
+        let (_dir, project) = project();
+        let copy = choose(&project, "a", &["a"]).copy;
+        // Together they are longer than any path that can be looked at.
+        let deep: PathBuf = std::iter::repeat_n("d".repeat(200), 15).collect();
+        for name in ["a", "b"] {
+            fs::create_dir_all(copy.dir.join(name).join(&deep)).unwrap();
+        }
+        fs::rename(copy.dir.join("b"), copy.dir.join("a").join(&deep).join("b")).unwrap();
+        assert!(disk::measure(&copy.dir, true).partial);
+        assert!(copy.size() > 0);
+        assert_eq!(copy.recorded_size(copy.last_used()), None);
+        // It can be deleted all the same.
+        assert!(copy.delete_if_idle().unwrap());
+        copy.store.empty_trash();
+        assert!(names(&copy.store.root.join("trash")).is_empty());
     }
 
     #[test]

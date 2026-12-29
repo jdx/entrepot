@@ -34,10 +34,13 @@ const LEFTOVERS: Duration = Duration::from_secs(600);
 pub fn serve(root: &Path) -> Result<()> {
     // SAFETY: both are open and nothing else in this process uses them.
     let (input, mut output) = unsafe { (File::from_raw_fd(0), File::from_raw_fd(1)) };
+    // The other side lists its worktrees once it has read this, so whatever
+    // happened before now is older than the list.
+    let began = SystemTime::now();
     output.write_all(MAGIC)?;
     job::adopt_orphans();
     let (link, rx) = Link::start(input, output);
-    let result = Server::new(root, &link, &rx).and_then(|server| server.serve());
+    let result = Server::new(root, &link, &rx, began).and_then(|server| server.serve());
     if let Err(error) = result {
         let _ = report(&link, &error);
     }
@@ -74,18 +77,24 @@ struct Server<'a> {
     rx: &'a Receiver<Incoming>,
     store: Store,
     config: Config,
+    /// Before the other side was told that this one is ready.
     began: SystemTime,
 }
 
 impl<'a> Server<'a> {
-    fn new(root: &Path, link: &'a Arc<Link>, rx: &'a Receiver<Incoming>) -> Result<Self> {
+    fn new(
+        root: &Path,
+        link: &'a Arc<Link>,
+        rx: &'a Receiver<Incoming>,
+        began: SystemTime,
+    ) -> Result<Self> {
         let store = Store::open(root)?;
         Ok(Self {
             config: Config::load(&store.root)?,
             store,
             link,
             rx,
-            began: SystemTime::now(),
+            began,
         })
     }
 
@@ -159,7 +168,6 @@ impl<'a> Server<'a> {
             std::thread::sleep(Duration::from_millis(50));
             Ok(())
         };
-        // The other side lists its worktrees once this process has answered.
         let live = &request.live_worktrees;
         let chosen = project.choose(&request.worktree, live, self.began, &mut wait)?;
         let copy = chosen.copy;
