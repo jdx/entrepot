@@ -478,7 +478,7 @@ impl<'a> Server<'a> {
                 // could, the file tells what happened. The temporary directory
                 // stays, for another try.
                 Err(_) => {
-                    job::kill_all(&ticket.job);
+                    process::kill_all(&ticket.job);
                     waiting
                         .try_exists()
                         .wrap_err("could not find out whether the command was started")
