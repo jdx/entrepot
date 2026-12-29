@@ -288,6 +288,14 @@ impl Listing {
             .map(|(path, _)| path)
             .or_else(|| other.found.keys().find(|p| !self.found.contains_key(p)))
             .map(ToString::to_string)
+            // Those of the first listing are the ones that get named.
+            .or_else(|| {
+                let (a, b) = (&self.skipped, &other.skipped);
+                a.iter()
+                    .find(|path| !b.contains(path))
+                    .or_else(|| b.iter().find(|path| !a.contains(path)))
+                    .cloned()
+            })
     }
 }
 

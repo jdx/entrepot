@@ -1347,3 +1347,25 @@ fn a_file_from_1970_is_not_taken_for_one_that_was_written_here() {
     world.sync();
     assert!(world.mtime("new") > world.mtime("target/output"));
 }
+
+#[test]
+fn a_socket_that_appears_during_the_snapshot_is_named() {
+    let world = World::new();
+    fs::remove_file(world.repo().join("a")).unwrap();
+    let _socket = UnixListener::bind(world.dir.path().join("socket")).unwrap();
+    // Git runs this for `diff-index`, between the two listings.
+    let script = world.dir.path().join("replace");
+    write(
+        &script,
+        "#!/bin/sh\ncase $(ps -o args= -p $PPID) in *diff-index*)\n\
+         [ -e a ] || mv ../socket a ;;\nesac\nexit 1\n",
+    );
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &world.repo(),
+        &["config", "core.fsmonitor", script.to_str().unwrap()],
+    );
+    let snapshot = world.take();
+    assert!(snapshot.manifest.get(b"a").is_none());
+    assert_eq!(snapshot.left_out, ["a"]);
+}
