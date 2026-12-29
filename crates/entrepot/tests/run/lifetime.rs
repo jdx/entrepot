@@ -174,11 +174,14 @@ fn start_blocked(world: &World, before: &str) -> std::process::Child {
     child
 }
 
-/// Whether nothing more fits into the pipe that this is the reading end of.
-/// Nothing tells on macOS.
+/// Whether as much is in the pipe that this is the reading end of as fits into
+/// the smallest one. macOS doesn't tell how large it is.
 #[cfg(target_os = "macos")]
-fn is_full(_pipe: &std::process::ChildStdout) -> bool {
-    true
+fn is_full(pipe: &std::process::ChildStdout) -> bool {
+    let mut unread: libc::c_int = 0;
+    // SAFETY: `unread` is writable for the call.
+    let result = unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &raw mut unread) };
+    result == 0 && unread >= 16 * 1024
 }
 
 /// Whether nothing more fits into the pipe that this is the reading end of.

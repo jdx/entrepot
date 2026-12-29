@@ -58,13 +58,14 @@ impl Seen {
         let mut text = String::new();
         for key in keys {
             if self.keys.insert(key) {
-                text += &format!("{key:x}\n");
+                text += &format!("{key:016x}\n");
             }
         }
         if let Some(record) = &mut self.record
             && !text.is_empty()
         {
-            let _ = record.write_all(text.as_bytes());
+            // The last one may have been written only in part, on a full disk.
+            let _ = record.write_all(format!("\n{text}").as_bytes());
         }
     }
 }
@@ -83,11 +84,11 @@ fn read_record(path: &Path) -> Option<HashSet<u64>> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path);
     let text = io::read_to_string(options.ok()?).ok()?;
-    // The last line may be incomplete, and then it would be another number.
-    let (text, _) = text.rsplit_once('\n')?;
     let mut lines = text.lines();
     (lines.next()? == boot()?).then(|| {
         lines
+            // Part of one would be another number.
+            .filter(|line| line.len() == 16)
             .filter_map(|line| u64::from_str_radix(line, 16).ok())
             .collect()
     })
@@ -357,13 +358,17 @@ mod tests {
     use std::process::{Command, Stdio};
 
     #[test]
-    fn a_record_of_an_earlier_boot_says_nothing() {
+    fn a_record_counts_line_by_line_and_until_the_next_start() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x");
         let mut record = create_record(&path).unwrap();
-        // The last one was being written when the machine stopped.
-        write!(record, "a\nb1\nc").unwrap();
-        assert_eq!(read_record(&path), Some(HashSet::from([0xa, 0xb1])));
+        let mut seen = Seen::default();
+        // The disk was full for a moment, and later the machine stopped.
+        write!(record, "\n{:016x}\n00000", 0xa).unwrap();
+        seen.record = Some(record);
+        seen.note([0xb1].into_iter());
+        write!(seen.record.unwrap(), "\n{:016x}\n000000c", 0xb2).unwrap();
+        assert_eq!(read_record(&path), Some(HashSet::from([0xa, 0xb1, 0xb2])));
         let text = fs::read_to_string(&path).unwrap();
         let other = text.replacen(&boot().unwrap(), "earlier", 1);
         assert_ne!(other, text);
