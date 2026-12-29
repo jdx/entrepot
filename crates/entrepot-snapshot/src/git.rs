@@ -1,7 +1,7 @@
 //! Running Git, which decides what belongs to a worktree.
 
 use entrepot_core::protocol::GitState;
-use eyre::{Context as _, Result, bail, ensure};
+use jdx_err::{Context as _, Result, bail, ensure};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Write as _;

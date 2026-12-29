@@ -7,7 +7,7 @@ use crate::queue::Ticket;
 use crate::store::{Copy, ProjectDir};
 use entrepot_core::size::Size;
 use entrepot_core::write_atomic;
-use eyre::Result;
+use jdx_err::Result;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;

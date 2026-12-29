@@ -13,7 +13,7 @@ use crate::git::{self, IndexEntry};
 use crate::tree::{self, Stat, lstat, remove_all, remove_unless_own};
 use entrepot_core::protocol::GitState;
 use entrepot_core::{Entry, Hash, Kind, Manifest, RelPath, write_atomic};
-use eyre::{Context as _, Result, bail, ensure};
+use jdx_err::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;

@@ -1,7 +1,7 @@
 //! `~/.config/entrepot/config.toml`: which machine to use.
 
 use entrepot_core::sh_quote;
-use eyre::{Context as _, Result, bail, ensure};
+use jdx_err::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

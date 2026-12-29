@@ -4,7 +4,7 @@
 //! So the format can change freely and needs no version negotiation.
 
 use crate::{Hash, Manifest, RelPath};
-use eyre::{Context as _, Result, bail};
+use jdx_err::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
