@@ -4,11 +4,14 @@
 
 pub mod config;
 mod disk;
+mod growth;
 mod housekeeping;
 mod job;
 mod link;
 mod queue;
 mod serve;
 mod store;
+mod unexplained;
 
+pub use job::launch;
 pub use serve::serve;

@@ -1,8 +1,10 @@
 //! Limits on the worker's disk.
 
-use crate::world::{World, eventually};
+use crate::world::{World, eventually, finish, read_until, servers};
+use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 #[test]
@@ -77,6 +79,360 @@ fn scramble(n: u32) -> u64 {
     x ^ (x >> 27)
 }
 
+#[test]
+fn a_run_that_adds_too_much_is_stopped() {
+    let world = World::new();
+    let config = "min_free = '1MiB'\nmin_free_memory = '1MiB'\n";
+    world.worker_config(&format!("{config}max_run_size = '20MiB'\n"));
+    let fill = |file: &str, mib: u32, seconds: u32| {
+        let script = format!("head -c {mib}M /dev/zero >{file}; sleep {seconds}; echo done");
+        world.sh(&script)
+    };
+    assert_eq!(fill("a.ignored", 15, 1).stdout, "done\n");
+    eventually("it settles", || !busy(&world));
+    // Only what a run adds counts, not what was there.
+    assert_eq!(fill("b.ignored", 15, 3).stdout, "done\n");
+    eventually("it settles", || !busy(&world));
+    for file in ["c.ignored", "$TMPDIR/c"] {
+        eventually("it settles", || !busy(&world));
+        let result = fill(file, 25, 60);
+        assert_eq!((result.code, &*result.stdout), (125, ""));
+        assert!(
+            result.stderr.contains("one run may add 20.0 MiB"),
+            "{}",
+            result.stderr
+        );
+    }
+}
+
+#[test]
+fn only_what_a_run_adds_counts_and_all_of_it() {
+    let world = World::new();
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
+    for file in ["a", "b"] {
+        world.sh(&format!("head -c 15M /dev/zero >{file}.ignored"));
+        eventually("it settles", || !busy(&world));
+    }
+    // Links take no space, also those in the other directory.
+    let result = world.sh("ln *.ignored $TMPDIR/; sleep 2; echo done");
+    assert_eq!(result.stdout, "done\n", "{}", result.stderr);
+    eventually("it settles", || !busy(&world));
+    // This one writes at once.
+    let result = world.sh("head -c 25M /dev/zero >c.ignored; sleep 60; echo done");
+    assert_eq!((result.code, &*result.stdout), (125, ""));
+    assert!(
+        result.stderr.contains("one run may add 20.0 MiB"),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn what_a_run_only_opens_does_not_count_as_added() {
+    let world = World::new();
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
+    for script in [
+        "mkdir a.ignored; head -c 15M /dev/zero >a.ignored/1",
+        "head -c 15M /dev/zero >a.ignored/2; chmod 0 a.ignored",
+    ] {
+        let result = world.sh(script);
+        assert_eq!(result.code, 0, "{}", result.stderr);
+        eventually("it settles", || !busy(&world));
+    }
+    let result =
+        world.sh("stat -c %a a.ignored; chmod 700 a.ignored; ls a.ignored; sleep 2; echo done");
+    assert_eq!(result.stdout, "0\n1\n2\ndone\n", "{}", result.stderr);
+}
+
+#[test]
+fn closed_directories_hide_nothing_that_a_run_adds() {
+    let world = World::new();
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
+    for script in [
+        "mkdir a.ignored; head -c 15M /dev/zero >a.ignored/1",
+        "head -c 15M /dev/zero >a.ignored/2; chmod 0 a.ignored",
+    ] {
+        assert_eq!(world.sh(script).code, 0);
+        eventually("it settles", || !busy(&world));
+    }
+    let result = world.sh("head -c 25M /dev/zero >b.ignored; sleep 20; echo done");
+    assert_eq!((result.code, &*result.stdout), (125, ""));
+}
+
+#[test]
+fn what_a_snapshot_deletes_makes_no_room_for_a_run() {
+    let world = World::new();
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
+    for file in ["a", "b"] {
+        let script = format!("head -c 15M /dev/zero >{file}.ignored");
+        assert_eq!(world.sh(&script).code, 0);
+        eventually("it settles", || !busy(&world));
+    }
+    // Now they aren't ignored any more, and so they go.
+    world.write("repo/.gitignore", "");
+    let result = world.sh("ls *.ignored; head -c 25M /dev/zero >c; sleep 20; echo done");
+    assert_eq!((result.code, &*result.stdout), (125, ""));
+}
+
+#[test]
+fn closing_and_linking_does_not_change_what_a_run_may_add() {
+    let add = "head -c 25M /dev/zero >b.ignored; sleep 20; echo done";
+    let cases = [
+        // How a run begins that finds 15 MiB in each of two directories, what it
+        // does then, and whether that is stopped.
+        ("chmod 0 d.ignored e.ignored", add, true),
+        (
+            "ln d.ignored/a d.ignored/b; chmod 0 d.ignored e.ignored",
+            add,
+            true,
+        ),
+        (
+            "chmod 700 *.ignored; ln d.ignored/a $TMPDIR/d; ln e.ignored/a $TMPDIR/e; \
+             chmod 0 *.ignored",
+            "sleep 2; echo done",
+            false,
+        ),
+        (
+            "chmod 700 *.ignored; mv d.ignored/a f.ignored; mv e.ignored/a g.ignored; \
+             chmod 0 [de].ignored",
+            "sleep 2; echo done",
+            false,
+        ),
+        // It is closed only after it was measured during the run.
+        (
+            "mkdir f.ignored; head -c 15M /dev/zero >f.ignored/a; sleep 2; chmod 0 f.ignored",
+            "head -c 15M /dev/zero >b.ignored; sleep 20; echo done",
+            true,
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (begin, next, stopped) in cases {
+            scope.spawn(move || {
+                let world = World::new();
+                world.worker_config(
+                    "min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'",
+                );
+                for dir in ["d.ignored", "e.ignored"] {
+                    let script = format!("mkdir {dir}; head -c 15M /dev/zero >{dir}/a");
+                    assert_eq!(world.sh(&script).code, 0);
+                    eventually("it settles", || !busy(&world));
+                }
+                if begin.starts_with("chmod 700") {
+                    assert_eq!(world.sh("chmod 0 *.ignored").code, 0);
+                    eventually("it settles", || !busy(&world));
+                }
+                let result = world.sh(&format!("{begin}; {next}"));
+                let expected = if stopped { (125, "") } else { (0, "done\n") };
+                assert_eq!((result.code, &*result.stdout), expected, "{begin}");
+            });
+        }
+    });
+}
+
+#[test]
+fn what_an_update_replaces_does_not_change_what_a_run_may_add() {
+    let add = "head -c 25M /dev/zero >b.ignored; sleep 20; echo done";
+    let cases = [
+        // What a command leaves, what the next one does, and whether that is
+        // stopped. Each of the first ones goes when the copy is updated.
+        (
+            "git init -q d; head -c 15M /dev/zero >d/a; ln d/a d/b",
+            add,
+            true,
+        ),
+        (
+            "mkdir -p .git/logs; head -c 15M /dev/zero >.git/logs/a",
+            add,
+            true,
+        ),
+        (
+            "cd ../..; rm -r work; head -c 15M /dev/zero >work",
+            add,
+            true,
+        ),
+        (
+            "d=$PWD; cd ..; rm -r $d; head -c 15M /dev/zero >$d",
+            add,
+            true,
+        ),
+        // This was never in the copy.
+        (
+            "mkdir -p ~/other/objects; rm -r .git; ln -s ~/other .git; \
+             head -c 15M /dev/zero | tee ~/other/objects/a >~/other/objects/b; \
+             head -c 15M /dev/zero >d.ignored",
+            "sleep 2; echo done",
+            false,
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (leave, next, stopped) in cases {
+            scope.spawn(move || {
+                let world = World::new();
+                world.worker_config(
+                    "min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'",
+                );
+                // Together they are more than one run may add.
+                for script in ["head -c 15M /dev/zero >c.ignored", leave] {
+                    assert_eq!(world.sh(script).code, 0, "{leave}");
+                    eventually("it settles", || !busy(&world));
+                }
+                let result = world.sh(next);
+                let expected = if stopped { (125, "") } else { (0, "done\n") };
+                assert_eq!((result.code, &*result.stdout), expected, "{leave}");
+            });
+        }
+    });
+}
+
+#[test]
+fn what_is_deleted_from_an_inherited_copy_makes_no_room_for_a_run() {
+    let world = World::new();
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
+    let run = |tree: &str, script: &str| {
+        let dir = world.dir.path().join(tree);
+        let mut command = world.command_in(&dir, script);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let result = crate::world::Result::from(command.output().unwrap());
+        eventually("it settles", || !busy(&world));
+        result
+    };
+    world.git(&["worktree", "add", "-q", "--detach", "../first"]);
+    for file in ["a", "b"] {
+        let result = run("first", &format!("head -c 15M /dev/zero >{file}.ignored"));
+        assert_eq!(result.code, 0, "{}", result.stderr);
+    }
+    world.git(&["worktree", "remove", "--force", "../first"]);
+    world.git(&["worktree", "add", "-q", "--detach", "../second"]);
+    let result = run(
+        "second",
+        "ls *.ignored; head -c 25M /dev/zero >c.ignored; sleep 60; echo done",
+    );
+    assert_eq!((result.code, &*result.stdout), (125, ""));
+    assert!(
+        result.stderr.contains("one run may add 20.0 MiB"),
+        "{}",
+        result.stderr
+    );
+    // It did take the other one over.
+    assert_eq!(world.copies(), 1);
+}
+
+#[test]
+fn a_wrong_guess_of_the_space_needed_does_not_stop_a_run() {
+    let world = World::new();
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '100000TiB'");
+    // A fifth of that is reserved for a first run, more than any disk has.
+    let result = world.sh("echo fine");
+    assert_eq!(
+        (result.code, &*result.stdout),
+        (0, "fine\n"),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn what_could_not_be_measured_before_a_run_does_not_count_as_added() {
+    // Too deep for a path from the top. Directories of another user, which would
+    // do as well, need root.
+    let down = "top=$PWD; mkdir -p deep.ignored; cd deep.ignored; \
+                for i in $(seq 24); do n=$(printf %0200d $i); mkdir -p $n; cd -P $n; done";
+    let cases = [
+        ("mv a $top/a.ignored; mv b $top/b.ignored; sleep 2", false),
+        ("head -c 25M /dev/zero >$top/c.ignored; sleep 20", true),
+        (
+            "mv a $top/a.ignored; head -c 25M /dev/zero >$top/c.ignored; sleep 20",
+            true,
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (script, stopped) in cases {
+            scope.spawn(move || {
+                let world = World::new();
+                world.worker_config(
+                    "min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'",
+                );
+                for file in ["a", "b"] {
+                    let result = world.sh(&format!("{down}; head -c 15M /dev/zero >{file}"));
+                    assert_eq!(result.code, 0, "{}", result.stderr);
+                    eventually("it settles", || !busy(&world));
+                }
+                let result = world.sh(&format!("{down}; ls; {script}; echo done"));
+                let expected = if stopped {
+                    (125, "a\nb\n")
+                } else {
+                    (0, "a\nb\ndone\n")
+                };
+                assert_eq!(
+                    (result.code, &*result.stdout),
+                    expected,
+                    "{script}: {}",
+                    result.stderr
+                );
+            });
+        }
+    });
+}
+
+#[test]
+fn directories_of_other_tools_are_watched() {
+    let world = World::new();
+    world.worker_config(
+        "min_free = '1MiB'\nmin_free_memory = '1MiB'\n\
+         [shared.good]\npath = '~/good'\nmax_size = '1MiB'\nclean = ['sh', '-c', 'rm ~/good/old']\n\
+         [shared.bad]\npath = '~/bad'\nmax_size = '1MiB'\n",
+    );
+    let big = "x".repeat(2_000_000);
+    for file in ["good/old", "good/new", "bad/old"] {
+        world.write(
+            &format!("worker/{file}"),
+            if file.ends_with("new") { "x" } else { &big },
+        );
+    }
+    // Caches are often moved to another disk like this.
+    let home = world.dir.path().join("worker");
+    fs::rename(home.join("bad"), home.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", home.join("bad")).unwrap();
+    let first = world.sh("true");
+    assert!(!first.stderr.contains("allowed"), "{}", first.stderr);
+    eventually("it settles", || !busy(&world));
+    let exists = |file: &str| world.dir.path().join("worker").join(file).exists();
+    // Its own tool deleted something. entrepot itself never does.
+    assert!(!exists("good/old") && exists("good/new") && exists("bad/old"));
+    let second = world.sh("true").stderr;
+    assert!(
+        second.contains("/bad` on the worker takes 1.9 MiB") && !second.contains("/good"),
+        "{second}"
+    );
+    // Not every time.
+    assert!(!world.sh("true").stderr.contains("allowed"));
+    eventually("it settles", || !busy(&world));
+
+    // A new limit counts at once.
+    let notes = world.root().join("notes");
+    let note = |name: &str| notes.join(name).exists();
+    assert!(note("shared-bad.dir"));
+    let config = |max: &str| {
+        world.worker_config(&format!(
+            "min_free = '1MiB'\nmin_free_memory = '1MiB'\n[shared.bad]\npath = '~/bad'\nmax_size = '{max}'\n"
+        ));
+        world.sh("true");
+        eventually("it settles", || !busy(&world));
+    };
+    config("9MiB");
+    assert!(!note("shared-bad.dir"));
+    config("1MiB");
+    assert!(note("shared-bad.dir"));
+    // What isn't watched any more isn't talked about either, nor is what a
+    // process that was killed was about to write.
+    world.write("worker/.cache/entrepot/notes/disk.1.tmp", "half a");
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\n");
+    world.sh("true");
+    eventually("it settles", || !busy(&world));
+    assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0);
+    assert!(!world.root().join("shared-bad.dir").exists());
+}
+
 /// Whether a run is still tidying up.
 fn busy(world: &World) -> bool {
     let root = world.root().display().to_string();
@@ -110,8 +466,11 @@ fn copies_that_are_not_used_are_deleted() {
 }
 
 /// A real filesystem that is too small: one that the environment names, else a
-/// new one in a namespace, where the machine allows that.
+/// new one in a namespace, where the machine allows that. One test at a time
+/// can have it.
 fn small_disk(world: &mut World) -> bool {
+    static ONE: Mutex<()> = Mutex::new(());
+    world.alone = Some(ONE.lock().unwrap_or_else(|e| e.into_inner()));
     if let Some(disk) = std::env::var_os("ENTREPOT_TEST_SMALL_DISK") {
         world.elsewhere = Some(tempfile::tempdir_in(disk).unwrap());
         let config = format!(
@@ -139,12 +498,85 @@ fn small_disk(world: &mut World) -> bool {
 }
 
 #[test]
+fn a_full_disk_is_no_failure_while_the_last_run_lets_go_of_it() {
+    let mut world = World::new();
+    // One in a namespace is another one for each run.
+    if !small_disk(&mut world) || world.elsewhere.is_none() {
+        eprintln!("skipped: this needs ENTREPOT_TEST_SMALL_DISK");
+        return;
+    }
+    world.worker_config(
+        "min_free = '20MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '300MiB'\nmax_jobs = 1",
+    );
+    world.git(&["worktree", "add", "-q", "-b", "other", "../other"]);
+    // It ends while something of it still uses its copy, which can't be deleted
+    // until then.
+    let first = world.start(&format!(
+        "{}; free=$(df -Pk . | awk 'END {{ print $4 }}'); \
+         head -c $((free - 12000))K /dev/zero >big.ignored; setsid sleep 1 & sleep 0.2",
+        world.gate()
+    ));
+    eventually("it runs", || world.copies() == 1);
+    let mut command = world.command_in(&world.dir.path().join("other"), "echo fine");
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut second = command.spawn().unwrap();
+    let _err = read_until(&mut second, "waiting for a free slot");
+    world.open_gate();
+    let first = finish(first);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    let second = second.wait_with_output().unwrap();
+    assert_eq!(
+        (second.status.code(), &*second.stdout),
+        (Some(0), &b"fine\n"[..])
+    );
+    eventually("it settles", || !busy(&world));
+}
+
+#[test]
+fn what_running_commands_write_is_not_taken_for_something_unknown() {
+    let world = World::new();
+    world.git(&["worktree", "add", "-q", "-b", "other", "../other"]);
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_jobs = 2");
+    let first = world.start(&world.gate());
+    eventually("it runs", || world.copies() == 1);
+    let mut other = world.command_in(&world.dir.path().join("other"), "true");
+    assert!(other.status().unwrap().success());
+    eventually("the second has tidied up", || servers(&world).len() == 1);
+    // Its files are still growing, so nobody can say what belongs to it.
+    let sample = world.root().join("disk");
+    assert!(!sample.exists());
+    world.open_gate();
+    assert_eq!(finish(first).code, 0);
+    eventually("the first has tidied up", || servers(&world).is_empty());
+    assert!(sample.exists());
+
+    // The same goes for a run that only receives its files yet. This one can't
+    // go on because somebody tidies its project.
+    fs::remove_file(&sample).unwrap();
+    let projects = fs::read_dir(world.root().join("projects")).unwrap();
+    let project = projects.flatten().next().unwrap().file_name();
+    let lock = fs::File::open(world.root().join("locks").join(project)).unwrap();
+    lock.lock().unwrap();
+    let mut first = world.start("true");
+    let _err = read_until(&mut first, "are tidied");
+    world.git(&["clone", "-q", ".", "../another"]);
+    let mut other = world.command_in(&world.dir.path().join("another"), "true");
+    assert!(other.status().unwrap().success());
+    eventually("the second has tidied up", || servers(&world).len() == 1);
+    assert!(!sample.exists());
+    drop(lock);
+    assert!(first.wait().unwrap().success());
+    eventually("the first has tidied up", || servers(&world).is_empty());
+    assert!(sample.exists());
+}
+
+#[test]
 fn a_disk_that_fills_up_is_not_taken_for_a_failing_command() {
     let mut world = World::new();
     if !small_disk(&mut world) {
         return;
     }
-    world.worker_config("min_free = '20MiB'\nmin_free_memory = '1MiB'");
+    world.worker_config("min_free = '20MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '190MiB'");
     // It fails by itself with "no space left on device".
     let result = world.sh("cat /dev/zero >big.ignored; exit 1");
     assert_eq!(result.code, 125, "{}", result.stderr);
@@ -321,4 +753,59 @@ fn something_that_cannot_be_deleted_does_not_stop_the_tidying() {
     world.sh("true");
     eventually("the old build is deleted", || !old.exists());
     std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_tool_that_hangs_does_not_stop_the_tidying_for_good() {
+    let world = World::new();
+    let sleep = format!("60.98{}", std::process::id());
+    world.worker_config(&format!(
+        "min_free = '1MiB'\nmin_free_memory = '1MiB'\n\
+         [shared.big]\npath = '~/big'\nmax_size = '1KiB'\nclean = ['sh', '-c', 'echo $$ $(ps -o sid= -p $$) >~/session; sleep {sleep} & sleep {sleep}']\n",
+    ));
+    world.write("worker/big/file", &"x".repeat(100_000));
+    world.sh("true");
+    eventually("it starts", || !world.alive(&sleep).is_empty());
+    eventually("it ends", || world.alive(&sleep).is_empty());
+    // All of its session is ended, so it must have one of its own.
+    let session = fs::read_to_string(world.dir.path().join("worker/session")).unwrap();
+    let (own, session) = session.trim().split_once(' ').unwrap();
+    assert_eq!(own, session);
+    eventually("the tidying is done", || !busy(&world));
+}
+
+#[test]
+fn what_a_tool_leaves_in_the_background_is_ended() {
+    let world = World::new();
+    let sleep = format!("60.96{}", std::process::id());
+    world.worker_config(&format!(
+        "min_free = '1MiB'\nmin_free_memory = '1MiB'\n\
+         [shared.big]\npath = '~/big'\nmax_size = '1KiB'\n\
+         clean = ['sh', '-c', 'sleep {sleep} & echo >~/cleaned']\n",
+    ));
+    world.write("worker/big/file", &"x".repeat(100_000));
+    world.sh("true");
+    let cleaned = world.dir.path().join("worker/cleaned");
+    eventually("it was cleaned", || cleaned.exists() && !busy(&world));
+    eventually("it ends", || world.alive(&sleep).is_empty());
+}
+
+#[test]
+fn a_tool_that_hangs_is_ended_even_when_the_worker_was_killed() {
+    let world = World::new();
+    let sleep = format!("60.97{}", std::process::id());
+    world.worker_config(&format!(
+        "min_free = '1MiB'\nmin_free_memory = '1MiB'\n\
+         [shared.big]\npath = '~/big'\nmax_size = '1KiB'\nclean = ['sleep', '{sleep}']\n",
+    ));
+    world.write("worker/big/file", &"x".repeat(100_000));
+    world.sh("true");
+    eventually("it starts", || !world.alive(&sleep).is_empty());
+    for server in servers(&world) {
+        crate::world::signal(server as u32, libc::SIGKILL);
+    }
+    eventually("the worker ends", || servers(&world).is_empty());
+    assert!(!world.alive(&sleep).is_empty());
+    assert_eq!(world.sh("true").code, 0);
+    eventually("it ends", || world.alive(&sleep).is_empty());
 }

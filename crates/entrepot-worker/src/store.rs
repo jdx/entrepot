@@ -5,11 +5,22 @@
 //! locks/                never deleted, so that a lock always means the same thing
 //! queue/                one ticket for each run that waits or runs
 //! trash/                what is being deleted
+//! notes/  told          what to tell whoever runs a command next, and when it was
+//! disk                  how full the disk was lately
+//! deleted*              there are deleted copies that other tools don't know of
+//! shared-<name>.dir     the size of a directory that belongs to another tool, and
+//!                       its settings then
 //! projects/<project>/
 //!     git/              Git objects, shared by the project's copies
 //!     blobs/            file contents that were sent
+//!     growth            how much disk space its runs add
 //!     <n>/              a copy: its worktree and what is known about it
 //! ```
+//!
+//! This layout is also the record of what there is: everything is made at a
+//! place that says what it is and which run or worktree it is for. The only
+//! thing outside is a run's temporary directory, whose name follows from the
+//! run's ticket, and the ticket is there first.
 //!
 //! A run holds a shared lock on its project and an exclusive one on its copy.
 //! Deleting takes an exclusive lock, and skips what is in use.
@@ -28,7 +39,7 @@ use std::time::{Duration, SystemTime};
 
 /// Released when dropped, or when the process ends in any way.
 #[derive(Debug)]
-pub struct Lock(#[allow(dead_code)] File);
+pub struct Lock(File);
 
 fn open_lock(path: &Path) -> io::Result<File> {
     File::options()
@@ -74,7 +85,7 @@ pub struct Store {
 
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
-        for dir in ["bin", "locks", "queue", "trash", "projects"] {
+        for dir in ["bin", "locks", "notes", "queue", "trash", "projects"] {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -88,6 +99,68 @@ impl Store {
 
     pub fn lock_path(&self, name: &str) -> PathBuf {
         self.root.join("locks").join(name)
+    }
+
+    /// Hold this for as long as a run may write anything.
+    pub fn mark_run(&self) -> io::Result<Lock> {
+        let file = open_lock(&self.lock_path("runs"))?;
+        file.lock_shared()?;
+        // Setting a time needs no space on a full disk.
+        file.set_modified(SystemTime::now())?;
+        Ok(Lock(file))
+    }
+
+    /// None while there is a run, else when the last one started. If that is the
+    /// same later on, there was none in between.
+    pub fn last_run(&self) -> io::Result<Option<SystemTime>> {
+        match Lock::try_exclusive(&self.lock_path("runs"))? {
+            Some(Lock(file)) => Ok(Some(file.metadata()?.modified()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Something to tell whoever runs a command next, or none any more.
+    pub fn set_note(&self, name: &str, text: Option<&str>) -> Result<()> {
+        let file = self.root.join("notes").join(name);
+        match text {
+            Some(text) => write_atomic(&file, text.as_bytes())?,
+            None if file.exists() => fs::remove_file(file)?,
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// What there is to tell, at most once an hour.
+    pub fn notes(&self) -> Vec<String> {
+        // Runs that start together must not all find that nobody was told.
+        let Ok(_lock) = Lock::exclusive(&self.lock_path("notes")) else {
+            return vec![];
+        };
+        let told = self.root.join("told");
+        let notes: Vec<_> = names(&self.root.join("notes"))
+            .iter()
+            // One that is still being written, or never was finished.
+            .filter(|name| !name.ends_with(".tmp"))
+            .filter_map(|name| fs::read_to_string(self.root.join("notes").join(name)).ok())
+            .collect();
+        let recently = modified(&told)
+            .is_some_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(3600));
+        if notes.is_empty() || recently {
+            return vec![];
+        }
+        let _ = fs::write(told, "");
+        notes
+    }
+
+    /// Exists when copies were deleted and other tools haven't been told yet.
+    pub fn deleted_marker(&self) -> PathBuf {
+        self.root.join("deleted")
+    }
+
+    /// The same, while they are being told. Copies deleted meanwhile make a new
+    /// marker, and this one stays if telling them fails.
+    pub fn telling_marker(&self) -> PathBuf {
+        self.root.join("deleted.telling")
     }
 
     pub fn projects(&self) -> Vec<ProjectDir> {
@@ -160,13 +233,17 @@ impl Store {
         }
     }
 
-    /// Delete idle copies, the least useful first, until enough space is free.
+    /// Delete what is cheapest to replace until enough space is free: files that
+    /// were sent, then idle copies, the least useful first.
     /// Returns whether it is.
     pub fn make_room(&self, wanted: u64) -> Result<bool> {
         if !disk::Space::of(&self.root)?.below(wanted) {
             return Ok(true);
         }
         self.empty_trash();
+        for project in self.projects() {
+            let _ = project.delete_sent(Duration::ZERO);
+        }
         for copy in by_usefulness(self.copies()) {
             if !disk::Space::of(&self.root)?.below(wanted) {
                 return Ok(true);
@@ -230,6 +307,31 @@ impl ProjectDir {
             return Ok(false);
         }
         self.store.discard(&self.dir)?;
+        Ok(true)
+    }
+
+    /// Held by a run from when it says which files it lacks until its copy has
+    /// them, which is much shorter than the run.
+    pub fn sent_lock_path(&self) -> PathBuf {
+        self.store.lock_path(&format!("{}.sent", self.id))
+    }
+
+    /// Delete files that were sent longer ago than this, unless a run is about to
+    /// use them. The copies have what they need, and what another one lacks is
+    /// sent again.
+    pub fn delete_sent(&self, age: Duration) -> Result<bool> {
+        let Some(_unused) = Lock::try_exclusive(&self.sent_lock_path())? else {
+            return Ok(false);
+        };
+        for name in names(&self.blobs()) {
+            let file = self.blobs().join(&name);
+            let sent = modified(&file).and_then(|t| t.elapsed().ok());
+            // One that isn't complete belongs to a process that was killed.
+            if name.ends_with(".tmp") || sent.unwrap_or_default() >= age {
+                // One that can't be deleted must not keep the others.
+                let _ = fs::remove_file(file);
+            }
+        }
         Ok(true)
     }
 
@@ -500,6 +602,8 @@ impl Copy {
         let Some(_lock) = self.try_lock()? else {
             return Ok(false);
         };
+        // Other tools may have made a note of it.
+        let _ = fs::write(self.store.deleted_marker(), "");
         self.store
             .discard(&self.dir)
             .wrap_err_with(|| format!("could not delete {}", self.dir.display()))?;
@@ -737,5 +841,67 @@ mod tests {
         assert!(!project.store.make_room(u64::MAX).unwrap());
         assert!(a.copy.dir.exists());
         assert_eq!(project.copies().len(), 1);
+    }
+
+    #[test]
+    fn a_note_that_is_being_written_is_not_told() {
+        let (_dir, project) = project();
+        let store = &project.store;
+        let half = store.root.join("notes/disk.123.tmp");
+        fs::write(&half, "").unwrap();
+        assert!(store.notes().is_empty());
+        // Nobody was told, so the whole note is told at once.
+        store.set_note("disk", Some("full")).unwrap();
+        assert_eq!(store.notes(), ["full"]);
+    }
+
+    #[test]
+    fn a_note_is_told_once_to_runs_that_start_together() {
+        let (_dir, project) = project();
+        let store = &project.store;
+        store.set_note("disk", Some("full")).unwrap();
+        for _ in 0..50 {
+            let _ = fs::remove_file(store.root.join("told"));
+            let together = std::sync::Barrier::new(8);
+            let told: usize = std::thread::scope(|scope| {
+                let one = || {
+                    together.wait();
+                    store.notes().len()
+                };
+                let runs = [(); 8].map(|()| scope.spawn(one));
+                runs.map(|run| run.join().unwrap()).iter().sum()
+            });
+            assert_eq!(told, 1);
+        }
+    }
+
+    #[test]
+    fn a_run_that_came_and_went_is_noticed() {
+        let (_dir, project) = project();
+        let store = &project.store;
+        let before = store.last_run().unwrap();
+        assert!(before.is_some());
+        assert_eq!(store.last_run().unwrap(), before);
+        let runs = [(); 2].map(|()| store.mark_run().unwrap());
+        assert_eq!(store.last_run().unwrap(), None);
+        drop(runs);
+        let after = store.last_run().unwrap();
+        assert!(after.is_some() && after != before);
+    }
+
+    #[test]
+    fn what_cannot_be_deleted_does_not_keep_the_rest() {
+        let (_dir, project) = project();
+        let copy = project.copy(1);
+        fs::create_dir_all(&copy.dir).unwrap();
+        for name in ["a", "b", "c"] {
+            // `remove_file` can't delete a directory.
+            fs::create_dir_all(project.blobs().join(name)).unwrap();
+            fs::write(project.blobs().join(format!("{name}-sent")), "x").unwrap();
+        }
+        assert!(!project.store.make_room(u64::MAX).unwrap());
+        assert!(!copy.dir.exists());
+        let left = names(&project.blobs());
+        assert!(!left.iter().any(|name| name.ends_with("sent")), "{left:?}");
     }
 }

@@ -175,6 +175,40 @@ fn a_worker_process_that_dies_is_reported_and_cleaned_up_after() {
 }
 
 #[test]
+fn what_is_stopped_is_killed_even_when_it_cannot_be_recognized_any_more() {
+    let world = World::new();
+    let word = unique();
+    // It has the marker of its run only half of the time, and belongs to nobody
+    // once the worker's process is gone.
+    world.write(
+        "repo/flip",
+        "n=$(($2 + 1)); [ $n -lt 20000 ] || exit\n\
+         if [ -n \"$ENTREPOT_JOB\" ]; then exec env -i J=$ENTREPOT_JOB PATH=$PATH sh flip $1 $n\n\
+         else exec env ENTREPOT_JOB=$J sh flip $1 $n; fi\n",
+    );
+    let child = world.start_ready(&format!(
+        "for i in $(seq 8); do (setsid sh flip {word} 0 &) done; echo ready; exec sleep 60"
+    ));
+    eventually("they run", || world.alive(&word).len() >= 8);
+    signal(server(&world), libc::SIGKILL);
+    assert_eq!(finish(child).code, 125);
+    assert_eq!(world.sh("echo fine").stdout, "fine\n");
+    let left = world.alive(&word);
+    let state = |pid: &i32| {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        stat.rsplit(") ")
+            .next()
+            .and_then(|rest| rest.chars().next())
+    };
+    let stopped = left.iter().filter(|pid| state(pid) == Some('T')).count();
+    // Those that it never saw with a marker can't be found.
+    for pid in left {
+        signal(pid as u32, libc::SIGKILL);
+    }
+    assert_eq!(stopped, 0);
+}
+
+#[test]
 fn two_runs_in_one_worktree_each_see_their_own_snapshot() {
     let world = World::new();
     let first = world.start_ready(&format!("echo ready; {}; cat file", world.gate()));
@@ -349,6 +383,26 @@ fn a_repository_reached_through_a_link_keeps_its_copy() {
     }
     assert_eq!(world.sh("ls").stdout, "file\nx.ignored\n");
     assert_eq!(world.copies(), 1);
+}
+
+#[test]
+fn nothing_goes_on_because_something_else_was_killed_first() {
+    let world = World::new();
+    let sleep = unique();
+    // Each shell would go on as soon as its `sleep` is gone.
+    let child = world.start_ready(&format!(
+        "trap '' INT TERM; for i in $(seq 40); do (sleep {sleep}; echo $i >>$HOME/late) & done; \
+         echo ready; wait"
+    ));
+    eventually("all of them wait", || world.alive(&sleep).len() >= 80);
+    for _ in 0..2 {
+        signal(child.id(), libc::SIGINT);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(finish(child).code >= 128);
+    eventually("they end", || world.alive(&sleep).is_empty());
+    let late = fs::read_to_string(world.dir.path().join("worker/late"));
+    assert_eq!(late.unwrap_or_default(), "");
 }
 
 #[test]

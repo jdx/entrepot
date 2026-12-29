@@ -27,6 +27,8 @@ enum Commands {
     Usage(Usage),
     #[usage(hide)]
     Worker(Worker),
+    #[usage(hide)]
+    Launch(Launch),
 }
 
 /// Run a command on the worker against a snapshot of this worktree
@@ -100,6 +102,13 @@ struct Worker {
     root: PathBuf,
 }
 
+/// Start a command on the worker, after tools were set up for it
+#[derive(Debug, Args)]
+struct Launch {
+    #[usage(double_dash = "required", required)]
+    command: Vec<OsString>,
+}
+
 fn main() -> ExitCode {
     let failed = |error: &str| {
         say(&format!("entrepot: error: {error}"));
@@ -169,5 +178,6 @@ fn dispatch(command: Commands) -> Result<i32> {
             entrepot_worker::serve(&worker.root)?;
             Ok(0)
         }
+        Commands::Launch(launch) => Ok(entrepot_worker::launch(&launch.command)),
     }
 }

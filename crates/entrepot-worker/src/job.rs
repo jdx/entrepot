@@ -3,11 +3,11 @@
 use crate::link::{Link, Stop};
 use entrepot_core::protocol::{CHUNK, Exit, Stream};
 use entrepot_snapshot::remove_all;
-use eyre::{Context as _, Result};
+use eyre::Result;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// In the environment of everything a run starts, to find it again.
-const MARKER: &str = "ENTREPOT_JOB";
+pub const MARKER: &str = "ENTREPOT_JOB";
 /// How long a command gets to clean up after it was asked to stop.
 const GRACE: Duration = Duration::from_secs(5);
 /// How long to go on reading output that background processes hold open.
@@ -40,6 +40,32 @@ pub enum Outcome {
     NotStarted(Exit, String),
     /// `guard` stopped it.
     Guard(String),
+}
+
+/// Become `argv`. A launcher such as `mise exec` starts this instead of the
+/// command itself, so that a missing program gives the same exit code with and
+/// without the launcher. Returns the exit code if that fails.
+pub fn launch(argv: &[OsString]) -> i32 {
+    let error = Command::new(&argv[0]).args(&argv[1..]).exec();
+    // If nobody reads the message, the exit code has to say it alone.
+    // SAFETY: no handler is involved, and the program that would have needed the
+    // default didn't start.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    let _ = writeln!(io::stderr(), "entrepot: {}", not_started(&argv[0], &error));
+    cannot_start(&error).unwrap_or(126)
+}
+
+fn not_started(program: &OsString, error: &io::Error) -> String {
+    format!("could not start `{}`: {error}", program.to_string_lossy())
+}
+
+/// The exit code that a shell gives for this.
+fn cannot_start(error: &io::Error) -> Option<i32> {
+    match error.kind() {
+        io::ErrorKind::NotFound => Some(127),
+        io::ErrorKind::PermissionDenied => Some(126),
+        _ => None,
+    }
 }
 
 /// A directory for the command's temporary files. It has a short path because
@@ -135,14 +161,11 @@ impl Job<'_> {
         let mut child = match self.command().spawn() {
             Ok(child) => child,
             Err(e) => {
-                let program = self.argv[0].to_string_lossy();
-                let code = match e.kind() {
-                    io::ErrorKind::NotFound => 127,
-                    io::ErrorKind::PermissionDenied => 126,
-                    _ => return Err(e).wrap_err_with(|| format!("could not start `{program}`")),
+                let message = not_started(&self.argv[0], &e);
+                return match cannot_start(&e) {
+                    Some(code) => Ok(Outcome::NotStarted(Exit::Code(code), message)),
+                    None => Err(eyre::eyre!(message)),
                 };
-                let message = format!("could not start `{program}`: {e}");
-                return Ok(Outcome::NotStarted(Exit::Code(code), message));
             }
         };
         let pid = child.id() as libc::pid_t;
@@ -320,15 +343,21 @@ pub fn processes(id: &str) -> Vec<libc::pid_t> {
     let mut sessions = HashMap::new();
     let mut found = HashSet::new();
     let entries = fs::read_dir("/proc").into_iter().flatten().flatten();
-    for pid in entries.filter_map(|e| e.file_name().to_str()?.parse().ok()) {
-        let Some((state, parent, session)) = stat(pid) else {
+    let mut pids: Vec<libc::pid_t> = entries
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect();
+    // The newest first. They may end, and start others, before all have been
+    // looked at.
+    pids.sort_unstable_by(|a, b| b.cmp(a));
+    for pid in pids {
+        let Some(stat) = stat(pid) else {
             continue;
         };
-        if state == 'Z' || pid == own {
+        if stat.dead() || pid == own {
             continue;
         }
-        parents.insert(pid, parent);
-        sessions.insert(pid, session);
+        parents.insert(pid, stat.parent);
+        sessions.insert(pid, stat.session);
         let environ = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
         if environ.split(|b| *b == 0).any(|v| v == marker.as_bytes()) {
             found.insert(pid);
@@ -356,29 +385,91 @@ pub fn processes(id: &str) -> Vec<libc::pid_t> {
     }
 }
 
-/// State, parent and session from `/proc/<pid>/stat`.
-fn stat(pid: libc::pid_t) -> Option<(char, libc::pid_t, libc::pid_t)> {
+/// From `/proc/<pid>/stat`.
+struct ProcessStat {
+    state: char,
+    parent: libc::pid_t,
+    session: libc::pid_t,
+    /// With the number, this tells a process from a later one that has the same
+    /// number.
+    started: u64,
+}
+
+impl ProcessStat {
+    /// Whether it runs none of its own code any more, after a `SIGSTOP`.
+    fn halted(&self) -> bool {
+        // `D` waits in the kernel, and stops before it gets back out of it.
+        matches!(self.state, 'T' | 't' | 'D') || self.dead()
+    }
+
+    fn dead(&self) -> bool {
+        matches!(self.state, 'Z' | 'X')
+    }
+}
+
+fn stat(pid: libc::pid_t) -> Option<ProcessStat> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The name before it is in parentheses and can contain anything.
     let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    let parent = fields.next()?.parse().ok()?;
-    let session = fields.nth(1)?.parse().ok()?;
-    Some((state, parent, session))
+    Some(ProcessStat {
+        state: fields.next()?.chars().next()?,
+        parent: fields.next()?.parse().ok()?,
+        session: fields.nth(1)?.parse().ok()?,
+        started: fields.nth(15)?.parse().ok()?,
+    })
 }
 
 /// Kill all of a run's processes, including any they start meanwhile. Gives up
 /// on one that the kernel can't end, such as one waiting for a broken disk.
 pub fn kill_all(id: &str) {
+    // SAFETY: no memory is involved.
+    let send = |pid, signal| unsafe { libc::kill(pid, signal) };
     let start = Instant::now();
+    // Those that were told to stop, with their start. One of them can have
+    // started another program since it was found, so that nothing tells any more
+    // that it belongs to the run.
+    let mut told = HashMap::new();
+    let (mut any, mut empty) = (false, 0);
     while start.elapsed() < Duration::from_secs(5) {
-        let processes = processes(id);
-        if processes.is_empty() {
-            return;
+        // Stop all of them first. Else a shell whose program is killed before it
+        // would go on with the next line of its script.
+        let mut running = false;
+        let found = processes(id);
+        for &pid in &found {
+            if let Some(stat) = stat(pid)
+                && told.insert(pid, stat.started) != Some(stat.started)
+            {
+                send(pid, libc::SIGSTOP);
+                running = true;
+            }
         }
-        for pid in processes {
-            // SAFETY: no memory is involved.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+        told.retain(|pid, started| {
+            let now = stat(*pid).filter(|now| now.started == *started && !now.dead());
+            running |= now.as_ref().is_some_and(|now| !now.halted());
+            now.is_some()
+        });
+        if told.is_empty() && found.is_empty() {
+            // One look can miss a process that is just starting another program,
+            // or that ended after it had started the next one. So where there
+            // were some, it takes several.
+            empty += 1;
+            if !any || empty == 4 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        (any, empty) = (true, 0);
+        if running && start.elapsed() < Duration::from_secs(1) {
+            // It takes a moment, and they may have started others before that.
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        for (pid, started) in &told {
+            // Its number may have gone to another process meanwhile.
+            if stat(*pid).is_some_and(|now| now.started == *started) {
+                send(*pid, libc::SIGKILL);
+            }
         }
         std::thread::sleep(Duration::from_millis(10));
     }
