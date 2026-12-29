@@ -141,21 +141,27 @@ fn an_interrupt_that_also_closes_the_connection_is_still_an_interrupt() {
     eventually("it ends", || world.alive(&sleep).is_empty());
 }
 
-#[test]
-fn an_interrupt_counts_although_slow_output_hides_that_the_connection_closed() {
-    let world = World::new();
+/// Start a command that writes without end, and wait until every buffer on the
+/// way is full and nothing more fits.
+fn start_blocked(world: &World, before: &str) -> std::process::Child {
     let count = world.dir.path().join("count");
-    let mut child = world.start_ready(&format!(
-        "echo ready; while head -c 65536 /dev/zero; do echo >>'{}'; done",
+    let child = world.start_ready(&format!(
+        "{before}echo ready; while head -c 65536 /dev/zero; do echo >>'{}'; done",
         count.display()
     ));
-    // Until every buffer on the way is full, and nothing more fits.
     let written = || std::fs::metadata(&count).map_or(0, |file| file.len());
     eventually("the output is blocked", || {
         let before = written();
         std::thread::sleep(Duration::from_millis(500));
         before > 0 && written() == before
     });
+    child
+}
+
+#[test]
+fn an_interrupt_counts_although_slow_output_hides_that_the_connection_closed() {
+    let world = World::new();
+    let mut child = start_blocked(&world, "");
     signal(server(&world), libc::SIGKILL);
     signal(child.id(), libc::SIGTERM);
     std::thread::sleep(Duration::from_secs(2));
@@ -168,9 +174,7 @@ fn an_interrupt_counts_although_slow_output_hides_that_the_connection_closed() {
 #[test]
 fn slow_output_does_not_make_an_old_interrupt_recent() {
     let world = World::new();
-    let mut child =
-        world.start_ready("trap '' INT; echo ready; while head -c 65536 /dev/zero; do :; done");
-    std::thread::sleep(Duration::from_secs(1));
+    let mut child = start_blocked(&world, "trap '' INT; ");
     signal(child.id(), libc::SIGINT);
     std::thread::sleep(Duration::from_millis(1500));
     signal(server(&world), libc::SIGKILL);
