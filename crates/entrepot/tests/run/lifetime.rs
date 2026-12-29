@@ -151,11 +151,29 @@ fn start_blocked(world: &World, before: &str) -> std::process::Child {
     ));
     let written = || std::fs::metadata(&count).map_or(0, |file| file.len());
     eventually("the output is blocked", || {
+        // A command that only got no CPU for a while has not filled the pipe.
         let before = written();
         std::thread::sleep(Duration::from_millis(500));
-        before > 0 && written() == before
+        is_full(child.stdout.as_ref().unwrap()) && written() == before
     });
     child
+}
+
+/// Whether nothing more fits into the pipe that this is the reading end of.
+fn is_full(pipe: &std::process::ChildStdout) -> bool {
+    // Only a writing end can tell, and this opens another one.
+    let writer = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", pipe.as_raw_fd()))
+        .unwrap();
+    let mut poll = libc::pollfd {
+        fd: writer.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one valid entry, and `writer` is still open.
+    unsafe { libc::poll(&mut poll, 1, 0) == 0 }
 }
 
 #[test]
