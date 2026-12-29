@@ -3,7 +3,7 @@
 
 use entrepot_core::Kind;
 use entrepot_snapshot::apply::{self, Source};
-use entrepot_snapshot::{Applied, CopyDir, Objects, Options, Snapshot, take};
+use entrepot_snapshot::{Applied, CopyDir, Objects, Options, Snapshot, remove_all, take};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _, symlink};
@@ -15,6 +15,7 @@ use tempfile::TempDir;
 struct World {
     dir: TempDir,
     include: Vec<PathBuf>,
+    name: String,
 }
 
 /// Git without what a Git hook that runs these tests has set. It would point
@@ -60,6 +61,7 @@ impl World {
         let world = Self {
             dir: tempfile::tempdir().unwrap(),
             include: vec![],
+            name: "repo".into(),
         };
         fs::create_dir(world.repo()).unwrap();
         git(&world.repo(), &["init", "-q", "-b", "main"]);
@@ -77,7 +79,7 @@ impl World {
     fn copy(&self) -> CopyDir {
         CopyDir {
             dir: self.dir.path().join("worker/1"),
-            name: "repo".into(),
+            name: self.name.clone(),
         }
     }
 
@@ -1371,24 +1373,48 @@ fn a_socket_that_appears_during_the_snapshot_is_named() {
 }
 
 #[test]
+fn a_project_may_be_called_like_a_file_of_the_copy() {
+    let mut world = World::new();
+    for name in ["state", "incoming", "scan.git", "work"] {
+        world.name = name.into();
+        world.write("a", name);
+        world.sync();
+        world.write("a", "changed");
+        // Not everything again, so what was recorded is still there.
+        assert_eq!(world.sync().written, 1, "{name}");
+        remove_all(&world.copy().dir).unwrap();
+    }
+}
+
+#[test]
 fn first_runs_at_once_find_complete_git_storage() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let world = World::new();
     let state = world.take().git;
     for round in 0..15 {
         let dir = world.dir.path().join(format!("storage-{round}"));
+        let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    Objects::open(&dir, &state).unwrap();
-                    let out = git_in(&dir)
-                        .arg("--git-dir")
-                        .arg(&dir)
-                        .args(["cat-file", "--batch-all-objects", "--batch-check"])
-                        .output()
-                        .unwrap();
-                    assert!(out.status.success(), "{out:?}");
-                });
+            // Another run that looks all the time.
+            let looking = scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    if dir.join("HEAD").exists() {
+                        return dir.join("objects/pack").exists() && dir.join("config").exists();
+                    }
+                }
+                true
+            });
+            let runs: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| Objects::open(&dir, &state).unwrap()))
+                .collect();
+            for run in runs {
+                run.join().unwrap();
             }
+            done.store(true, Ordering::Relaxed);
+            assert!(
+                looking.join().unwrap(),
+                "it was used before it was complete"
+            );
         });
     }
     let names = fs::read_dir(world.dir.path()).unwrap().flatten();

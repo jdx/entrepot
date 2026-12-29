@@ -1,8 +1,10 @@
+use entrepot_core::protocol::SILENCE;
 use std::fs;
+use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStderr, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -11,6 +13,10 @@ pub struct World {
     pub dir: TempDir,
     /// Put in front of what runs on the worker.
     pub wrapper: String,
+    /// For sockets, whose paths have to be short wherever `dir` is.
+    pub runtime: TempDir,
+    /// entrepot's directory on the worker, if it isn't in `dir`.
+    pub elsewhere: Option<TempDir>,
 }
 
 pub struct Result {
@@ -34,6 +40,8 @@ impl World {
         let world = Self {
             dir: tempfile::tempdir().unwrap(),
             wrapper: String::new(),
+            runtime: tempfile::tempdir_in("/tmp").unwrap(),
+            elsewhere: None,
         };
         let path = |name: &str| world.dir.path().join(name);
         for dir in ["bin", "home", "worker", "repo"] {
@@ -57,7 +65,10 @@ impl World {
 
     /// entrepot's directory on the worker.
     pub fn root(&self) -> PathBuf {
-        self.dir.path().join("worker/.cache/entrepot")
+        match &self.elsewhere {
+            Some(dir) => dir.path().to_owned(),
+            None => self.dir.path().join("worker/.cache/entrepot"),
+        }
     }
 
     pub fn write(&self, path: &str, content: &str) {
@@ -110,6 +121,7 @@ impl World {
             .env_clear()
             .env("HOME", self.dir.path().join("home"))
             .env("PATH", format!("{}:{path}", bin.display()))
+            .env("XDG_RUNTIME_DIR", self.runtime.path())
             .env("WRAPPER", &self.wrapper)
             .env("WORKER_HOME", self.dir.path().join("worker"))
             .env(
@@ -143,6 +155,29 @@ impl World {
             .unwrap()
     }
 
+    /// Start a command that says when it is ready.
+    pub fn start_ready(&self, script: &str) -> Child {
+        let mut child = self.start(script);
+        let mut line = String::new();
+        // Left open: closing it would tell the command to stop.
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        out.read_line(&mut line).unwrap();
+        assert_eq!(line, "ready\n");
+        child.stdout = Some(out.into_inner());
+        child
+    }
+
+    /// Part of a script that waits until [`World::open_gate`].
+    pub fn gate(&self) -> String {
+        let gate = self.dir.path().join("gate");
+        let _ = fs::remove_file(&gate);
+        format!("while [ ! -e '{}' ]; do sleep 0.02; done", gate.display())
+    }
+
+    pub fn open_gate(&self) {
+        self.write("gate", "");
+    }
+
     /// Paths that match in the copies on the worker.
     pub fn in_copies(&self, name: &str) -> Vec<PathBuf> {
         let projects = fs::read_dir(self.root().join("projects")).into_iter();
@@ -150,7 +185,7 @@ impl World {
             .flatten()
             .flatten()
             .flat_map(|project| fs::read_dir(project.path()).unwrap())
-            .map(|copy| copy.unwrap().path().join("repo").join(name))
+            .map(|copy| copy.unwrap().path().join("work/repo").join(name))
             .filter(|path| path.exists())
             .collect()
     }
@@ -191,12 +226,28 @@ pub fn signal_group(pid: u32, signal: i32) {
     assert_eq!(unsafe { libc::kill(-(pid as i32), signal) }, 0);
 }
 
-/// Wait for something that has to happen soon.
+/// Read what a run says until a line contains `text`. Returns the lines so far
+/// and what is still to come.
+#[track_caller]
+pub fn read_until(child: &mut Child, text: &str) -> (String, BufReader<ChildStderr>) {
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut lines = String::new();
+    while !lines.contains(text) {
+        assert_ne!(err.read_line(&mut lines).unwrap(), 0, "{lines}");
+    }
+    (lines, err)
+}
+
+/// Wait for something that has to happen soon, at most a while after a silent
+/// connection counts as lost.
 #[track_caller]
 pub fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
-        assert!(start.elapsed() < Duration::from_secs(25), "never: {what}");
+        assert!(
+            start.elapsed() < SILENCE + Duration::from_secs(15),
+            "never: {what}"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }

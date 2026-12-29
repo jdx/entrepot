@@ -2,7 +2,6 @@
 
 use crate::world::{World, eventually};
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -38,16 +37,17 @@ fn copies_beyond_the_limit_are_deleted_oldest_first() {
         assert!(command.output().unwrap().status.success());
     };
     run("first");
+    let first = world.in_copies(".");
     run("second");
     eventually("it settles", || !busy(&world));
-    assert_eq!(world.copies(), 2);
-    let first = world.in_copies("big.ignored");
+    let second = world.in_copies(".");
+    assert_eq!((first.len(), second.len()), (1, 2));
     run("third");
     eventually("the oldest is deleted", || {
         !busy(&world) && world.copies() == 2
     });
-    let gone = first.iter().filter(|path| !path.exists()).count();
-    assert_eq!(gone, 1);
+    let gone: Vec<_> = second.iter().filter(|path| !path.exists()).collect();
+    assert_eq!(gone, [&first[0]]);
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn copies_that_are_not_used_are_deleted() {
     world.sh("true");
     world.git(&["worktree", "add", "-q", "-b", "other", "../other"]);
     eventually("it settles", || !busy(&world));
-    let used = world.in_copies("../used").pop().unwrap();
+    let used = world.in_copies("../../used").pop().unwrap();
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(73 * 3600);
     let file = std::fs::File::options().write(true).open(&used).unwrap();
     file.set_modified(old).unwrap();
@@ -112,16 +112,17 @@ fn copies_that_are_not_used_are_deleted() {
 /// A real filesystem that is too small: one that the environment names, else a
 /// new one in a namespace, where the machine allows that.
 fn small_disk(world: &mut World) -> bool {
-    let root = world.root();
-    std::fs::create_dir_all(&root).unwrap();
     if let Some(disk) = std::env::var_os("ENTREPOT_TEST_SMALL_DISK") {
+        world.elsewhere = Some(tempfile::tempdir_in(disk).unwrap());
         let config = format!(
             "worker = 'oak'\n[workers.oak]\nroot = '{}'\n",
-            Path::new(&disk).display()
+            world.root().display()
         );
         world.write("home/.config/entrepot/config.toml", &config);
         return true;
     }
+    let root = world.root();
+    std::fs::create_dir_all(&root).unwrap();
     let size = 200 * 1024 * 1024;
     world.wrapper = format!(
         "bwrap --dev-bind / / --size {size} --tmpfs {}",
@@ -148,6 +149,10 @@ fn a_disk_that_fills_up_is_not_taken_for_a_failing_command() {
     let result = world.sh("cat /dev/zero >big.ignored; exit 1");
     assert_eq!(result.code, 125, "{}", result.stderr);
     assert!(result.stderr.contains("filled up"), "{}", result.stderr);
+    // It doesn't mind.
+    let result = world.sh("cat /dev/zero >big.ignored; exit 0");
+    assert_eq!(result.code, 125, "{}", result.stderr);
+    assert!(result.stderr.contains("filled up"), "{}", result.stderr);
     // It would go on for a long time.
     let result = world.sh("cat /dev/zero >big.ignored; sleep 600");
     assert_eq!(result.code, 125, "{}", result.stderr);
@@ -171,12 +176,53 @@ fn a_disk_that_fills_up_is_not_taken_for_a_failing_command() {
         "{}",
         result.stderr
     );
+    eventually("it settles", || !busy(&world));
+}
+
+#[test]
+fn a_project_may_have_the_name_of_any_file_of_entrepot() {
+    let world = World::new();
+    for name in [
+        "owner",
+        "used",
+        "size",
+        "wanted",
+        "inherited",
+        "tools",
+        "state",
+        "incoming",
+        "scan.git",
+        "work",
+        "1",
+    ] {
+        world.git(&["clone", "-q", ".", &format!("../{name}")]);
+        for n in 1..3 {
+            let mut command = world.entrepot(&[
+                "run",
+                "--",
+                "sh",
+                "-c",
+                "echo x >>n.ignored; wc -l <n.ignored; cat file",
+            ]);
+            command.current_dir(world.dir.path().join(name));
+            let result = crate::world::Result::from(command.output().unwrap());
+            assert_eq!(
+                (result.code, result.stdout),
+                (0, format!("{n}\none\n")),
+                "{name}: {}",
+                result.stderr
+            );
+        }
+    }
 }
 
 #[test]
 fn a_copy_that_a_command_made_read_only_can_be_replaced() {
     let world = World::new();
     world.sh("echo x >x.ignored; chmod 555 .");
+    let result = world.run_with(&["--fresh"], &["ls"]);
+    assert_eq!(result.stdout, "file\n", "{}", result.stderr);
+    world.sh("chmod 555 . ..");
     let result = world.run_with(&["--fresh"], &["ls"]);
     assert_eq!(result.stdout, "file\n", "{}", result.stderr);
     world.sh("chmod 555 . ..");

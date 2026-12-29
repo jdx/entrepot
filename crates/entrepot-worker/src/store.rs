@@ -248,10 +248,14 @@ impl ProjectDir {
 
     /// Choose the copy for a worktree and lock it. Calls `wait` while another
     /// run has it.
+    ///
+    /// `live` are the worktrees that existed at some time after `listed`. One
+    /// that isn't among them may be newer.
     pub fn choose(
         &self,
         worktree: &str,
         live: &[String],
+        listed: SystemTime,
         wait: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Chosen> {
         loop {
@@ -260,7 +264,7 @@ impl ProjectDir {
             let copies = self.copies();
             for copy in &copies {
                 let gone = |owner: String| owner != worktree && !live.contains(&owner);
-                if copy.owner().is_some_and(gone) {
+                if copy.owner().is_some_and(gone) && copy.last_used() < listed {
                     let _ = fs::remove_file(copy.dir.join("owner"));
                 }
             }
@@ -402,15 +406,32 @@ impl Copy {
 
     /// Its size when it was last measured, measuring it if it was used since.
     pub fn size(&self) -> u64 {
-        let file = self.dir.join("size");
-        if modified(&file).is_some_and(|measured| measured >= self.last_used())
-            && let Some(bytes) = fs::read_to_string(&file).ok().and_then(|s| s.parse().ok())
-        {
+        // Before measuring: what a run changes meanwhile isn't in the result,
+        // and the run marks the copy as used when it ends.
+        let used = self.last_used();
+        if let Some(bytes) = self.recorded_size(used) {
             return bytes;
         }
-        let bytes = disk::usage(&self.dir);
-        let _ = fs::write(&file, bytes.to_string());
-        bytes
+        let mut measured = disk::measure(&self.dir, false);
+        if measured.partial {
+            let Ok(Some(_lock)) = self.try_lock() else {
+                return measured.bytes;
+            };
+            measured = disk::measure(&self.dir, true);
+        }
+        self.record_size(used, measured.bytes);
+        measured.bytes
+    }
+
+    fn recorded_size(&self, used: SystemTime) -> Option<u64> {
+        let text = fs::read_to_string(self.dir.join("size")).ok()?;
+        let (bytes, of) = text.split_once(' ')?;
+        (of == stamp(used)).then(|| bytes.parse().ok())?
+    }
+
+    /// `used` tells which use of the copy the size belongs to.
+    fn record_size(&self, used: SystemTime, bytes: u64) {
+        let _ = fs::write(self.dir.join("size"), format!("{bytes} {}", stamp(used)));
     }
 
     pub fn delete_if_idle(&self) -> Result<bool> {
@@ -422,6 +443,11 @@ impl Copy {
             .wrap_err_with(|| format!("could not delete {}", self.dir.display()))?;
         Ok(true)
     }
+}
+
+fn stamp(time: SystemTime) -> String {
+    let since = time.duration_since(SystemTime::UNIX_EPOCH);
+    since.unwrap_or_default().as_nanos().to_string()
 }
 
 pub fn modified(path: &Path) -> Option<SystemTime> {
@@ -447,7 +473,9 @@ mod tests {
     fn choose(project: &ProjectDir, worktree: &str, live: &[&str]) -> Chosen {
         let live: Vec<_> = live.iter().map(|s| (*s).to_owned()).collect();
         project
-            .choose(worktree, &live, &mut || eyre::bail!("busy"))
+            .choose(worktree, &live, SystemTime::now(), &mut || {
+                eyre::bail!("busy")
+            })
             .unwrap()
     }
 
@@ -470,11 +498,11 @@ mod tests {
         let (_dir, project) = project();
         let held = choose(&project, "a", &["a"]);
         let live = ["a".to_owned()];
-        let result = project.choose("a", &live, &mut || eyre::bail!("busy"));
+        let result = project.choose("a", &live, SystemTime::now(), &mut || eyre::bail!("busy"));
         assert_eq!(result.unwrap_err().to_string(), "busy");
         assert!(held.copy.dir.join("wanted").exists());
         let mut held = Some(held);
-        let chosen = project.choose("a", &live, &mut || {
+        let chosen = project.choose("a", &live, SystemTime::now(), &mut || {
             held.take();
             Ok(())
         });
@@ -491,6 +519,39 @@ mod tests {
         drop(a);
         let c = choose(&project, "c", &["b", "c"]);
         assert_eq!((c.origin, c.copy.dir), (Origin::Inherited, dir));
+    }
+
+    #[test]
+    fn a_worktree_that_is_newer_than_the_list_keeps_its_copy() {
+        let (_dir, project) = project();
+        let listed = SystemTime::now() - Duration::from_secs(1);
+        let new = choose(&project, "new", &["a", "new"]);
+        let choose_a = |listed| {
+            let live = ["a".to_owned()];
+            let mut wait = || eyre::bail!("busy");
+            project.choose("a", &live, listed, &mut wait).unwrap()
+        };
+        drop(choose_a(listed));
+        assert_eq!(new.copy.owner().as_deref(), Some("new"));
+        // A later list without it means that it is gone.
+        drop(choose_a(SystemTime::now() + Duration::from_secs(1)));
+        assert_eq!(new.copy.owner(), None);
+    }
+
+    #[test]
+    fn a_size_that_was_measured_during_a_run_is_not_kept() {
+        let (_dir, project) = project();
+        let copy = choose(&project, "a", &["a"]).copy;
+        let used = copy.last_used();
+        let early = copy.size();
+        assert_eq!(copy.recorded_size(used), Some(early));
+        fs::write(copy.dir.join("output"), vec![1; 100_000]).unwrap();
+        // The clock of a filesystem ticks slowly.
+        std::thread::sleep(Duration::from_millis(20));
+        copy.touch().unwrap();
+        // Whoever measured during the run may only get to this now.
+        copy.record_size(used, early);
+        assert!(copy.size() >= early + 100_000);
     }
 
     #[test]

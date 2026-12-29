@@ -20,11 +20,11 @@ use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How long processes that a command leaves behind may go on, unless the copy
 /// is needed earlier. Build tools tidy their caches this way.
@@ -38,15 +38,19 @@ pub fn serve(root: &Path) -> Result<()> {
     job::adopt_orphans();
     let (link, rx) = Link::start(input, output);
     let result = Server::new(root, &link, &rx).and_then(|server| server.serve());
-    let Err(error) = result else {
-        return Ok(());
-    };
-    let _ = match error.downcast_ref::<Stop>() {
-        Some(Stop::Gone) => return Ok(()),
-        Some(Stop::Signal(signal)) => link.sender.send(&FromWorker::Exit(Exit::Signal(*signal))),
-        None => link.sender.send(&FromWorker::Failed(explain(&error))),
-    };
+    if let Err(error) = result {
+        let _ = report(&link, &error);
+    }
     Ok(())
+}
+
+/// Tell the other side why there is no result.
+fn report(link: &Link, error: &eyre::Report) -> io::Result<()> {
+    match error.downcast_ref::<Stop>() {
+        Some(Stop::Gone) => Err(io::ErrorKind::BrokenPipe.into()),
+        Some(Stop::Signal(signal)) => link.sender.send(&FromWorker::Exit(Exit::Signal(*signal))),
+        None => link.sender.send(&FromWorker::Failed(explain(error))),
+    }
 }
 
 fn explain(error: &eyre::Report) -> String {
@@ -70,6 +74,7 @@ struct Server<'a> {
     rx: &'a Receiver<Incoming>,
     store: Store,
     config: Config,
+    began: SystemTime,
 }
 
 impl<'a> Server<'a> {
@@ -80,6 +85,7 @@ impl<'a> Server<'a> {
             store,
             link,
             rx,
+            began: SystemTime::now(),
         })
     }
 
@@ -88,7 +94,7 @@ impl<'a> Server<'a> {
         if let Ok(exe) = std::env::current_exe()
             && let Ok(file) = File::open(exe)
         {
-            let _ = file.set_modified(std::time::SystemTime::now());
+            let _ = file.set_modified(SystemTime::now());
         }
         match next(self.link, self.rx)? {
             Incoming::Message(ToWorker::Request(Request::Run(request))) => self.run(*request),
@@ -136,7 +142,7 @@ impl<'a> Server<'a> {
 
         let begin = Instant::now();
         let mut told = false;
-        let chosen = project.choose(&request.worktree, &request.live_worktrees, &mut || {
+        let mut wait = || {
             if !told {
                 self.link
                     .status("waiting for another run in this worktree to finish");
@@ -145,7 +151,10 @@ impl<'a> Server<'a> {
             self.link.check()?;
             std::thread::sleep(Duration::from_millis(50));
             Ok(())
-        })?;
+        };
+        // The other side lists its worktrees once this process has answered.
+        let live = &request.live_worktrees;
+        let chosen = project.choose(&request.worktree, live, self.began, &mut wait)?;
         let copy = chosen.copy;
         copy.touch()?;
         let ticket = Ticket::take(&self.store)?;
@@ -155,7 +164,7 @@ impl<'a> Server<'a> {
         let begin = Instant::now();
         let tree = copy.worktree(&request.project.name);
         if request.fresh {
-            self.store.discard(&copy.dir.join(&request.project.name))?;
+            self.store.discard(&tree.work())?;
         } else if chosen.origin == Origin::Inherited {
             apply::hand_over(&tree)?;
         }
@@ -190,12 +199,7 @@ impl<'a> Server<'a> {
         }
         let gone = match result {
             Ok(message) => self.link.sender.send(&message).is_err(),
-            Err(e) if e.is::<Stop>() => true,
-            Err(e) => self
-                .link
-                .sender
-                .send(&FromWorker::Failed(explain(&e)))
-                .is_err(),
+            Err(e) => report(self.link, &e).is_err(),
         };
         // From here on nobody waits for this process.
         let _ = hang_up();
@@ -376,13 +380,12 @@ impl<'a> Server<'a> {
                 self.link.status(message);
                 FromWorker::Exit(exit)
             }
-            // A command that fails on a full disk says nothing about the code.
-            Outcome::Exit(exit) if exit != Exit::Code(0) && !self.link.is_stopped() => {
-                match self.watch_disk(&tmp)? {
-                    Some(reason) => FromWorker::Failed(reason),
-                    None => FromWorker::Exit(exit),
-                }
-            }
+            // Even success says nothing then: it may have skipped what it could
+            // not write.
+            Outcome::Exit(exit) if !self.link.is_stopped() => match self.watch_disk(&tmp)? {
+                Some(reason) => FromWorker::Failed(reason),
+                None => FromWorker::Exit(exit),
+            },
             Outcome::Exit(exit) => FromWorker::Exit(exit),
         })
     }
@@ -626,7 +629,9 @@ fn find_program(env: &[(OsString, OsString)], name: &str) -> Option<PathBuf> {
     let (_, path) = env.iter().rev().find(|(key, _)| key == "PATH")?;
     std::env::split_paths(path)
         .map(|dir| dir.join(name))
-        .find(|file| file.is_file())
+        .find(|file| {
+            fs::metadata(file).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+        })
 }
 
 /// Let go of the connection, so that the other side doesn't wait for this
@@ -739,6 +744,22 @@ mod tests {
         // Around in circles
         let circle = [(".mise", "."), ("mise", ".mise"), ("conf.d", "mise")];
         assert_eq!(hash(&circle, b"a"), None);
+    }
+
+    #[test]
+    fn a_program_has_to_be_executable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut path = Vec::new();
+        for (name, mode) in [("a", 0o644), ("b", 0o755)] {
+            path.push(dir.path().join(name));
+            let file = path.last().unwrap().join("mise");
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            fs::write(&file, "").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let env = [("PATH".into(), std::env::join_paths(&path).unwrap())];
+        assert_eq!(find_program(&env, "mise"), Some(path[1].join("mise")));
     }
 
     #[test]

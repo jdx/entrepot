@@ -5,7 +5,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy)]
@@ -50,25 +50,61 @@ impl Space {
 
 /// What a directory takes on disk. Files that vanish meanwhile don't count.
 pub fn usage(path: &Path) -> u64 {
-    fn walk(path: &Path, linked: &mut HashSet<(u64, u64)>) -> u64 {
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            return 0;
-        };
-        // Cargo links its output into place, which takes space only once.
-        if !meta.is_dir() && meta.nlink() > 1 && !linked.insert((meta.dev(), meta.ino())) {
-            return 0;
+    measure(path, false).bytes
+}
+
+#[derive(Debug, Default)]
+pub struct Measured {
+    pub bytes: u64,
+    /// Something could not be looked into, so it takes more than `bytes`.
+    pub partial: bool,
+}
+
+/// What a directory takes on disk. With `open`, directories that a command
+/// closed are opened for a moment, so nothing may be running there.
+pub fn measure(path: &Path, open: bool) -> Measured {
+    let mut measured = Measured::default();
+    add(path, open, &mut HashSet::new(), &mut measured);
+    measured
+}
+
+fn add(path: &Path, open: bool, linked: &mut HashSet<(u64, u64)>, to: &mut Measured) {
+    let vanished = |e: &io::Error| {
+        use io::ErrorKind::{NotADirectory, NotFound};
+        matches!(e.kind(), NotFound | NotADirectory)
+    };
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => {
+            to.partial |= !vanished(&e);
+            return;
         }
-        let mut bytes = meta.blocks() * 512;
-        if meta.is_dir()
-            && let Ok(entries) = fs::read_dir(path)
-        {
-            for entry in entries.flatten() {
-                bytes += walk(&entry.path(), linked);
+    };
+    // Cargo links its output into place, which takes space only once.
+    if !meta.is_dir() && meta.nlink() > 1 && !linked.insert((meta.dev(), meta.ino())) {
+        return;
+    }
+    to.bytes += meta.blocks() * 512;
+    if !meta.is_dir() {
+        return;
+    }
+    let mode = meta.mode() & 0o7777;
+    let set = |mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    let opened = open && mode & 0o500 != 0o500 && set(mode | 0o700).is_ok();
+    match fs::read_dir(path) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => add(&entry.path(), open, linked, to),
+                    Err(_) => to.partial = true,
+                }
             }
         }
-        bytes
+        Err(e) => to.partial |= !vanished(&e),
     }
-    walk(path, &mut HashSet::new())
+    if opened {
+        let _ = set(mode);
+    }
 }
 
 #[cfg(test)]
@@ -83,6 +119,27 @@ mod tests {
         assert!(one >= 100_000);
         fs::hard_link(dir.path().join("a"), dir.path().join("b")).unwrap();
         assert_eq!(usage(dir.path()), one);
+    }
+
+    #[test]
+    fn closed_directories_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        fs::create_dir_all(closed.join("in")).unwrap();
+        fs::write(closed.join("in/a"), vec![1; 100_000]).unwrap();
+        let full = usage(dir.path());
+        for mode in [0o000, 0o400, 0o200] {
+            fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+            let seen = measure(dir.path(), false);
+            // Root can look anywhere.
+            assert_eq!(seen.partial, seen.bytes < full, "{mode:o}");
+            let opened = measure(dir.path(), true);
+            assert_eq!((opened.bytes, opened.partial), (full, false), "{mode:o}");
+            let after = fs::metadata(&closed).unwrap().mode() & 0o777;
+            assert_eq!(after, mode, "it is as it was");
+        }
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!measure(&dir.path().join("missing"), false).partial);
     }
 
     #[test]

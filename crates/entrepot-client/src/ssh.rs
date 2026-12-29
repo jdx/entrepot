@@ -1,7 +1,9 @@
 //! Reaching the worker, and putting entrepot there the first time.
 
+use crate::FAILED;
 use crate::config::Worker;
-use entrepot_core::protocol::{MAGIC, NEED_BINARY};
+use crate::run::say;
+use entrepot_core::protocol::{CHUNK, MAGIC, NEED_BINARY, STARTUP};
 use entrepot_core::{Hash, sh_quote};
 use eyre::{Context as _, Result, bail, ensure};
 use std::ffi::CStr;
@@ -12,7 +14,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Connection {
     pub child: Child,
@@ -107,6 +109,52 @@ exec "$b" worker --root "$r""#,
     format!("sh -c {}", sh_quote(&script))
 }
 
+/// Gives up on a worker that takes more than [`STARTUP`] for one step before it
+/// is ready. `ssh` only notices when the machine itself is gone.
+struct Patience(Arc<Mutex<Option<Instant>>>);
+
+impl Patience {
+    fn new(worker: &str, ssh: &Child, errors: &Errors) -> Self {
+        let since = Arc::new(Mutex::new(Some(Instant::now())));
+        let (watched, worker, errors) = (Arc::clone(&since), worker.to_owned(), errors.clone());
+        let ssh = ssh.id() as libc::pid_t;
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                // Kept until the end, so that a step can't finish meanwhile.
+                let since = watched.lock().unwrap();
+                match *since {
+                    None => return,
+                    Some(since) if since.elapsed() <= STARTUP => {}
+                    // The main thread is stuck, so end it all here.
+                    Some(_) => {
+                        say(&format!(
+                            "entrepot: error: worker `{worker}` did not get ready, so the command has no result{}",
+                            errors.tail()
+                        ));
+                        // SAFETY: no memory is involved. Nobody has waited for
+                        // it yet, so no other process has its number.
+                        unsafe { libc::kill(ssh, libc::SIGKILL) };
+                        std::process::exit(FAILED);
+                    }
+                }
+            }
+        });
+        Self(since)
+    }
+
+    /// Another step begins.
+    fn renew(&self) {
+        *self.0.lock().unwrap() = Some(Instant::now());
+    }
+}
+
+impl Drop for Patience {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
 pub fn connect(worker: &Worker) -> Result<Connection> {
     let exe = if cfg!(target_os = "linux") {
         // Right even after the file was replaced by a newer build.
@@ -138,12 +186,14 @@ pub fn connect(worker: &Worker) -> Result<Connection> {
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
     let errors = Errors::collect(child.stderr.take().expect("stderr is piped"));
 
+    let patience = Patience::new(&worker.name, &child, &errors);
     let unreachable =
         |what: &str| format!("{what} worker `{}` over ssh{}", worker.name, errors.tail());
     let Some(first) = wait_for(&mut stdout, &[MAGIC, NEED_BINARY])? else {
         bail!(unreachable("could not reach"));
     };
     if first == 1 {
+        patience.renew();
         let theirs = read_line(&mut stdout)?;
         let ours = system()?;
         ensure!(
@@ -151,9 +201,12 @@ pub fn connect(worker: &Worker) -> Result<Connection> {
             "worker `{}` runs {theirs}, and this entrepot was built for {ours}. For now both machines have to be of the same kind",
             worker.name
         );
-        let sent = stdin
-            .write_all(b"send\n")
-            .and_then(|()| stdin.write_all(&exe));
+        let mut parts = [&b"send\n"[..]].into_iter().chain(exe.chunks(CHUNK));
+        let sent = parts.try_for_each(|part| {
+            patience.renew();
+            stdin.write_all(part)
+        });
+        patience.renew();
         if sent.is_err() || wait_for(&mut stdout, &[MAGIC])?.is_none() {
             bail!(unreachable("could not install entrepot on"));
         }

@@ -52,10 +52,11 @@ fn a_change_is_always_compiled() {
 fn an_edit_made_during_a_build_is_compiled_by_the_next() {
     let world = project();
     let good = std::fs::read_to_string(world.repo().join("src/lib.rs")).unwrap();
-    let first = world.start("sleep 1; cargo test --offline --lib");
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    let script = format!("echo ready; {}; cargo test --offline --lib", world.gate());
+    let first = world.start_ready(&script);
     // After the first snapshot, before its build even begins.
     world.write("repo/src/lib.rs", &good.replace("{ 2 }", "{ 3 }"));
+    world.open_gate();
     assert_eq!(crate::world::finish(first).code, 0);
     assert_eq!(world.run(TEST).code, 101);
 }

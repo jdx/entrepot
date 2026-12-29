@@ -22,6 +22,11 @@ pub const HEARTBEAT: Duration = Duration::from_secs(if cfg!(debug_assertions) { 
 /// are less patient, so that tests don't take minutes.
 pub const SILENCE: Duration = Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 30 });
 
+/// How long the worker may take for one step before it is ready. More than
+/// [`SILENCE`], since its login shell may do slow things first, or someone has
+/// to touch a security key.
+pub const STARTUP: Duration = Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 60 });
+
 /// Far above any real manifest; a larger length means the stream is corrupt.
 const MAX_FRAME: u32 = 1 << 30;
 /// How much file, pack or output data goes in one frame.

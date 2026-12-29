@@ -20,9 +20,9 @@ use std::os::fd::FromRawFd as _;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
@@ -53,8 +53,23 @@ pub fn run(worker: &Worker, options: &RunOptions) -> Result<i32> {
             }
             Attempt::Changed(_) => {}
         }
+        if let Some(code) = interrupted() {
+            return Ok(code);
+        }
     }
     unreachable!()
+}
+
+/// The signal that asked us to stop, or 0. An attempt that ends for another
+/// reason must not hide it from the next.
+static INTERRUPT: LazyLock<Arc<AtomicUsize>> = LazyLock::new(Arc::default);
+
+/// The exit code to end with, if we were asked to stop.
+fn interrupted() -> Option<i32> {
+    match INTERRUPT.load(Ordering::SeqCst) {
+        0 => None,
+        signal => Some(128 + signal as i32),
+    }
 }
 
 enum Attempt {
@@ -145,8 +160,12 @@ fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Atte
         fresh: options.fresh,
     };
     let ready = begin.elapsed();
-    session.send(&ToWorker::Request(Request::Run(Box::new(request))))?;
     session.forward_signals()?;
+    // During an attempt that isn't the first.
+    if let Some(code) = interrupted() {
+        return Ok(Attempt::Done(code));
+    }
+    session.send(&ToWorker::Request(Request::Run(Box::new(request))))?;
     let code = match session.converse(Some(&snapshot))? {
         Answer::Exit(code) => code,
         Answer::Changed(path) => return Ok(Attempt::Changed(path)),
@@ -405,7 +424,11 @@ impl<'a> Session<'a> {
         // `nohup` and shells that start background jobs ignore some of them, and
         // that has to stay so.
         let wanted = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
-        let mut signals = Signals::new(wanted.into_iter().filter(|s| !is_ignored(*s)))?;
+        let wanted: Vec<_> = wanted.into_iter().filter(|s| !is_ignored(*s)).collect();
+        for signal in &wanted {
+            signal_hook::flag::register_usize(*signal, Arc::clone(&INTERRUPT), *signal as usize)?;
+        }
+        let mut signals = Signals::new(wanted)?;
         let shared = Arc::clone(&self.shared);
         std::thread::spawn(move || {
             for (count, signal) in signals.forever().enumerate() {

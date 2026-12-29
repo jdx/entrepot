@@ -42,21 +42,21 @@ fn start(world: &World) -> Option<Sshd> {
     world.write(
         "sshd_config",
         &format!(
-            "ListenAddress 127.0.0.1\nPort {port}\nHostKey {dir}/host\nPidFile none\n\
-             AuthorizedKeysFile {dir}/client.pub\nStrictModes no\nUsePAM no\n"
+            "ListenAddress 127.0.0.1\nPort {port}\nHostKey \"{dir}/host\"\nPidFile none\n\
+             AuthorizedKeysFile \"{dir}/client.pub\"\nStrictModes no\nUsePAM no\n"
         ),
     );
     world.write(
         "ssh_config",
         &format!(
-            "Host oak\nHostName 127.0.0.1\nPort {port}\nIdentityFile {dir}/client\nIdentitiesOnly yes\n\
-             StrictHostKeyChecking no\nUserKnownHostsFile {dir}/known_hosts\n"
+            "Host oak\nHostName 127.0.0.1\nPort {port}\nIdentityFile \"{dir}/client\"\nIdentitiesOnly yes\n\
+             StrictHostKeyChecking no\nUserKnownHostsFile \"{dir}/known_hosts\"\n"
         ),
     );
     fs::remove_file(world.dir.path().join("bin/ssh")).unwrap();
     world.write(
         "bin/ssh",
-        &format!("#!/bin/sh\nexec /usr/bin/ssh -F {dir}/ssh_config \"$@\"\n"),
+        &format!("#!/bin/sh\nexec /usr/bin/ssh -F '{dir}/ssh_config' \"$@\"\n"),
     );
     fs::set_permissions(
         world.dir.path().join("bin/ssh"),
@@ -116,7 +116,7 @@ fn through_a_real_ssh_connection() {
     let mut child = world.start(&script);
     let mut out = BufReader::new(child.stdout.take().unwrap());
     out.read_line(&mut String::new()).unwrap();
-    let control = world.dir.path().join("home/.cache/entrepot");
+    let control = world.runtime.path().join("entrepot");
     let config = world.dir.path().join("ssh_config");
     let stopped = Command::new("ssh")
         .arg("-F")

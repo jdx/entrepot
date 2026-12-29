@@ -59,7 +59,7 @@ trash/                what is being deleted
 projects/<project>/
   git/                Git objects, shared by the project's copies
   blobs/              file contents that were sent, for a day
-  <n>/                a copy: the worktree, and what entrepot recorded about it
+  <n>/                a copy: the worktree in `work/<project>`, and what entrepot recorded about it
 ```
 
 There is no daemon and nothing to install. One process serves one connection. Processes coordinate through file locks, which the kernel releases however a process ends.
@@ -87,6 +87,7 @@ Commands run at a lower priority than other work on the machine.
 | Ctrl-C, or `SIGTERM`, `SIGHUP`, `SIGQUIT` | Passes the signal to the command. After 5 seconds, or at a second signal, it kills it |
 | `entrepot` is killed, or the connection closes | The worker does the same, starting with `SIGTERM` |
 | The connection goes silent | Both ends give up after 30 seconds without a single byte |
+| The worker doesn't get ready, as when its login shell hangs | The run here fails with 125 after a minute without progress |
 | The worker's process fails | The command is killed, and the run here fails with 125 |
 | The worker's process is killed | The run here fails with 125. The next run ends what is left of it |
 | The output's reader goes away, as with `\| head` | The command's pipe is closed too |
@@ -99,7 +100,7 @@ Background processes that a command leaves behind don't delay its result. They m
 
 The command's exit code is passed through. If a signal ended it, the code is 128 plus the signal's number, as in a shell.
 
-**Exit code 125 with a message starting with `entrepot: error:` means that entrepot failed and the command has no result.** That includes mistakes in the arguments of `entrepot run`, and a disk that fills up while a command runs. The command would fail with an error that looks like its own, so entrepot watches free space and reports this instead. It watches the disks that hold its own directory and the command's temporary directory, not others that a command may write to.
+**Exit code 125 with a message starting with `entrepot: error:` means that entrepot failed and the command has no result.** That includes mistakes in the arguments of `entrepot run`, and a disk that fills up while a command runs. The command would fail with an error that looks like its own, or skip what it can't write and succeed, so entrepot watches free space and reports this instead. It watches the disks that hold its own directory and the command's temporary directory, not others that a command may write to.
 
 A command can end with 125 too. entrepot then says so in the last line: `entrepot: the command itself ended with exit code 125`.
 

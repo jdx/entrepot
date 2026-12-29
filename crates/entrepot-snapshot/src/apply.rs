@@ -30,13 +30,19 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct CopyDir {
     pub dir: PathBuf,
-    /// The name of the worktree's directory inside `dir`.
+    /// The name of the worktree's directory, which some tools print.
     pub name: String,
 }
 
 impl CopyDir {
     pub fn tree(&self) -> PathBuf {
-        self.dir.join(&self.name)
+        self.work().join(&self.name)
+    }
+
+    /// Holds the worktree and nothing else, because a project may be called
+    /// `state` or like any other file in `dir`.
+    pub fn work(&self) -> PathBuf {
+        self.dir.join("work")
     }
 
     fn state(&self) -> PathBuf {

@@ -1,12 +1,11 @@
 //! Commands end when they should, whatever happens to either side.
 
-use crate::world::{World, eventually, finish, processes, signal};
-use entrepot_core::protocol::{FromWorker, Sender};
+use crate::world::{World, eventually, finish, processes, read_until, signal};
+use entrepot_core::protocol::{FromWorker, SILENCE, STARTUP, Sender};
 use std::fs;
 use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-use std::process::Child;
 use std::time::{Duration, Instant};
 
 /// A number of seconds that no other test uses, to recognise a `sleep` by.
@@ -15,18 +14,6 @@ fn unique() -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     format!("86{}{n:02}", std::process::id())
-}
-
-/// Start a command that says when it is ready.
-fn start(world: &World, script: &str) -> Child {
-    let mut child = world.start(script);
-    let mut line = String::new();
-    // Left open: closing it would tell the command to stop.
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    out.read_line(&mut line).unwrap();
-    assert_eq!(line, "ready\n");
-    child.stdout = Some(out.into_inner());
-    child
 }
 
 /// Processes that hide: without the environment, in a session of their own,
@@ -43,7 +30,7 @@ fn an_interrupt_ends_the_command() {
     for number in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         let world = World::new();
         let sleep = unique();
-        let child = start(&world, &hiding(&sleep));
+        let child = world.start_ready(&hiding(&sleep));
         eventually("all processes run", || world.alive(&sleep).len() >= 5);
         let begin = Instant::now();
         signal(child.id(), number);
@@ -56,10 +43,8 @@ fn an_interrupt_ends_the_command() {
 #[test]
 fn a_command_may_handle_the_interrupt() {
     let world = World::new();
-    let child = start(
-        &world,
-        "trap 'echo bye; exit 3' INT; echo ready; while :; do sleep 0.1; done",
-    );
+    let child =
+        world.start_ready("trap 'echo bye; exit 3' INT; echo ready; while :; do sleep 0.1; done");
     signal(child.id(), libc::SIGINT);
     let result = finish(child);
     assert_eq!((result.code, &*result.stdout), (3, "bye\n"));
@@ -69,10 +54,7 @@ fn a_command_may_handle_the_interrupt() {
 fn a_command_that_ignores_the_interrupt_is_killed() {
     let world = World::new();
     let sleep = unique();
-    let child = start(
-        &world,
-        &format!("trap '' INT TERM; echo ready; sleep {sleep}"),
-    );
+    let child = world.start_ready(&format!("trap '' INT TERM; echo ready; sleep {sleep}"));
     let begin = Instant::now();
     signal(child.id(), libc::SIGINT);
     assert_eq!(finish(child).code, 137);
@@ -81,10 +63,7 @@ fn a_command_that_ignores_the_interrupt_is_killed() {
     eventually("it ends", || world.alive(&sleep).is_empty());
 
     // A second interrupt doesn't wait.
-    let child = start(
-        &world,
-        &format!("trap '' INT TERM; echo ready; sleep {sleep}"),
-    );
+    let child = world.start_ready(&format!("trap '' INT TERM; echo ready; sleep {sleep}"));
     let begin = Instant::now();
     signal(child.id(), libc::SIGINT);
     std::thread::sleep(Duration::from_millis(200));
@@ -98,7 +77,7 @@ fn a_command_that_ignores_the_interrupt_is_killed() {
 fn killing_entrepot_ends_the_command() {
     let world = World::new();
     let sleep = unique();
-    let mut child = start(&world, &hiding(&sleep));
+    let mut child = world.start_ready(&hiding(&sleep));
     signal(child.id(), libc::SIGKILL);
     assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
     eventually("all processes end", || world.alive(&sleep).is_empty());
@@ -118,7 +97,7 @@ fn a_connection_that_goes_silent_ends_the_command() {
     // Nothing closes here, as when a cable is pulled.
     let world = World::new();
     let sleep = unique();
-    let mut child = start(&world, &hiding(&sleep));
+    let mut child = world.start_ready(&hiding(&sleep));
     signal(child.id(), libc::SIGSTOP);
     eventually("all processes end", || world.alive(&sleep).is_empty());
     signal(child.id(), libc::SIGKILL);
@@ -129,7 +108,7 @@ fn a_connection_that_goes_silent_ends_the_command() {
 fn a_worker_that_goes_silent_is_reported() {
     let world = World::new();
     let sleep = unique();
-    let child = start(&world, &hiding(&sleep));
+    let child = world.start_ready(&hiding(&sleep));
     let server = server(&world);
     signal(server, libc::SIGSTOP);
     let result = finish(child);
@@ -149,10 +128,7 @@ fn a_worker_process_that_dies_is_reported_and_cleaned_up_after() {
     // One slot, so that the next run proves that the dead one gave it up.
     world.worker_config("max_jobs = 1\nmin_free = '1MiB'\nmin_free_memory = '1MiB'");
     let sleep = unique();
-    let child = start(
-        &world,
-        &format!("sleep {sleep} & echo ready; sleep {sleep}"),
-    );
+    let child = world.start_ready(&format!("sleep {sleep} & echo ready; sleep {sleep}"));
     signal(server(&world), libc::SIGKILL);
     let result = finish(child);
     assert_eq!(result.code, 125);
@@ -168,21 +144,14 @@ fn a_worker_process_that_dies_is_reported_and_cleaned_up_after() {
 #[test]
 fn two_runs_in_one_worktree_each_see_their_own_snapshot() {
     let world = World::new();
-    let first = start(&world, "echo ready; sleep 1; cat file");
+    let first = world.start_ready(&format!("echo ready; {}; cat file", world.gate()));
     world.write("repo/file", "two\n");
-    let second = world.start("cat file");
+    let mut second = world.start("cat file");
+    let _err = read_until(&mut second, "waiting for another run in this worktree");
     world.write("repo/file", "three\n");
-    let (first, second) = (finish(first), finish(second));
-    assert_eq!(first.stdout, "one\n");
-    // It may have looked just after the second write.
-    assert!(["two\n", "three\n"].contains(&&*second.stdout));
-    assert!(
-        second
-            .stderr
-            .contains("waiting for another run in this worktree"),
-        "{}",
-        second.stderr
-    );
+    world.open_gate();
+    assert_eq!(finish(first).stdout, "one\n");
+    assert_eq!(finish(second).stdout, "two\n");
     assert_eq!(world.copies(), 1);
 }
 
@@ -195,34 +164,29 @@ fn runs_in_other_worktrees_go_on_at_the_same_time_up_to_the_limit() {
         command.current_dir(world.dir.path().join("other"));
         command
     };
-    let first = start(&world, "echo ready; sleep 2");
+    // The other one ends while the first can't.
+    let first = world.start_ready(&format!("echo ready; {}", world.gate()));
     let out = other(&world).output().unwrap();
     assert!(!String::from_utf8_lossy(&out.stderr).contains("waiting"));
+    assert_eq!(out.stdout, b"other\n");
+    world.open_gate();
     assert_eq!(finish(first).code, 0);
 
     world.worker_config("max_jobs = 1\nmin_free = '1MiB'\nmin_free_memory = '1MiB'");
-    let first = start(&world, "echo ready; sleep 2");
-    let out = other(&world).output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("waiting for a free slot (1 running)"),
-        "{stderr}"
-    );
-    assert_eq!(out.stdout, b"other\n");
+    let first = world.start_ready(&format!("echo ready; {}", world.gate()));
+    let mut second = other(&world).spawn().unwrap();
+    let _err = read_until(&mut second, "waiting for a free slot (1 running)");
+    world.open_gate();
+    assert_eq!(finish(second).stdout, "other\n");
     assert_eq!(finish(first).code, 0);
 }
 
 #[test]
 fn a_run_that_waits_can_be_interrupted() {
     let world = World::new();
-    let mut first = start(&world, "echo ready; sleep 60");
+    let mut first = world.start_ready("echo ready; sleep 60");
     let mut second = world.start("echo never");
-    let mut err = BufReader::new(second.stderr.take().unwrap());
-    let mut line = String::new();
-    while !line.contains("waiting") {
-        line.clear();
-        assert_ne!(err.read_line(&mut line).unwrap(), 0);
-    }
+    let _err = read_until(&mut second, "waiting");
     let begin = Instant::now();
     signal(second.id(), libc::SIGINT);
     let result = finish(second);
@@ -261,14 +225,17 @@ fn a_snapshot_that_takes_long_does_not_lose_the_connection() {
     let world = World::new();
     world.write(
         "slow",
-        "#!/bin/sh\n[ -e \"$0.done\" ] || { >\"$0.done\"; sleep 13; }\nexit 1\n",
+        &format!(
+            "#!/bin/sh\n[ -e \"$0.done\" ] || {{ >\"$0.done\"; sleep {}; }}\nexit 1\n",
+            SILENCE.as_secs() + 3
+        ),
     );
     let slow = world.dir.path().join("slow");
     fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
     world.git(&["config", "core.fsmonitor", slow.to_str().unwrap()]);
     let begin = Instant::now();
     let result = world.sh("echo fine");
-    assert!(begin.elapsed() > Duration::from_secs(12));
+    assert!(begin.elapsed() > SILENCE + Duration::from_secs(2));
     assert_eq!(
         (result.code, &*result.stdout),
         (0, "fine\n"),
@@ -321,7 +288,7 @@ fn files_of_another_worktree_go_even_if_the_first_run_is_interrupted() {
     assert_eq!(out.status.code(), Some(0));
 
     // The only slot is taken, so the next one gets the copy and then waits.
-    let mut first = start(&world, "echo ready; sleep 60");
+    let mut first = world.start_ready("echo ready; sleep 60");
     world.git(&["worktree", "remove", "--force", "../gone"]);
     let next = worktree("next");
     let mut second = run(&next, "true").spawn().unwrap();
@@ -426,7 +393,7 @@ fn a_worker_that_goes_silent_while_it_is_sent_something_is_reported() {
     world.wrapper = script(
         &world,
         "stuck",
-        "#!/bin/sh\nprintf '\\0entrepot worker ready\\n'\ncat \"${0%/*}/pings\"\nexec sleep 40\n",
+        "#!/bin/sh\nprintf '\\0entrepot worker ready\\n'\ncat \"${0%/*}/pings\"\nexec sleep 60\n",
     );
     let mut child = world
         .entrepot(&["run", "--env", "A", "--env", "B", "--", "true"])
@@ -436,7 +403,7 @@ fn a_worker_that_goes_silent_while_it_is_sent_something_is_reported() {
         .unwrap();
     let begin = Instant::now();
     while child.try_wait().unwrap().is_none() {
-        if begin.elapsed() > Duration::from_secs(20) {
+        if begin.elapsed() > SILENCE + Duration::from_secs(10) {
             child.kill().unwrap();
             panic!("still waiting for the worker");
         }
@@ -479,4 +446,72 @@ fn an_interrupt_while_the_history_is_sent_is_not_a_failure() {
     let result = finish(child);
     assert_eq!(result.code, 130, "{}", result.stderr);
     assert!(!result.stderr.contains("error"), "{}", result.stderr);
+}
+
+#[test]
+fn an_interrupt_ends_all_attempts() {
+    let mut world = World::new();
+    // The file changes after the snapshot, so that the run starts over.
+    world.wrapper = script(
+        &world,
+        "slow-start",
+        &format!(
+            "#!/bin/sh\nif [ -e \"$0.again\" ]; then\n>\"$0.now\"; sleep 1.5\nelse\n>\"$0.again\"; sleep 2; echo changed >'{}'\nfi\nexec \"$@\"\n",
+            world.repo().join("file").display()
+        ),
+    );
+    let child = world.start("echo never");
+    eventually("the second attempt", || {
+        world.dir.path().join("slow-start.now").exists()
+    });
+    signal(child.id(), libc::SIGINT);
+    let result = finish(child);
+    assert_eq!(
+        (result.code, &*result.stdout),
+        (130, ""),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn an_interrupt_while_tools_are_installed_is_not_a_failure() {
+    let world = World::new();
+    world.write("repo/mise.toml", "");
+    let sleep = unique();
+    script(
+        &world,
+        "worker/.local/bin/mise",
+        &format!("#!/bin/sh\n[ \"$1\" != install ] || sleep {sleep}\n"),
+    );
+    let child = world.start("echo never");
+    eventually("tools are being installed", || {
+        !world.alive(&sleep).is_empty()
+    });
+    signal(child.id(), libc::SIGINT);
+    let result = finish(child);
+    assert_eq!(result.code, 130, "{}", result.stderr);
+    assert!(!result.stderr.contains("error"), "{}", result.stderr);
+}
+
+#[test]
+fn a_worker_that_never_gets_ready_is_reported() {
+    let mut world = World::new();
+    world.wrapper = script(&world, "stuck", "#!/bin/sh\nexec sleep 120\n");
+    let mut child = world.start("true");
+    let begin = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if begin.elapsed() > STARTUP + Duration::from_secs(10) {
+            child.kill().unwrap();
+            panic!("still waiting for the worker");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let result = finish(child);
+    assert_eq!(result.code, 125, "{}", result.stderr);
+    assert!(
+        result.stderr.contains("did not get ready"),
+        "{}",
+        result.stderr
+    );
 }
