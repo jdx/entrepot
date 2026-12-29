@@ -1,6 +1,6 @@
 use entrepot_core::protocol::SILENCE;
 use std::fs;
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -215,12 +215,11 @@ impl World {
 /// Wait until the command prints `ready`.
 #[track_caller]
 pub fn wait_ready(child: &mut Child) {
-    let mut line = String::new();
-    // Left open: closing it would tell the command to stop.
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    out.read_line(&mut line).unwrap();
-    assert_eq!(line, "ready\n");
-    child.stdout = Some(out.into_inner());
+    // Not buffered, so that what follows is left for the caller.
+    let out = child.stdout.as_mut().unwrap();
+    let mut line = [0; 6];
+    out.read_exact(&mut line).unwrap();
+    assert_eq!(&line, b"ready\n");
 }
 
 /// The processes on the worker that serve this world.
