@@ -81,12 +81,16 @@ fn family(known: &HashSet<u64>, marked: impl Fn(libc::pid_t) -> bool) -> Vec<Pro
 }
 
 impl Process {
-    /// Send a signal, unless the process has ended. Its number may have gone to
-    /// another one since it was found.
+    /// Send a signal, unless the process has ended: its number may have gone to
+    /// another one since it was found. True if it was still there, even if the
+    /// system refused the signal, since it may allow another.
     fn signal(&self, signal: libc::c_int) -> bool {
-        system::look(self.pid).is_some_and(|now| now.started == self.started)
+        let there = system::look(self.pid).is_some_and(|now| now.started == self.started);
+        if there {
             // SAFETY: no memory is involved.
-            && unsafe { libc::kill(self.pid, signal) } == 0
+            unsafe { libc::kill(self.pid, signal) };
+        }
+        there
     }
 }
 
@@ -160,6 +164,8 @@ mod tests {
         };
         assert!(!earlier.signal(libc::SIGKILL));
         assert!(child.try_wait().unwrap().is_none());
+        // There is no such signal, so it is refused.
+        assert!(process.signal(-1));
         assert!(process.signal(libc::SIGKILL));
         child.wait().unwrap();
         assert!(!process.signal(libc::SIGKILL));
