@@ -38,6 +38,10 @@ worker = "oak"
 [workers.oak]
 host = "builder@oak.example"   # what to give `ssh`
 root = "~/.cache/entrepot"     # entrepot's directory on the worker
+
+# For `entrepot run --needs macos`. There can be several
+[workers.elm]
+system = "macos"
 ```
 
 Only run code that you trust: commands are **not** isolated from the worker's account.

@@ -4,9 +4,11 @@
 pub mod config;
 mod environment;
 mod identity;
+mod pick;
 mod run;
 mod ssh;
 
+pub use pick::run_on_any;
 pub use run::{RunOptions, clean, failure_code, run, say, set_not_started};
 
 /// The exit code when entrepot itself failed, so the command has no result.

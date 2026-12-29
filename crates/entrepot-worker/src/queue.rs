@@ -159,6 +159,14 @@ pub fn is_empty(store: &Store) -> Result<bool> {
     Ok(others(store, None)?.is_empty())
 }
 
+/// How many runs are going on or waiting.
+pub fn length(store: &Store) -> Result<u32> {
+    let _queue = Lock::exclusive(&store.lock_path("queue"))?;
+    let tickets = others(store, None)?;
+    let count = tickets.iter().filter(|ticket| ticket.state != ENDED);
+    Ok(u32::try_from(count.count())?)
+}
+
 /// The other tickets. Call this with the queue locked.
 fn others(store: &Store, own: Option<&PathBuf>) -> Result<Vec<Other>> {
     let mut found = Vec::new();

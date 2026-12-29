@@ -96,6 +96,8 @@ pub enum Request {
     Run(Box<RunRequest>),
     /// Delete the project's copies.
     Clean(Project),
+    /// Say how many runs are going on or waiting.
+    Queue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +148,7 @@ pub enum FromWorker {
         copies: u32,
         bytes: u64,
     },
+    Queue(u32),
     Ping,
 }
 

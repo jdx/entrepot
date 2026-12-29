@@ -22,6 +22,18 @@ pub struct Connection {
     pub errors: Errors,
 }
 
+/// There was no answer, so nothing happened on the worker.
+#[derive(Debug)]
+pub struct Unreachable(String);
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
 /// What `ssh` said, which is only of interest when something goes wrong.
 #[derive(Clone, Default)]
 pub struct Errors(Arc<Mutex<Vec<u8>>>);
@@ -224,7 +236,7 @@ pub fn connect(worker: &Worker) -> Result<Connection> {
     let unreachable =
         |what: &str| format!("{what} worker `{}` over ssh{}", worker.name, errors.tail());
     let Some(first) = wait_for(&mut stdout, &[MAGIC, NEED_BINARY])? else {
-        bail!(unreachable("could not reach"));
+        return Err(Unreachable(unreachable("could not reach")).into());
     };
     if first == 1 {
         patience.renew();

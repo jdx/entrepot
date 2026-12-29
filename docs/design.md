@@ -70,6 +70,10 @@ There is no daemon and nothing to install. One process serves one connection. Pr
 
 Commands get a temporary directory of their own, `/tmp/entrepot-<id>`, which is deleted afterwards. On macOS it is `e-<id>` in the account's own temporary directory, with a file `e-<id>.processes` beside it. It isn't in `/private/tmp`, because sandboxes often let every program use that, so a test of one could give another result than it does without entrepot. The name is short because the path of a Unix socket has to be.
 
+## Which worker
+
+Without options, it is the one in the configuration. `--needs macos` takes one of those that the configuration says run macOS. A worktree stays on the one it used before, because its build output is there. A new one goes to the machine with the fewest runs going on or waiting. If a machine can't be reached, entrepot says so and takes another one, where the worktree then stays.
+
 ## The environment
 
 A command gets the worker account's basic variables, such as `HOME` and `PATH`, plus those from here that are known to be options: `RUSTFLAGS`, `RUST_*`, `CARGO_TARGET_*_RUSTFLAGS`, `CARGO_PROFILE_*`, `CI`, `LANG` and similar. Leaving `RUSTFLAGS="-D warnings"` behind silently would be a wrong pass; sending everything would send credentials. Others are sent with `--env`.
@@ -165,4 +169,4 @@ The worker never connects back, and gets no credentials unless one is named with
 
 ## Not in stage 1
 
-Choosing between machines, bringing files back, picking up a run after a disconnect, falling back to running locally, and isolation for code that isn't trusted.
+Choosing between machines by how busy they are, except for `--needs`, bringing files back, picking up a run after a disconnect, falling back to running locally, and isolation for code that isn't trusted.

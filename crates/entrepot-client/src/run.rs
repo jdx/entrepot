@@ -126,7 +126,7 @@ enum Attempt {
     Changed(String),
 }
 
-fn cache_dir() -> Option<PathBuf> {
+pub(crate) fn cache_dir() -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_CACHE_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
@@ -218,7 +218,9 @@ fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Atte
     let code = match session.converse(Some(&snapshot))? {
         Answer::Exit(code) => code,
         Answer::Changed(path) => return Ok(Attempt::Changed(path)),
-        Answer::Cleaned { .. } => bail!("the worker answered another question"),
+        Answer::Cleaned { .. } | Answer::Queue(_) => {
+            bail!("the worker answered another question")
+        }
     };
     if options.verbose {
         say(&format!(
@@ -259,6 +261,17 @@ pub fn clean(worker: &Worker) -> Result<()> {
     );
     write(Stream::Stdout, done.as_bytes())?;
     Ok(())
+}
+
+/// How many runs are going on or waiting on the worker.
+pub(crate) fn queue_length(worker: &Worker) -> Result<u32> {
+    let options = RunOptions::default();
+    let session = Session::new(worker, ssh::connect(worker)?, &options);
+    session.send(&ToWorker::Request(Request::Queue))?;
+    let Answer::Queue(length) = session.converse(None)? else {
+        bail!("the worker answered another question");
+    };
+    Ok(length)
 }
 
 /// Resolve `.` and `..` without looking at the filesystem.
@@ -363,6 +376,7 @@ enum Answer {
     Exit(i32),
     Changed(String),
     Cleaned { copies: u32, bytes: u64 },
+    Queue(u32),
 }
 
 /// State that the threads of a session share.
@@ -652,6 +666,7 @@ impl<'a> Session<'a> {
                         MAY_HAVE_STARTED.store(false, Ordering::SeqCst);
                         bail!("on worker `{}`: {message}", self.worker.name)
                     }
+                    FromWorker::Queue(length) => return Ok(Answer::Queue(length)),
                     FromWorker::Cleaned { copies, bytes } => {
                         return Ok(Answer::Cleaned { copies, bytes });
                     }

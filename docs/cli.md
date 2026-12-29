@@ -30,6 +30,7 @@ Examples:
     entrepot run -- cargo clippy --all-targets -- -D warnings
     entrepot run --env DATABASE_URL -- cargo test db
     entrepot run --include ui/dist -- cargo build
+    entrepot run --needs macos -- cargo test
 
 ### Arguments
 - **`<-- COMMAND>…`** — Command and arguments to run (after --)
@@ -38,6 +39,9 @@ Examples:
 - **`-w --worker <WORKER>`** — Worker to run on, as named in the configuration or for `ssh`
 
   **Environment Variable:** `ENTREPOT_WORKER`
+- **`--needs <SYSTEM>`** — Run on a worker with this system: `linux` or `macos`
+
+  The configuration says which system a worker runs. With several, a worktree stays on the one that it used before, because its build output is there. A new one goes where the fewest commands are running or waiting.
 - **`-e --env <NAME[=VALUE]>`** — Also send this environment variable; its value is the one set here unless `=VALUE` follows
 - **`-i --include <PATH>`** — Also send this file or directory although Git ignores it
 - **`--fresh`** — Start from an empty copy, without earlier build output

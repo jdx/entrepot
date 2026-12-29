@@ -1,5 +1,6 @@
 //! Run commands on another machine as if they ran here.
 
+use entrepot_client::config::System;
 use entrepot_client::{FAILED, RunOptions, config, failure_code, say, set_not_started};
 use jdx_err::{PanicHook, Renderer, Report, Result};
 use std::ffi::OsString;
@@ -47,6 +48,7 @@ enum Commands {
 ///     entrepot run -- cargo clippy --all-targets -- -D warnings
 ///     entrepot run --env DATABASE_URL -- cargo test db
 ///     entrepot run --include ui/dist -- cargo build
+///     entrepot run --needs macos -- cargo test
 #[derive(Debug, Args)]
 #[usage(verbatim_doc_comment)]
 struct Run {
@@ -57,6 +59,14 @@ struct Run {
     /// Worker to run on, as named in the configuration or for `ssh`
     #[usage(short, long, env = "ENTREPOT_WORKER")]
     worker: Option<String>,
+
+    /// Run on a worker with this system: `linux` or `macos`
+    ///
+    /// The configuration says which system a worker runs. With several, a
+    /// worktree stays on the one that it used before, because its build output
+    /// is there. A new one goes where the fewest commands are running or waiting.
+    #[usage(long, value_name = "SYSTEM")]
+    needs: Option<System>,
 
     /// Also send this environment variable; its value is the one set here
     /// unless `=VALUE` follows
@@ -183,19 +193,23 @@ fn dispatch(command: Commands) -> Result<i32> {
             if let Some(code) = run.not_started {
                 set_not_started(code)?;
             }
-            let worker = config::worker(run.worker.as_deref())?;
-            entrepot_client::run(
-                &worker,
-                &RunOptions {
-                    command: run.command,
-                    env: run.env,
-                    include: run.include,
-                    fresh: run.fresh,
-                    quiet: run.quiet,
-                    verbose: run.verbose,
-                    max_wait: run.max_wait.map(Duration::from_secs),
-                },
-            )
+            let worker = run.worker.as_deref();
+            let options = RunOptions {
+                command: run.command,
+                env: run.env,
+                include: run.include,
+                fresh: run.fresh,
+                quiet: run.quiet,
+                verbose: run.verbose,
+                max_wait: run.max_wait.map(Duration::from_secs),
+            };
+            match run.needs {
+                Some(system) => {
+                    let workers = config::workers(worker, system)?;
+                    entrepot_client::run_on_any(workers, system, &options)
+                }
+                None => entrepot_client::run(&config::worker(worker)?, &options),
+            }
         }
         Commands::Clean(clean) => {
             entrepot_client::clean(&config::worker(clean.worker.as_deref())?)?;

@@ -23,9 +23,18 @@ Examples:
     entrepot run -- cargo clippy --all-targets -- -D warnings
     entrepot run --env DATABASE_URL -- cargo test db
     entrepot run --include ui/dist -- cargo build
+    entrepot run --needs macos -- cargo test
 """#
     flag "-w --worker" help="Worker to run on, as named in the configuration or for `ssh`" env=ENTREPOT_WORKER {
         arg <WORKER>
+    }
+    flag --needs help="Run on a worker with this system: `linux` or `macos`" {
+        long_help #"""
+Run on a worker with this system: `linux` or `macos`
+
+The configuration says which system a worker runs. With several, a worktree stays on the one that it used before, because its build output is there. A new one goes where the fewest commands are running or waiting.
+"""#
+        arg <SYSTEM>
     }
     flag "-e --env" help="Also send this environment variable; its value is the one set here unless `=VALUE` follows" var=#true {
         arg "<NAME[=VALUE]>"
