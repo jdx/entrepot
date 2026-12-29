@@ -11,7 +11,7 @@ use entrepot_core::protocol::{
     Exit, FromWorker, MAGIC, Project, Request, RunRequest, Started, ToWorker,
 };
 use entrepot_core::size::Size;
-use entrepot_core::{Hash, Kind, Manifest, write_atomic};
+use entrepot_core::{Hash, Kind, Manifest};
 use entrepot_snapshot::apply::{self, Source};
 use entrepot_snapshot::{Applied, BadContent, CopyDir, Objects};
 use eyre::{Context as _, Result, bail, ensure};
@@ -223,7 +223,7 @@ impl<'a> Server<'a> {
             let start = Instant::now();
             while !(gone || stopped)
                 && start.elapsed() < LEFTOVERS
-                && !copy.dir.join("wanted").exists()
+                && !copy.is_wanted()
                 && !job::processes(&ticket.job).is_empty()
             {
                 std::thread::sleep(Duration::from_millis(50));
@@ -476,8 +476,7 @@ impl<'a> Server<'a> {
         mise: &Path,
         config: Hash,
     ) -> Result<()> {
-        let done = copy.dir.join("tools");
-        if fs::read_to_string(&done).is_ok_and(|hash| hash == config.hex()) {
+        if copy.read("tools").is_some_and(|hash| hash == config.hex()) {
             return Ok(());
         }
         self.link.status("installing the project's tools with mise");
@@ -492,7 +491,7 @@ impl<'a> Server<'a> {
                 output.trim_end()
             );
         }
-        write_atomic(&done, config.hex().as_bytes())?;
+        copy.write("tools", &config.hex())?;
         Ok(())
     }
 }

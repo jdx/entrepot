@@ -192,6 +192,10 @@ fn note_new_files(
 /// Note that a command just finished in the copy, so that files written later
 /// get later times even when the clock is set back.
 pub fn finished(copy: &CopyDir) -> Result<()> {
+    if !usable_dir(&copy.dir)? {
+        // The command has replaced it, so this is no longer the copy.
+        return Ok(());
+    }
     let mut state = load_state(copy);
     if state.version == STATE_VERSION {
         state.latest = state.latest.max(tree::now());
@@ -430,7 +434,7 @@ impl Writer<'_> {
 
 /// Whether this is a real directory. If so, files in it can be changed
 /// afterwards, also when a command made it read-only.
-fn usable_dir(dir: &Path) -> Result<bool> {
+pub fn usable_dir(dir: &Path) -> Result<bool> {
     let Some(meta) = lstat(dir)?.filter(fs::Metadata::is_dir) else {
         return Ok(false);
     };

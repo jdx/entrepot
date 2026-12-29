@@ -124,7 +124,7 @@ These limits cover entrepot's own directory. Caches that build tools keep elsewh
 
 ## Safety
 
-entrepot is for your own code on your own machines. It doesn't isolate commands from each other or from the worker account, so **don't run other people's code with it**. Use an account on the worker that has no special rights and holds nothing valuable.
+entrepot is for your own code on your own machines. It doesn't isolate commands from each other or from the worker account, so **don't run other people's code with it**. Use an account on the worker that has no special rights and holds nothing valuable. It does guard against accidents: a copy that a command has replaced by something else, such as a link, is thrown away instead of being written through.
 
 The worker never connects back, and gets no credentials unless one is named with `--env` or `--include`.
 

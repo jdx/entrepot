@@ -1440,6 +1440,20 @@ fn a_link_in_a_read_only_copy_is_not_followed() {
 }
 
 #[test]
+fn a_link_in_place_of_the_copy_is_not_written_through() {
+    let world = World::new();
+    world.sync();
+    let copy = world.copy();
+    let outside = world.dir.path().join("outside");
+    fs::rename(&copy.dir, &outside).unwrap();
+    symlink(&outside, &copy.dir).unwrap();
+    let before = fs::read(outside.join("state")).unwrap();
+    // The command that did it has ended.
+    let _ = apply::finished(&copy);
+    assert_eq!(fs::read(outside.join("state")).unwrap(), before);
+}
+
+#[test]
 fn git_storage_appears_complete() {
     let world = World::new();
     let state = world.take().git;

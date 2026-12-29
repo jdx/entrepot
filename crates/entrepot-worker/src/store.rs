@@ -16,7 +16,8 @@
 
 use crate::disk;
 use entrepot_core::protocol::Project;
-use entrepot_snapshot::{CopyDir, remove_all};
+use entrepot_core::write_atomic;
+use entrepot_snapshot::{CopyDir, remove_all, usable_dir};
 use eyre::{Context as _, Result, ensure};
 use std::fs::{self, File, TryLockError};
 use std::io;
@@ -263,11 +264,19 @@ impl ProjectDir {
         loop {
             // Held only while looking, so that two runs don't take the same one.
             let choosing = Lock::exclusive(&self.store.lock_path(&format!("{}.choose", self.id)))?;
-            let copies = self.copies();
+            let mut copies = Vec::new();
+            for copy in self.copies() {
+                if copy.usable() {
+                    copies.push(copy);
+                } else if let Some(_lock) = copy.try_lock()? {
+                    // If this fails, it stays unused.
+                    let _ = self.store.discard(&copy.dir);
+                }
+            }
             for copy in &copies {
                 let gone = |owner: String| owner != worktree && !live.contains(&owner);
                 if copy.owner().is_some_and(gone) && copy.last_used() < listed {
-                    let _ = fs::remove_file(copy.dir.join("owner"));
+                    let _ = copy.remove("owner");
                 }
             }
             if let Some(copy) = copies
@@ -275,11 +284,11 @@ impl ProjectDir {
                 .find(|copy| copy.owner().as_deref() == Some(worktree))
             {
                 if let Some(lock) = copy.try_lock()? {
-                    if !copy.dir.exists() {
+                    if !copy.usable() {
                         // Deleted since it was listed.
                         continue;
                     }
-                    let _ = fs::remove_file(copy.dir.join("wanted"));
+                    let _ = copy.remove("wanted");
                     let origin = if copy.is_inherited() {
                         Origin::Inherited
                     } else {
@@ -293,7 +302,7 @@ impl ProjectDir {
                 }
                 // Background processes of the last run may go on until someone
                 // needs the copy.
-                let _ = fs::write(copy.dir.join("wanted"), "");
+                let _ = copy.write("wanted", "");
                 drop(choosing);
                 wait()?;
                 continue;
@@ -303,11 +312,11 @@ impl ProjectDir {
             for copy in by_usefulness(copies.clone()) {
                 if (copy.owner().is_none() || copy.idle() > BORROW_AFTER)
                     && let Some(lock) = copy.try_lock()?
-                    && copy.dir.exists()
+                    && copy.usable()
                 {
                     // Until the run gets to it, which it may never do.
-                    fs::write(copy.dir.join("inherited"), "")?;
-                    let _ = fs::remove_file(copy.dir.join("wanted"));
+                    copy.write("inherited", "")?;
+                    let _ = copy.remove("wanted");
                     copy.set_owner(worktree)?;
                     return Ok(Chosen {
                         copy,
@@ -372,31 +381,65 @@ impl Copy {
         Lock::try_exclusive(&self.lock)
     }
 
-    pub fn owner(&self) -> Option<String> {
-        fs::read_to_string(self.dir.join("owner")).ok()
+    /// Whether it is there and really a directory. Makes it accessible again if
+    /// a command changed that.
+    fn usable(&self) -> bool {
+        usable_dir(&self.dir).unwrap_or(false)
     }
 
-    fn set_owner(&self, worktree: &str) -> io::Result<()> {
-        fs::write(self.dir.join("owner"), worktree)?;
-        self.touch()
+    /// Where something is noted about the copy. All use of the notes goes
+    /// through here: a command can put a link in place of the copy, and what
+    /// that points to isn't entrepot's.
+    fn note(&self, name: &str) -> io::Result<PathBuf> {
+        if self.usable() {
+            Ok(self.dir.join(name))
+        } else {
+            Err(io::ErrorKind::NotADirectory.into())
+        }
     }
 
-    /// Whether it still has everything of the worktree that had it before.
-    fn is_inherited(&self) -> bool {
-        self.dir.join("inherited").exists()
+    pub fn read(&self, name: &str) -> Option<String> {
+        fs::read_to_string(self.note(name).ok()?).ok()
     }
 
-    /// Only what the new worktree may have is left.
-    pub fn handed_over(&self) -> io::Result<()> {
-        match fs::remove_file(self.dir.join("inherited")) {
+    pub fn write(&self, name: &str, text: &str) -> io::Result<()> {
+        write_atomic(&self.note(name)?, text.as_bytes())
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        match fs::remove_file(self.note(name)?) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             other => other,
         }
     }
 
+    pub fn owner(&self) -> Option<String> {
+        self.read("owner")
+    }
+
+    fn set_owner(&self, worktree: &str) -> io::Result<()> {
+        self.write("owner", worktree)?;
+        self.touch()
+    }
+
+    /// Whether it still has everything of the worktree that had it before.
+    fn is_inherited(&self) -> bool {
+        self.read("inherited").is_some()
+    }
+
+    /// Whether another run waits for it.
+    pub fn is_wanted(&self) -> bool {
+        self.read("wanted").is_some()
+    }
+
+    /// Only what the new worktree may have is left.
+    pub fn handed_over(&self) -> io::Result<()> {
+        self.remove("inherited")
+    }
+
     pub fn touch(&self) -> io::Result<()> {
         let before = self.last_used();
-        let file = File::create(self.dir.join("used"))?;
+        let file = File::create(self.note("used")?)?;
         file.set_modified(SystemTime::now())?;
         // Every use has a time of its own, however slowly the clock ticks.
         if self.last_used() == before {
@@ -406,7 +449,8 @@ impl Copy {
     }
 
     pub fn last_used(&self) -> SystemTime {
-        modified(&self.dir.join("used")).unwrap_or(SystemTime::UNIX_EPOCH)
+        let used = self.note("used").ok().and_then(|file| modified(&file));
+        used.unwrap_or(SystemTime::UNIX_EPOCH)
     }
 
     pub fn idle(&self) -> Duration {
@@ -437,14 +481,14 @@ impl Copy {
     }
 
     fn recorded_size(&self, used: SystemTime) -> Option<u64> {
-        let text = fs::read_to_string(self.dir.join("size")).ok()?;
+        let text = self.read("size")?;
         let (bytes, of) = text.split_once(' ')?;
         (of == stamp(used)).then(|| bytes.parse().ok())?
     }
 
     /// `used` tells which use of the copy the size belongs to.
     fn record_size(&self, used: SystemTime, bytes: u64) {
-        let _ = fs::write(self.dir.join("size"), format!("{bytes} {}", stamp(used)));
+        let _ = self.write("size", &format!("{bytes} {}", stamp(used)));
     }
 
     pub fn delete_if_idle(&self) -> Result<bool> {
@@ -587,6 +631,26 @@ mod tests {
         assert!(copy.delete_if_idle().unwrap());
         copy.store.empty_trash();
         assert!(names(&copy.store.root.join("trash")).is_empty());
+    }
+
+    #[test]
+    fn a_link_in_place_of_a_copy_in_use_is_left_alone() {
+        let (dir, project) = project();
+        let held = choose(&project, "a", &["a"]);
+        let outside = dir.path().join("outside");
+        fs::rename(&held.copy.dir, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &held.copy.dir).unwrap();
+        let count = || fs::read_dir(&outside).unwrap().count();
+        let before = count();
+        let other = choose(&project, "a", &["a"]);
+        assert_ne!(other.copy.dir, held.copy.dir);
+        assert_eq!(count(), before);
+        // Once nobody uses it, it goes.
+        let link = held.copy.dir.clone();
+        drop(held);
+        choose(&project, "b", &["a", "b"]);
+        assert!(!fs::symlink_metadata(&link).is_ok_and(|meta| meta.is_symlink()));
+        assert_eq!(count(), before);
     }
 
     #[test]

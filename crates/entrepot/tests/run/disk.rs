@@ -241,6 +241,45 @@ fn a_copy_whose_own_directory_is_read_only_can_be_used() {
 }
 
 #[test]
+fn a_copy_that_a_command_closed_is_opened_again() {
+    let world = World::new();
+    world.sh("touch kept.ignored; chmod 000 ../..");
+    let result = world.sh("ls");
+    // The same copy, with what was built there.
+    assert_eq!(result.stdout, "file\nkept.ignored\n", "{}", result.stderr);
+    assert_eq!(world.copies(), 1);
+}
+
+#[test]
+fn nothing_is_written_through_a_link_in_place_of_a_copy() {
+    let world = World::new();
+    let outside = world.dir.path().join("outside");
+    let names = ["owner", "used", "wanted", "inherited", "size", "tools"];
+    for name in names {
+        world.write(&format!("outside/{name}"), "theirs");
+    }
+    let unchanged = |when: &str| {
+        let mut found: Vec<_> = std::fs::read_dir(&outside).unwrap().flatten().collect();
+        found.retain(|file| std::fs::read(file.path()).is_ok_and(|text| text == b"theirs"));
+        assert_eq!(found.len(), names.len(), "{when}");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), names.len());
+    };
+    // Replaced while it is in use.
+    world.sh(&format!(
+        "cd ../.. && mv \"$PWD\" '{}' && ln -s '{}' \"$PWD\"",
+        world.dir.path().join("moved").display(),
+        outside.display()
+    ));
+    eventually("it settles", || !busy(&world));
+    unchanged("at the end of the run");
+    let result = world.sh("ls");
+    assert_eq!(result.stdout, "file\n", "{}", result.stderr);
+    eventually("it settles", || !busy(&world));
+    unchanged("in the next run");
+    assert_eq!(world.copies(), 1);
+}
+
+#[test]
 fn nothing_is_deleted_through_a_link_in_a_read_only_copy() {
     let world = World::new();
     for flags in [&[][..], &["--fresh"]] {
