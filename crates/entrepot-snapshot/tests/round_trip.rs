@@ -1,11 +1,13 @@
 //! Every test changes a real repository, brings a copy up to date and compares
 //! the two completely.
 
-use entrepot_core::Kind;
+use entrepot_core::{Entry, Kind, Manifest, RelPath};
 use entrepot_snapshot::apply::{self, Source};
-use entrepot_snapshot::{Applied, CopyDir, Objects, Options, Snapshot, remove_all, take};
+use entrepot_snapshot::{Applied, BadName, CopyDir, Objects, Options, Snapshot, remove_all, take};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -1210,9 +1212,98 @@ fn settings_in_any_spelling_that_git_knows() {
     }
 }
 
+/// Whether the disk takes `a` and `A` for the same name.
+fn folds_case(dir: &Path) -> bool {
+    fs::write(dir.join("probe"), "").unwrap();
+    dir.join("PROBE").exists()
+}
+
+/// A snapshot in which `path` is also there as `other`, which the disk here may
+/// not be able to hold.
+fn with_twin(mut snapshot: Snapshot, path: &str, other: &[u8]) -> Snapshot {
+    let kind = snapshot.manifest.get(path.as_bytes()).unwrap().kind.clone();
+    let path = RelPath::new(other).unwrap();
+    let mut entries = snapshot.manifest.entries().to_vec();
+    entries.push(Entry { path, kind });
+    snapshot.manifest = Manifest::new(entries).unwrap();
+    snapshot
+}
+
+#[test]
+fn a_snapshot_that_the_disk_cannot_hold_is_an_error() {
+    let world = World::new();
+    world.write("dir/\u{e9}", "x");
+    world.write("dir/stra\u{df}e", "x");
+    world.sync();
+    let folds = folds_case(world.dir.path());
+    let cases: [(&str, &[u8], &str); 6] = [
+        ("a", b"A", "are the same file"),
+        ("src/lib.rs", b"SRC/other.rs", "are the same file"),
+        ("src/lib.rs", b"src/LIB.rs", "are the same file"),
+        // Another way to write the same letter, and one that has two capitals.
+        ("dir/\u{e9}", "dir/e\u{301}".as_bytes(), "are the same file"),
+        ("dir/stra\u{df}e", b"dir/STRASSE", "are the same file"),
+        ("a", b"dir/\xff", "can't store the name"),
+    ];
+    for (path, other, message) in cases {
+        let (blobs, objects) = world.send(&world.take());
+        let source = Source {
+            blobs: &blobs,
+            objects: &objects,
+        };
+        let twin = with_twin(world.take(), path, other);
+        let result = apply::apply(&world.copy(), &twin.manifest, &twin.git, source, &|| Ok(()));
+        let name = String::from_utf8_lossy(other);
+        if folds {
+            let error = result.unwrap_err();
+            assert!(error.is::<BadName>(), "{name}: {error}");
+            assert!(error.to_string().contains(message), "{name}: {error}");
+        } else {
+            result.unwrap();
+            let there = |path: &[u8]| {
+                let path = Path::new(OsStr::from_bytes(path));
+                fs::read(world.copy().tree().join(path)).unwrap()
+            };
+            assert_eq!(there(path.as_bytes()), there(other), "{name}");
+        }
+        // Nothing of it stays, and the next one is fine.
+        world.sync();
+    }
+}
+
+#[test]
+fn names_that_a_command_spelled_differently() {
+    let world = World::new();
+    world.write(".gitignore", "/target\n*.log\n");
+    world.write("caf\u{e9}/x", "x");
+    world.sync();
+    let tree = world.copy().tree();
+    let rename = |from: &str, to: &str| fs::rename(tree.join(from), tree.join(to)).unwrap();
+    let folds = folds_case(world.dir.path());
+    if folds {
+        write(&tree.join("src/out.log"), "built");
+    }
+    let before = world.mtime("src/lib.rs");
+    rename("a", "A");
+    rename("src/lib.rs", "src/Lib.rs");
+    rename("src", "Src");
+    rename("caf\u{e9}", "cafe\u{301}");
+    world.sync();
+    if folds {
+        // It is the same directory, so what was built there is still good.
+        assert_eq!(world.read_copy("src/out.log").as_deref(), Some("built"));
+        assert_eq!(world.mtime("src/lib.rs"), before);
+    }
+    assert_eq!(world.sync(), NOTHING);
+}
+
 #[test]
 fn names_that_differ_only_in_case() {
     let world = World::new();
+    if folds_case(world.dir.path()) {
+        eprintln!("skipped: the disk doesn't tell case apart");
+        return;
+    }
     world.write("A", "x");
     world.commit("second");
     git(&world.repo(), &["config", "core.ignorecase", "true"]);
@@ -1255,6 +1346,10 @@ fn names_that_differ_only_in_case() {
 #[test]
 fn an_index_with_names_that_differ_only_in_case() {
     let world = World::new();
+    if folds_case(world.dir.path()) {
+        eprintln!("skipped: the disk doesn't tell case apart");
+        return;
+    }
     for path in ["X", "x", "Y", "y"] {
         world.write(path, path);
     }

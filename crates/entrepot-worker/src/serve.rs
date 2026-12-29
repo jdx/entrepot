@@ -15,7 +15,7 @@ use entrepot_core::protocol::{
 use entrepot_core::size::Size;
 use entrepot_core::{Hash, Kind, Manifest};
 use entrepot_snapshot::apply::{self, Source};
-use entrepot_snapshot::{Applied, BadContent, CopyDir, Objects};
+use entrepot_snapshot::{Applied, BadContent, BadName, CopyDir, Objects};
 use jdx_err::{Context as _, Result, bail, ensure};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -406,7 +406,7 @@ impl<'a> Server<'a> {
         let apply = || apply::apply(tree, &request.manifest, &request.git, source, &keep_going);
         apply().or_else(|error| {
             self.link.check()?;
-            if error.is::<BadContent>() || is_disk_full(&error) {
+            if error.is::<BadContent>() || error.is::<BadName>() || is_disk_full(&error) {
                 return Err(error);
             }
             // Something in the copy is in the way. Copies are disposable.
