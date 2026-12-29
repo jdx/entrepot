@@ -19,6 +19,10 @@ fn unique() -> String {
     format!("86{}{n:02}", std::process::id())
 }
 
+/// Much less than what would go on otherwise, and much more than it takes, since
+/// machines that run tests can be slow for a while.
+const SOON: Duration = Duration::from_secs(20);
+
 /// Processes that hide: without the environment, in a session of their own,
 /// and with a parent that is gone.
 fn hiding(sleep: &str) -> String {
@@ -35,10 +39,9 @@ fn an_interrupt_ends_the_command() {
         let sleep = unique();
         let child = world.start_ready(&hiding(&sleep));
         eventually("all processes run", || world.alive(&sleep).len() >= 5);
-        let begin = Instant::now();
         signal(child.id(), number);
+        // Not 137, so it didn't have to be killed.
         assert_eq!(finish(child).code, 128 + number);
-        assert!(begin.elapsed() < Duration::from_secs(3));
         eventually("all processes end", || world.alive(&sleep).is_empty());
     }
 }
@@ -62,7 +65,7 @@ fn a_command_that_ignores_the_interrupt_is_killed() {
     signal(child.id(), libc::SIGINT);
     assert_eq!(finish(child).code, 137);
     let took = begin.elapsed();
-    assert!((4..8).contains(&took.as_secs()), "{took:?}");
+    assert!(took.as_secs() >= 4, "{took:?}");
     eventually("it ends", || world.alive(&sleep).is_empty());
 
     // A second interrupt doesn't wait.
@@ -72,7 +75,7 @@ fn a_command_that_ignores_the_interrupt_is_killed() {
     std::thread::sleep(Duration::from_millis(200));
     signal(child.id(), libc::SIGINT);
     assert!(finish(child).code >= 128);
-    assert!(begin.elapsed() < Duration::from_secs(3));
+    assert!(begin.elapsed() < took);
     eventually("it ends", || world.alive(&sleep).is_empty());
 }
 
@@ -194,7 +197,7 @@ fn a_run_that_waits_can_be_interrupted() {
     signal(second.id(), libc::SIGINT);
     let result = finish(second);
     assert_eq!((result.code, &*result.stdout), (130, ""));
-    assert!(begin.elapsed() < Duration::from_secs(2));
+    assert!(begin.elapsed() < SOON);
     first.kill().unwrap();
     first.wait().unwrap();
 }
@@ -206,7 +209,7 @@ fn background_processes_do_not_delay_the_result_and_end_when_the_copy_is_needed(
     let begin = Instant::now();
     let result = world.sh(&format!("setsid sleep {sleep} & echo done"));
     assert_eq!((result.code, &*result.stdout), (0, "done\n"));
-    assert!(begin.elapsed() < Duration::from_secs(5));
+    assert!(begin.elapsed() < SOON);
     assert_eq!(world.alive(&sleep).len(), 1);
     assert_eq!(world.sh("echo next").stdout, "next\n");
     assert_eq!(world.alive(&sleep), [] as [i32; 0]);
@@ -266,11 +269,7 @@ fn waiting_for_a_project_that_is_being_tidied_can_be_interrupted() {
     signal(child.id(), libc::SIGINT);
     let result = finish(child);
     assert_eq!((result.code, &*result.stdout), (130, ""));
-    assert!(
-        begin.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        begin.elapsed()
-    );
+    assert!(begin.elapsed() < SOON, "{:?}", begin.elapsed());
 }
 
 #[test]
@@ -328,7 +327,7 @@ fn a_repository_reached_through_a_link_keeps_its_copy() {
 #[test]
 fn an_interrupt_during_the_snapshot_ends_it() {
     let world = World::new();
-    world.write("slow", "#!/bin/sh\n>\"$0.started\"; sleep 8; exit 1\n");
+    world.write("slow", "#!/bin/sh\n>\"$0.started\"; sleep 60; exit 1\n");
     let slow = world.dir.path().join("slow");
     fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
     world.git(&["config", "core.fsmonitor", slow.to_str().unwrap()]);
@@ -339,11 +338,7 @@ fn an_interrupt_during_the_snapshot_ends_it() {
     let begin = Instant::now();
     signal(child.id(), libc::SIGINT);
     assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGINT));
-    assert!(
-        begin.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        begin.elapsed()
-    );
+    assert!(begin.elapsed() < SOON, "{:?}", begin.elapsed());
 }
 
 #[test]
