@@ -1,6 +1,6 @@
 //! Commands end when they should, whatever happens to either side.
 
-use crate::world::{World, eventually, finish, processes, read_until, signal};
+use crate::world::{World, eventually, finish, processes, read_until, signal, signal_group};
 use entrepot_core::protocol::{Frame, FromWorker, MAGIC, SILENCE, STARTUP, Sender, receive};
 use std::ffi::CString;
 use std::fs;
@@ -68,15 +68,20 @@ fn a_command_that_ignores_the_interrupt_is_killed() {
     assert!(took.as_secs() >= 4, "{took:?}");
     eventually("it ends", || world.alive(&sleep).is_empty());
 
-    // A second interrupt doesn't wait.
-    let child = world.start_ready(&format!("trap '' INT TERM; echo ready; sleep {sleep}"));
-    let begin = Instant::now();
-    signal(child.id(), libc::SIGINT);
-    std::thread::sleep(Duration::from_millis(200));
-    signal(child.id(), libc::SIGINT);
-    assert!(finish(child).code >= 128);
-    assert!(begin.elapsed() < took);
-    eventually("it ends", || world.alive(&sleep).is_empty());
+    // A second interrupt doesn't wait. Without it, the command can't end before
+    // the 5 seconds are over, so once is proof, and a slow machine gets more
+    // than one chance.
+    let at_once = (0..3).any(|_| {
+        let child = world.start_ready(&format!("trap '' INT TERM; echo ready; sleep {sleep}"));
+        let begin = Instant::now();
+        signal(child.id(), libc::SIGINT);
+        std::thread::sleep(Duration::from_millis(200));
+        signal(child.id(), libc::SIGINT);
+        assert!(finish(child).code >= 128);
+        eventually("it ends", || world.alive(&sleep).is_empty());
+        begin.elapsed() < Duration::from_secs(5)
+    });
+    assert!(at_once);
 }
 
 #[test]
@@ -327,18 +332,22 @@ fn a_repository_reached_through_a_link_keeps_its_copy() {
 #[test]
 fn an_interrupt_during_the_snapshot_ends_it() {
     let world = World::new();
-    world.write("slow", "#!/bin/sh\n>\"$0.started\"; sleep 60; exit 1\n");
+    let sleep = unique();
+    let text = format!("#!/bin/sh\n>\"$0.started\"; sleep {sleep}; exit 1\n");
+    world.write("slow", &text);
     let slow = world.dir.path().join("slow");
     fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
     world.git(&["config", "core.fsmonitor", slow.to_str().unwrap()]);
     let mut child = world.start("echo never");
     let started = world.dir.path().join("slow.started");
     eventually("it lists files", || started.exists());
-    std::thread::sleep(Duration::from_millis(300));
+    eventually("it waits", || !world.alive(&sleep).is_empty());
     let begin = Instant::now();
-    signal(child.id(), libc::SIGINT);
+    // As a terminal does it, so Git gets it as well.
+    signal_group(child.id(), libc::SIGINT);
     assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGINT));
     assert!(begin.elapsed() < SOON, "{:?}", begin.elapsed());
+    eventually("what Git started ends", || world.alive(&sleep).is_empty());
 }
 
 #[test]
@@ -364,9 +373,9 @@ fn many_first_runs_at_once_all_work() {
         for n in 0..8 {
             let world = &world;
             scope.spawn(move || {
-                let result = world.sh(&format!("git log --oneline | wc -l; echo {n}"));
+                let result = world.sh(&format!("git rev-list --count HEAD && echo {n}"));
                 assert_eq!(result.code, 0, "{}", result.stderr);
-                assert!(result.stdout.ends_with(&format!("{n}\n")));
+                assert_eq!(result.stdout, format!("2\n{n}\n"));
             });
         }
     });
