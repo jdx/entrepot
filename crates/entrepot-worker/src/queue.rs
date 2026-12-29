@@ -82,7 +82,7 @@ impl Ticket {
                 _ => format!("waiting for its turn ({running} running, {ahead} ahead)"),
             }));
         }
-        if let Some(free) = config::memory("MemAvailable")
+        if let Some(free) = config::memory().map(|memory| memory.available)
             && free < config.min_free_memory
         {
             return Ok(Turn::Wait(format!(

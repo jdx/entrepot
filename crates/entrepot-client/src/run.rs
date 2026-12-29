@@ -378,6 +378,7 @@ struct Shared {
 
 /// Wait until nobody can write to `pipe` any more, whether or not everything in
 /// it has been read.
+#[cfg(not(target_os = "macos"))]
 fn wait_until_closed(pipe: &OwnedFd) {
     let mut poll = libc::pollfd {
         fd: pipe.as_raw_fd(),
@@ -388,6 +389,48 @@ fn wait_until_closed(pipe: &OwnedFd) {
     while unsafe { libc::poll(&mut poll, 1, -1) } < 0
         && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
     {}
+}
+
+/// Wait until nobody can write to `pipe` any more, whether or not everything in
+/// it has been read. Here `poll` doesn't tell while there is something to read.
+#[cfg(target_os = "macos")]
+fn wait_until_closed(pipe: &OwnedFd) {
+    // SAFETY: no memory is involved, and the result is checked.
+    let queue = match unsafe { libc::kqueue() } {
+        -1 => return,
+        // SAFETY: it was just opened, and nothing else has it.
+        fd => unsafe { OwnedFd::from_raw_fd(fd) },
+    };
+    // SAFETY: an all-zero `kevent` is a valid value of that plain C struct.
+    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+    event.ident = pipe.as_raw_fd() as usize;
+    event.filter = libc::EVFILT_READ;
+    // Tell once for each change, not again and again for what is still unread.
+    event.flags = libc::EV_ADD | libc::EV_CLEAR;
+    let mut changes = 1;
+    loop {
+        let change = event;
+        // SAFETY: `change` and `event` are one valid entry each, and there is
+        // no timeout.
+        let count = unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                &raw const change,
+                changes,
+                &raw mut event,
+                1,
+                std::ptr::null(),
+            )
+        };
+        if count > 0 {
+            if event.flags & (libc::EV_EOF | libc::EV_ERROR) != 0 {
+                return;
+            }
+            changes = 0;
+        } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return;
+        }
+    }
 }
 
 struct Session<'a> {

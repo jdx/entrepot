@@ -79,7 +79,7 @@ impl Config {
         };
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
         let disk = Space::of(root)?.total;
-        let memory = memory("MemTotal").unwrap_or(0);
+        let memory = memory().map_or(0, |memory| memory.total);
         let max_size = file.max_size.map_or((disk / 5).min(100 * GIB), |s| s.0);
         let expand = |p: PathBuf| p.strip_prefix("~").map(|rest| home.join(rest)).unwrap_or(p);
         Ok(Self {
@@ -112,16 +112,48 @@ impl Config {
     }
 }
 
-/// A value from `/proc/meminfo`, in bytes.
-pub fn memory(name: &str) -> Option<u64> {
+/// Bytes of memory in this machine, and how many of them a command could get
+/// without pushing others out.
+#[derive(Debug, Clone, Copy)]
+pub struct Memory {
+    pub total: u64,
+    pub available: u64,
+}
+
+#[cfg(target_os = "macos")]
+pub fn memory() -> Option<Memory> {
+    let total = crate::process::sysctl::<u64>(c"hw.memsize")?;
+    // What `memory_pressure` prints, in percent.
+    let level = crate::process::sysctl::<libc::c_int>(c"kern.memorystatus_level")?;
+    let level = u64::try_from(level).ok()?.min(100);
+    Some(Memory {
+        total,
+        available: total / 100 * level,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn memory() -> Option<Memory> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = info.lines().find_map(|l| l.strip_prefix(name))?;
-    let kib: u64 = line
-        .trim_start_matches(':')
-        .trim()
-        .strip_suffix("kB")?
-        .trim()
-        .parse()
-        .ok()?;
-    Some(kib * 1024)
+    let value = |name: &str| -> Option<u64> {
+        let line = info.lines().find_map(|line| line.strip_prefix(name))?;
+        let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+        Some(kib * 1024)
+    };
+    Some(Memory {
+        total: value("MemTotal:")?,
+        available: value("MemAvailable:")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_is_known() {
+        let memory = memory().unwrap();
+        assert!(memory.total > GIB / 4, "{memory:?}");
+        assert!(memory.available > 0 && memory.available <= memory.total);
+    }
 }

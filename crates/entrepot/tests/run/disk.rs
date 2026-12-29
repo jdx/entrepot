@@ -85,7 +85,8 @@ fn a_run_that_adds_too_much_is_stopped() {
     let config = "min_free = '1MiB'\nmin_free_memory = '1MiB'\n";
     world.worker_config(&format!("{config}max_run_size = '20MiB'\n"));
     let fill = |file: &str, mib: u32, seconds: u32| {
-        let script = format!("head -c {mib}M /dev/zero >{file}; sleep {seconds}; echo done");
+        let bytes = mib << 20;
+        let script = format!("head -c {bytes} /dev/zero >{file}; sleep {seconds}; echo done");
         world.sh(&script)
     };
     assert_eq!(fill("a.ignored", 15, 1).stdout, "done\n");
@@ -110,7 +111,7 @@ fn only_what_a_run_adds_counts_and_all_of_it() {
     let world = World::new();
     world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
     for file in ["a", "b"] {
-        world.sh(&format!("head -c 15M /dev/zero >{file}.ignored"));
+        world.sh(&format!("head -c 15728640 /dev/zero >{file}.ignored"));
         eventually("it settles", || !busy(&world));
     }
     // Links take no space, also those in the other directory.
@@ -118,7 +119,7 @@ fn only_what_a_run_adds_counts_and_all_of_it() {
     assert_eq!(result.stdout, "done\n", "{}", result.stderr);
     eventually("it settles", || !busy(&world));
     // This one writes at once.
-    let result = world.sh("head -c 25M /dev/zero >c.ignored; sleep 60; echo done");
+    let result = world.sh("head -c 26214400 /dev/zero >c.ignored; sleep 60; echo done");
     assert_eq!((result.code, &*result.stdout), (125, ""));
     assert!(
         result.stderr.contains("one run may add 20.0 MiB"),
@@ -132,16 +133,20 @@ fn what_a_run_only_opens_does_not_count_as_added() {
     let world = World::new();
     world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
     for script in [
-        "mkdir a.ignored; head -c 15M /dev/zero >a.ignored/1",
-        "head -c 15M /dev/zero >a.ignored/2; chmod 0 a.ignored",
+        "mkdir a.ignored; head -c 15728640 /dev/zero >a.ignored/1",
+        "head -c 15728640 /dev/zero >a.ignored/2; chmod 0 a.ignored",
     ] {
         let result = world.sh(script);
         assert_eq!(result.code, 0, "{}", result.stderr);
         eventually("it settles", || !busy(&world));
     }
-    let result =
-        world.sh("stat -c %a a.ignored; chmod 700 a.ignored; ls a.ignored; sleep 2; echo done");
-    assert_eq!(result.stdout, "0\n1\n2\ndone\n", "{}", result.stderr);
+    let result = world
+        .sh("ls -ld a.ignored | cut -c1-10; chmod 700 a.ignored; ls a.ignored; sleep 2; echo done");
+    assert_eq!(
+        result.stdout, "d---------\n1\n2\ndone\n",
+        "{}",
+        result.stderr
+    );
 }
 
 #[test]
@@ -149,13 +154,13 @@ fn closed_directories_hide_nothing_that_a_run_adds() {
     let world = World::new();
     world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
     for script in [
-        "mkdir a.ignored; head -c 15M /dev/zero >a.ignored/1",
-        "head -c 15M /dev/zero >a.ignored/2; chmod 0 a.ignored",
+        "mkdir a.ignored; head -c 15728640 /dev/zero >a.ignored/1",
+        "head -c 15728640 /dev/zero >a.ignored/2; chmod 0 a.ignored",
     ] {
         assert_eq!(world.sh(script).code, 0);
         eventually("it settles", || !busy(&world));
     }
-    let result = world.sh("head -c 25M /dev/zero >b.ignored; sleep 20; echo done");
+    let result = world.sh("head -c 26214400 /dev/zero >b.ignored; sleep 20; echo done");
     assert_eq!((result.code, &*result.stdout), (125, ""));
 }
 
@@ -164,19 +169,19 @@ fn what_a_snapshot_deletes_makes_no_room_for_a_run() {
     let world = World::new();
     world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
     for file in ["a", "b"] {
-        let script = format!("head -c 15M /dev/zero >{file}.ignored");
+        let script = format!("head -c 15728640 /dev/zero >{file}.ignored");
         assert_eq!(world.sh(&script).code, 0);
         eventually("it settles", || !busy(&world));
     }
     // Now they aren't ignored any more, and so they go.
     world.write("repo/.gitignore", "");
-    let result = world.sh("ls *.ignored; head -c 25M /dev/zero >c; sleep 20; echo done");
+    let result = world.sh("ls *.ignored; head -c 26214400 /dev/zero >c; sleep 20; echo done");
     assert_eq!((result.code, &*result.stdout), (125, ""));
 }
 
 #[test]
 fn closing_and_linking_does_not_change_what_a_run_may_add() {
-    let add = "head -c 25M /dev/zero >b.ignored; sleep 20; echo done";
+    let add = "head -c 26214400 /dev/zero >b.ignored; sleep 20; echo done";
     let cases = [
         // How a run begins that finds 15 MiB in each of two directories, what it
         // does then, and whether that is stopped.
@@ -200,8 +205,8 @@ fn closing_and_linking_does_not_change_what_a_run_may_add() {
         ),
         // It is closed only after it was measured during the run.
         (
-            "mkdir f.ignored; head -c 15M /dev/zero >f.ignored/a; sleep 2; chmod 0 f.ignored",
-            "head -c 15M /dev/zero >b.ignored; sleep 20; echo done",
+            "mkdir f.ignored; head -c 15728640 /dev/zero >f.ignored/a; sleep 2; chmod 0 f.ignored",
+            "head -c 15728640 /dev/zero >b.ignored; sleep 20; echo done",
             true,
         ),
     ];
@@ -213,7 +218,7 @@ fn closing_and_linking_does_not_change_what_a_run_may_add() {
                     "min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'",
                 );
                 for dir in ["d.ignored", "e.ignored"] {
-                    let script = format!("mkdir {dir}; head -c 15M /dev/zero >{dir}/a");
+                    let script = format!("mkdir {dir}; head -c 15728640 /dev/zero >{dir}/a");
                     assert_eq!(world.sh(&script).code, 0);
                     eventually("it settles", || !busy(&world));
                 }
@@ -231,35 +236,35 @@ fn closing_and_linking_does_not_change_what_a_run_may_add() {
 
 #[test]
 fn what_an_update_replaces_does_not_change_what_a_run_may_add() {
-    let add = "head -c 25M /dev/zero >b.ignored; sleep 20; echo done";
+    let add = "head -c 26214400 /dev/zero >b.ignored; sleep 20; echo done";
     let cases = [
         // What a command leaves, what the next one does, and whether that is
         // stopped. Each of the first ones goes when the copy is updated.
         (
-            "git init -q d; head -c 15M /dev/zero >d/a; ln d/a d/b",
+            "git init -q d; head -c 15728640 /dev/zero >d/a; ln d/a d/b",
             add,
             true,
         ),
         (
-            "mkdir -p .git/logs; head -c 15M /dev/zero >.git/logs/a",
+            "mkdir -p .git/logs; head -c 15728640 /dev/zero >.git/logs/a",
             add,
             true,
         ),
         (
-            "cd ../..; rm -r work; head -c 15M /dev/zero >work",
+            "cd ../..; rm -r work; head -c 15728640 /dev/zero >work",
             add,
             true,
         ),
         (
-            "d=$PWD; cd ..; rm -r $d; head -c 15M /dev/zero >$d",
+            "d=$PWD; cd ..; rm -r $d; head -c 15728640 /dev/zero >$d",
             add,
             true,
         ),
         // This was never in the copy.
         (
             "mkdir -p ~/other/objects; rm -r .git; ln -s ~/other .git; \
-             head -c 15M /dev/zero | tee ~/other/objects/a >~/other/objects/b; \
-             head -c 15M /dev/zero >d.ignored",
+             head -c 15728640 /dev/zero | tee ~/other/objects/a >~/other/objects/b; \
+             head -c 15728640 /dev/zero >d.ignored",
             "sleep 2; echo done",
             false,
         ),
@@ -272,7 +277,7 @@ fn what_an_update_replaces_does_not_change_what_a_run_may_add() {
                     "min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'",
                 );
                 // Together they are more than one run may add.
-                for script in ["head -c 15M /dev/zero >c.ignored", leave] {
+                for script in ["head -c 15728640 /dev/zero >c.ignored", leave] {
                     assert_eq!(world.sh(script).code, 0, "{leave}");
                     eventually("it settles", || !busy(&world));
                 }
@@ -298,14 +303,17 @@ fn what_is_deleted_from_an_inherited_copy_makes_no_room_for_a_run() {
     };
     world.git(&["worktree", "add", "-q", "--detach", "../first"]);
     for file in ["a", "b"] {
-        let result = run("first", &format!("head -c 15M /dev/zero >{file}.ignored"));
+        let result = run(
+            "first",
+            &format!("head -c 15728640 /dev/zero >{file}.ignored"),
+        );
         assert_eq!(result.code, 0, "{}", result.stderr);
     }
     world.git(&["worktree", "remove", "--force", "../first"]);
     world.git(&["worktree", "add", "-q", "--detach", "../second"]);
     let result = run(
         "second",
-        "ls *.ignored; head -c 25M /dev/zero >c.ignored; sleep 60; echo done",
+        "ls *.ignored; head -c 26214400 /dev/zero >c.ignored; sleep 60; echo done",
     );
     assert_eq!((result.code, &*result.stdout), (125, ""));
     assert!(
@@ -339,9 +347,9 @@ fn what_could_not_be_measured_before_a_run_does_not_count_as_added() {
                 for i in $(seq 24); do n=$(printf %0200d $i); mkdir -p $n; cd -P $n; done";
     let cases = [
         ("mv a $top/a.ignored; mv b $top/b.ignored; sleep 2", false),
-        ("head -c 25M /dev/zero >$top/c.ignored; sleep 20", true),
+        ("head -c 26214400 /dev/zero >$top/c.ignored; sleep 20", true),
         (
-            "mv a $top/a.ignored; head -c 25M /dev/zero >$top/c.ignored; sleep 20",
+            "mv a $top/a.ignored; head -c 26214400 /dev/zero >$top/c.ignored; sleep 20",
             true,
         ),
     ];
@@ -353,7 +361,7 @@ fn what_could_not_be_measured_before_a_run_does_not_count_as_added() {
                     "min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'",
                 );
                 for file in ["a", "b"] {
-                    let result = world.sh(&format!("{down}; head -c 15M /dev/zero >{file}"));
+                    let result = world.sh(&format!("{down}; head -c 15728640 /dev/zero >{file}"));
                     assert_eq!(result.code, 0, "{}", result.stderr);
                     eventually("it settles", || !busy(&world));
                 }
@@ -634,7 +642,7 @@ fn a_project_may_have_the_name_of_any_file_of_entrepot() {
                 "--",
                 "sh",
                 "-c",
-                "echo x >>n.ignored; wc -l <n.ignored; cat file",
+                "echo x >>n.ignored; grep -c x n.ignored; cat file",
             ]);
             command.current_dir(world.dir.path().join(name));
             let result = crate::world::Result::from(command.output().unwrap());
@@ -759,9 +767,15 @@ fn something_that_cannot_be_deleted_does_not_stop_the_tidying() {
 fn a_tool_that_hangs_does_not_stop_the_tidying_for_good() {
     let world = World::new();
     let sleep = format!("60.98{}", std::process::id());
+    // macOS doesn't tell the session.
+    let session = if cfg!(target_os = "macos") {
+        "pgid"
+    } else {
+        "sid"
+    };
     world.worker_config(&format!(
         "min_free = '1MiB'\nmin_free_memory = '1MiB'\n\
-         [shared.big]\npath = '~/big'\nmax_size = '1KiB'\nclean = ['sh', '-c', 'echo $$ $(ps -o sid= -p $$) >~/session; sleep {sleep} & sleep {sleep}']\n",
+         [shared.big]\npath = '~/big'\nmax_size = '1KiB'\nclean = ['sh', '-c', 'echo $$ $(ps -o {session}= -p $$) >~/session; sleep {sleep} & sleep {sleep}']\n",
     ));
     world.write("worker/big/file", &"x".repeat(100_000));
     world.sh("true");

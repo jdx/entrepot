@@ -7,6 +7,7 @@ use entrepot_core::protocol::{
 use jdx_err::{Result, bail};
 use std::fs::File;
 use std::io::{self, Read};
+use std::mem::ManuallyDrop;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
@@ -56,15 +57,17 @@ impl Link {
             state: Mutex::default(),
             silence: Silence::default(),
         });
-        let mut input = Listener {
+        // Never closed: `hang_up` puts something else in its place, maybe while
+        // the thread below ends. Closing it then would close that.
+        let mut input = ManuallyDrop::new(Listener {
             reader: input,
             silence: link.silence.clone(),
-        };
+        });
         // Bounded, so that a slow disk slows the sender down.
         let (tx, rx) = mpsc::sync_channel(8);
         let reader = Arc::clone(&link);
         std::thread::spawn(move || {
-            let _ = reader.read(&mut input, &tx);
+            let _ = reader.read(&mut *input, &tx);
             reader.stop(Stop::Gone);
         });
         let beat = Arc::clone(&link);

@@ -65,7 +65,7 @@ projects/<project>/
 
 There is no daemon and nothing to install. One process serves one connection. Processes coordinate through file locks, which the kernel releases however a process ends.
 
-Commands get a temporary directory of their own, `/tmp/entrepot-<id>`, which is deleted afterwards.
+Commands get a temporary directory of their own, `/tmp/entrepot-<id>`, which is deleted afterwards. On macOS it is in `/private/tmp`, because the path of a Unix socket has to be short, and there is a file `entrepot-<id>.processes` beside it.
 
 ## The environment
 
@@ -99,6 +99,8 @@ Commands run at a lower priority than other work on the machine.
 Before the command is sent, there is nothing to pass a signal to, and it just ends `entrepot`. Git may be listing files here at that moment. Ctrl-C in a terminal reaches it too. After a signal to `entrepot` alone, it ends when it is done or when it next writes to the closed pipe.
 
 Killing covers all processes of a run, including those in sessions of their own, those that lost their parent and those that cleared their environment. After the worker's process was killed, the next run can miss two kinds: one that has both a session of its own and a cleared environment, and one that ends after a few milliseconds and starts its successor each time.
+
+On macOS, orphans can't be adopted, and the system hides the environment of its own programs, such as `sh`. But every process has a number that is never used again until the next start, and it keeps the number of the process that started it. So the worker looks at the processes whenever one of the run starts another, and notes the numbers of all of them, also in a file for the next run. What can be missed is a process with a session of its own and without the marker, if the one that started it ended within a millisecond or two.
 
 Background processes that a command leaves behind don't delay its result. They may go on for ten minutes, or until the copy is needed. Build tools use this to tidy their caches.
 
@@ -149,7 +151,7 @@ The worker never connects back, and gets no credentials unless one is named with
 
 ## Limits
 
-- Both machines have to run Linux on the same kind of processor, and the worker needs Git.
+- Both machines have to run the same system, Linux or macOS, on the same kind of processor, and the worker needs Git. On macOS, copies aren't exact yet when names differ only in case or in the form of their accents.
 - `stdin` is empty, and there is no terminal.
 - The worktree has another path there. Tools that print absolute paths show that one.
 - Files that commands create aren't brought back.

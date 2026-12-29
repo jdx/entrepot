@@ -25,7 +25,7 @@ fn a_command_killed_by_a_signal_reports_it_like_a_shell() {
 
 #[test]
 fn a_lot_of_output_arrives_complete_and_in_order() {
-    let result = World::new().sh("seq 1 2000000");
+    let result = World::new().sh("seq -f %.0f 1 2000000");
     let mut lines = result.stdout.lines();
     assert!((1..=2_000_000).all(|n| lines.next() == Some(&n.to_string())));
     assert_eq!(lines.next(), None);
