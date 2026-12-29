@@ -166,8 +166,13 @@ impl<'a> Server<'a> {
         self.link.sender.send(&FromWorker::Stored)?;
 
         let begin = Instant::now();
+        let patience = Patience {
+            begin,
+            limit: request.max_wait,
+        };
         let mut told = false;
         let mut wait = || {
+            patience.check("another run in this worktree to finish")?;
             if !told {
                 self.link
                     .status("waiting for another run in this worktree to finish");
@@ -184,7 +189,7 @@ impl<'a> Server<'a> {
         copy.touch()?;
         let ticket = Ticket::take(&self.store)?;
         let reserve = growth::expected(&project, &self.config);
-        let reserve = self.wait_for_slot(&ticket, reserve)?;
+        let reserve = self.wait_for_slot(&ticket, reserve, &patience)?;
         let tmp = job::temp_dir(&ticket.job);
         let mut growth = Growth::new(&ticket, &copy, tmp, new, reserve, &self.config);
         let waited = begin.elapsed();
@@ -344,7 +349,7 @@ impl<'a> Server<'a> {
     }
 
     /// Returns how much space is reserved, which can be less than `reserve`.
-    fn wait_for_slot(&self, ticket: &Ticket, mut reserve: u64) -> Result<u64> {
+    fn wait_for_slot(&self, ticket: &Ticket, mut reserve: u64, patience: &Patience) -> Result<u64> {
         let mut told = String::new();
         let mut made_room: Option<Instant> = None;
         let mut full: Option<Instant> = None;
@@ -370,6 +375,7 @@ impl<'a> Server<'a> {
                             // The run that gave up its slot may still hold its copy.
                             made_room = None;
                             self.link.check()?;
+                            patience.check("disk space")?;
                             std::thread::sleep(Duration::from_millis(100));
                             continue;
                         }
@@ -388,6 +394,7 @@ impl<'a> Server<'a> {
             }
             for _ in 0..4 {
                 self.link.check()?;
+                patience.check(told.trim_start_matches("waiting for "))?;
                 std::thread::sleep(Duration::from_millis(25));
             }
         }
@@ -570,6 +577,24 @@ impl<'a> Server<'a> {
         }
         copy.write("tools", &config.hex())?;
         Ok(())
+    }
+}
+
+/// How long a run may wait before its command starts.
+struct Patience {
+    begin: Instant,
+    limit: Option<Duration>,
+}
+
+impl Patience {
+    fn check(&self, what: &str) -> Result<()> {
+        match self.limit {
+            Some(limit) if self.begin.elapsed() >= limit => bail!(
+                "gave up after waiting {} seconds for {what}, so the command was not started",
+                limit.as_secs()
+            ),
+            _ => Ok(()),
+        }
     }
 }
 

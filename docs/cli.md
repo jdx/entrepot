@@ -41,6 +41,12 @@ Examples:
 - **`-e --env <NAME[=VALUE]>`** — Also send this environment variable; its value is the one set here unless `=VALUE` follows
 - **`-i --include <PATH>`** — Also send this file or directory although Git ignores it
 - **`--fresh`** — Start from an empty copy, without earlier build output
+- **`--max-wait <SECONDS>`** — Give up if the command can't start within this many seconds
+
+  Counts while the run waits for another one or for a slot. Giving up is a failure of entrepot, and the command is not started.
+- **`--not-started <CODE>`** — Exit code for a failure of entrepot after which the command certainly didn't start, instead of 125
+
+  A program that calls entrepot can then run the command in another way. 125 still means that it may have started. Use a code that the command itself doesn't end with.
 - **`-q --quiet`** — Print only errors besides the command's output
 - **`-v --verbose`** — Print where the time goes
 - **`-h --help`** — Print help

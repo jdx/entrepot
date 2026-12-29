@@ -16,11 +16,11 @@ use signal_hook::iterator::Signals;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write as _};
-use std::os::fd::FromRawFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -35,6 +35,32 @@ pub struct RunOptions {
     pub fresh: bool,
     pub quiet: bool,
     pub verbose: bool,
+    /// Give up if the command can't start within this time.
+    pub max_wait: Option<Duration>,
+}
+
+/// What [`set_not_started`] chose, or 0.
+static NOT_STARTED: AtomicI32 = AtomicI32::new(0);
+
+/// The worker has had all it needs to start the command. From then on only the
+/// worker can say that it didn't.
+static MAY_HAVE_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Choose the exit code for a failure of entrepot after which the command
+/// certainly didn't start.
+pub fn set_not_started(code: u8) -> Result<()> {
+    ensure!(code != 0, "`--not-started 0` would look like success");
+    NOT_STARTED.store(code.into(), Ordering::SeqCst);
+    Ok(())
+}
+
+/// The exit code to end with when entrepot itself failed.
+pub fn failure_code() -> i32 {
+    match NOT_STARTED.load(Ordering::SeqCst) {
+        0 => FAILED,
+        _ if MAY_HAVE_STARTED.load(Ordering::SeqCst) => FAILED,
+        code => code,
+    }
 }
 
 /// How often to start over when files change while they are being sent.
@@ -79,14 +105,15 @@ static INTERRUPTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 /// Like [`interrupted`], for when the connection has just closed. Whoever stops
 /// a whole tree of processes may get to `ssh` a moment before they get to us. A
 /// signal from longer ago isn't why it closed.
-fn interrupted_just_now() -> Option<i32> {
-    let closed = Instant::now();
+fn interrupted_just_now(closed: Option<Instant>) -> Option<i32> {
+    let now = Instant::now();
+    let closed = closed.unwrap_or(now);
     loop {
         let at = *INTERRUPTED_AT.lock().unwrap_or_else(|e| e.into_inner());
         if at.is_some_and(|at| closed.saturating_duration_since(at) < Duration::from_secs(1)) {
             return interrupted();
         }
-        if closed.elapsed() > Duration::from_millis(500) {
+        if now.elapsed() > Duration::from_millis(500) {
             return None;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -179,6 +206,7 @@ fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Atte
         },
         project,
         fresh: options.fresh,
+        max_wait: options.max_wait,
     };
     let ready = begin.elapsed();
     session.forward_signals()?;
@@ -343,6 +371,23 @@ struct Shared {
     silence: Silence,
     /// The worker sent the command's result, or we no longer want one.
     over: AtomicBool,
+    /// When the connection closed. We may read that much later, because nothing
+    /// is read while whoever takes our output is slow.
+    closed: Mutex<Option<Instant>>,
+}
+
+/// Wait until nobody can write to `pipe` any more, whether or not everything in
+/// it has been read.
+fn wait_until_closed(pipe: &OwnedFd) {
+    let mut poll = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one valid entry.
+    while unsafe { libc::poll(&mut poll, 1, -1) } < 0
+        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+    {}
 }
 
 struct Session<'a> {
@@ -368,7 +413,15 @@ impl<'a> Session<'a> {
             sender: Sender::new(connection.stdin),
             silence: Silence::default(),
             over: AtomicBool::new(false),
+            closed: Mutex::new(None),
         });
+        if let Ok(pipe) = connection.stdout.get_ref().as_fd().try_clone_to_owned() {
+            let watch = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                wait_until_closed(&pipe);
+                *watch.closed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            });
+        }
         let beat = Arc::clone(&shared);
         std::thread::spawn(move || {
             while beat.sender.send(&ToWorker::Ping).is_ok() {
@@ -411,7 +464,7 @@ impl<'a> Session<'a> {
                     say(&format!(
                         "entrepot: error: worker `{name}` stopped answering, so the command has no result"
                     ));
-                    std::process::exit(FAILED);
+                    std::process::exit(failure_code());
                 }
             }
         });
@@ -488,9 +541,11 @@ impl<'a> Session<'a> {
 
     fn converse(&self, snapshot: Option<&Snapshot>) -> Result<Answer> {
         let mut closed = [false; 2];
+        let mut started = false;
         loop {
             let Some(frame) = self.next()? else {
-                return match interrupted_just_now() {
+                let closed = *self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
+                return match interrupted_just_now(closed) {
                     Some(code) => Ok(Answer::Exit(code)),
                     None => Err(self.lost()),
                 };
@@ -520,21 +575,24 @@ impl<'a> Session<'a> {
                         }
                     }
                     FromWorker::Status(message) => self.note(&message),
-                    FromWorker::Started(started) => {
+                    FromWorker::Started(how) => {
+                        started = true;
                         if self.options.verbose {
                             self.note(&format!(
                                 "running on {} in {} copy: waited {:.2}s, prepared in {:.2}s ({} written, {} deleted)",
                                 self.worker.name,
-                                if started.new_copy { "a new" } else { "its" },
-                                started.waited.as_secs_f64(),
-                                started.prepared.as_secs_f64(),
-                                started.written,
-                                started.deleted,
+                                if how.new_copy { "a new" } else { "its" },
+                                how.waited.as_secs_f64(),
+                                how.prepared.as_secs_f64(),
+                                how.written,
+                                how.deleted,
                             ));
                         }
                     }
                     FromWorker::Exit(exit) => return Ok(Answer::Exit(exit.code())),
                     FromWorker::Failed(message) => {
+                        // It says so before it starts the command.
+                        MAY_HAVE_STARTED.store(started, Ordering::SeqCst);
                         bail!("on worker `{}`: {message}", self.worker.name)
                     }
                     FromWorker::Cleaned { copies, bytes } => {
@@ -586,7 +644,11 @@ impl<'a> Session<'a> {
             }
             self.upload_pack(snapshot, tips, have)?;
         }
-        self.send(&ToWorker::Sent)?;
+        MAY_HAVE_STARTED.store(true, Ordering::SeqCst);
+        if !still_open(self.shared.sender.send(&ToWorker::Sent))? {
+            // The worker never got it, so it is still waiting for it.
+            MAY_HAVE_STARTED.store(false, Ordering::SeqCst);
+        }
         Ok(None)
     }
 

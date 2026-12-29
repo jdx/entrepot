@@ -79,7 +79,7 @@ System libraries aren't sent or installed. If a project needs one that the worke
 
 ## Waiting
 
-A second run in the same worktree waits for the first, because both need the same copy. It keeps the snapshot from when it was started. Runs in other worktrees go on at the same time, up to `max_jobs`. They start in the order they arrived, and only while enough memory and disk space are available. entrepot says what a run is waiting for. It never skips the command.
+A second run in the same worktree waits for the first, because both need the same copy. It keeps the snapshot from when it was started. Runs in other worktrees go on at the same time, up to `max_jobs`. They start in the order they arrived, and only while enough memory and disk space are available. entrepot says what a run is waiting for. It never skips the command. `--max-wait` sets a limit in seconds, for a caller that would rather do something else than wait; reaching it is a failure of entrepot.
 
 Commands run at a lower priority than other work on the machine.
 
@@ -109,6 +109,8 @@ The command's exit code is passed through. If a signal ended it, the code is 128
 **Exit code 125 with a message starting with `entrepot: error:` means that entrepot failed and the command has no result.** That includes mistakes in the arguments of `entrepot run`, and a disk that fills up while a command runs. The command would fail with an error that looks like its own, or skip what it can't write and succeed, so entrepot watches free space and reports this instead. It watches the disks that hold its own directory and the command's temporary directory, not others that a command may write to.
 
 A command can end with 125 too. entrepot then says so in the last line: `entrepot: the command itself ended with exit code 125`.
+
+**A caller may want to run the command itself when entrepot can't.** It must not do that after 125, since the command may have started, or even finished. With `--not-started 75`, entrepot ends with 75 instead when the command certainly didn't start: the worker couldn't be reached, the connection was lost before everything was sent, or the worker said that it gave up earlier. If the connection is lost later than that, only the worker knows, so it stays 125.
 
 A program that doesn't exist on the worker gives 127, and one that can't be executed 126.
 

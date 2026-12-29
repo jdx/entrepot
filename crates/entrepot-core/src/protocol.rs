@@ -87,6 +87,8 @@ pub struct RunRequest {
     pub command: Command,
     /// Start from an empty copy.
     pub fresh: bool,
+    /// Fail instead of waiting longer than this for the copy and a slot.
+    pub max_wait: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

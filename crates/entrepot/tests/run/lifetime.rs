@@ -141,6 +141,68 @@ fn an_interrupt_that_also_closes_the_connection_is_still_an_interrupt() {
     eventually("it ends", || world.alive(&sleep).is_empty());
 }
 
+/// Start a command that writes without end, and wait until every buffer on the
+/// way is full and nothing more fits.
+fn start_blocked(world: &World, before: &str) -> std::process::Child {
+    let count = world.dir.path().join("count");
+    let child = world.start_ready(&format!(
+        "{before}echo ready; while head -c 65536 /dev/zero; do echo >>'{}'; done",
+        count.display()
+    ));
+    let written = || std::fs::metadata(&count).map_or(0, |file| file.len());
+    eventually("the output is blocked", || {
+        // A command that only got no CPU for a while has not filled the pipe.
+        let before = written();
+        std::thread::sleep(Duration::from_millis(500));
+        is_full(child.stdout.as_ref().unwrap()) && written() == before
+    });
+    child
+}
+
+/// Whether nothing more fits into the pipe that this is the reading end of.
+fn is_full(pipe: &std::process::ChildStdout) -> bool {
+    // Only a writing end can tell, and this opens another one.
+    let writer = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", pipe.as_raw_fd()))
+        .unwrap();
+    let mut poll = libc::pollfd {
+        fd: writer.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one valid entry, and `writer` is still open.
+    unsafe { libc::poll(&mut poll, 1, 0) == 0 }
+}
+
+#[test]
+fn an_interrupt_counts_although_slow_output_hides_that_the_connection_closed() {
+    let world = World::new();
+    let mut child = start_blocked(&world, "");
+    signal(server(&world), libc::SIGKILL);
+    signal(child.id(), libc::SIGTERM);
+    std::thread::sleep(Duration::from_secs(2));
+    let mut out = child.stdout.take().unwrap();
+    std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+    let result = finish(child);
+    assert_eq!(result.code, 143, "{}", result.stderr);
+}
+
+#[test]
+fn slow_output_does_not_make_an_old_interrupt_recent() {
+    let world = World::new();
+    let mut child = start_blocked(&world, "trap '' INT; ");
+    signal(child.id(), libc::SIGINT);
+    std::thread::sleep(Duration::from_millis(1500));
+    signal(server(&world), libc::SIGKILL);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut out = child.stdout.take().unwrap();
+    std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+    let result = finish(child);
+    assert_eq!(result.code, 125, "{}", result.stderr);
+}
+
 #[test]
 fn an_old_interrupt_does_not_hide_a_lost_connection() {
     let world = World::new();

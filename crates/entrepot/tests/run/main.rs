@@ -4,6 +4,7 @@ mod cargo;
 mod disk;
 mod leaks;
 mod lifetime;
+mod not_started;
 mod output;
 mod sshd;
 mod tools;

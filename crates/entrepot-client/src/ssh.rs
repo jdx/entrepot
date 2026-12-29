@@ -1,8 +1,7 @@
 //! Reaching the worker, and putting entrepot there the first time.
 
-use crate::FAILED;
 use crate::config::Worker;
-use crate::run::say;
+use crate::run::{failure_code, say};
 use entrepot_core::protocol::{CHUNK, MAGIC, NEED_BINARY, STARTUP};
 use entrepot_core::{Hash, sh_quote};
 use jdx_err::{Context as _, Result, bail, ensure};
@@ -142,7 +141,7 @@ impl Patience {
                             let _ = said.send(());
                         });
                         let _ = wait.recv_timeout(Duration::from_secs(1));
-                        std::process::exit(FAILED);
+                        std::process::exit(failure_code());
                     }
                 }
             }
