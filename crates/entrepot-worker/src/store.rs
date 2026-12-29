@@ -263,6 +263,9 @@ impl Store {
     }
 }
 
+/// Ends a recorded size if something in the copy is closed.
+const CLOSED: &str = " closed";
+
 /// Copies whose worktree is gone, then the longest unused.
 pub fn by_usefulness(mut copies: Vec<Copy>) -> Vec<Copy> {
     copies.sort_by_key(|copy| (copy.owner().is_some(), copy.last_used()));
@@ -564,9 +567,11 @@ impl Copy {
         self.last_used().elapsed().unwrap_or_default()
     }
 
-    /// Its size when it was last measured, unless it was used since.
+    /// Its size when it was last measured, unless it was used since. Not if
+    /// something in it is closed, since the size doesn't tell how much that is.
     pub fn known_size(&self) -> Option<u64> {
-        self.recorded_size(self.last_used())
+        let (bytes, closed) = self.recorded_size(self.last_used())?;
+        (!closed).then_some(bytes)
     }
 
     /// Its size when it was last measured, measuring it if it was used since.
@@ -574,7 +579,7 @@ impl Copy {
         // Before measuring: what a run changes meanwhile isn't in the result,
         // and the run marks the copy as used when it ends.
         let used = self.last_used();
-        if let Some(bytes) = self.recorded_size(used) {
+        if let Some((bytes, _)) = self.recorded_size(used) {
             return bytes;
         }
         let mut measured = disk::measure(&self.dir, false);
@@ -587,20 +592,23 @@ impl Copy {
         // Too small a size would hide the copy from the limits until it is used
         // again.
         if !measured.partial {
-            self.record_size(used, measured.bytes);
+            self.record_size(used, measured.bytes, !measured.closed.is_empty());
         }
         measured.bytes
     }
 
-    fn recorded_size(&self, used: SystemTime) -> Option<u64> {
+    /// The size, and whether something in it is closed.
+    fn recorded_size(&self, used: SystemTime) -> Option<(u64, bool)> {
         let text = self.read("size")?;
         let (bytes, of) = text.split_once(' ')?;
-        (of == stamp(used)).then(|| bytes.parse().ok())?
+        let closed = of.strip_suffix(CLOSED);
+        (closed.unwrap_or(of) == stamp(used)).then_some((bytes.parse().ok()?, closed.is_some()))
     }
 
     /// `used` tells which use of the copy the size belongs to.
-    fn record_size(&self, used: SystemTime, bytes: u64) {
-        let _ = self.write("size", &format!("{bytes} {}", stamp(used)));
+    fn record_size(&self, used: SystemTime, bytes: u64, closed: bool) {
+        let closed = if closed { CLOSED } else { "" };
+        let _ = self.write("size", &format!("{bytes} {}{closed}", stamp(used)));
     }
 
     pub fn delete_if_idle(&self) -> Result<bool> {
@@ -715,7 +723,7 @@ mod tests {
         let copy = choose(&project, "a", &["a"]).copy;
         let used = copy.last_used();
         let early = copy.size();
-        assert_eq!(copy.recorded_size(used), Some(early));
+        assert_eq!(copy.recorded_size(used), Some((early, false)));
         fs::write(copy.dir.join("output"), vec![1; 100_000]).unwrap();
         // At once, though the clock of a filesystem ticks slowly.
         for _ in 0..20 {
@@ -724,7 +732,7 @@ mod tests {
             assert_ne!(copy.last_used(), before);
         }
         // Whoever measured during the run may only get to this now.
-        copy.record_size(used, early);
+        copy.record_size(used, early, false);
         assert!(copy.size() >= early + 100_000);
     }
 

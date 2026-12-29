@@ -390,6 +390,12 @@ fn stat(pid: libc::pid_t) -> Option<(char, libc::pid_t, libc::pid_t)> {
     Some((state, parent, session))
 }
 
+/// Whether a process that was sent `SIGSTOP` runs none of its own code any more.
+fn halted(pid: libc::pid_t) -> bool {
+    // `D` waits in the kernel, and stops before it gets back out of it.
+    stat(pid).is_none_or(|(state, ..)| matches!(state, 'T' | 't' | 'D' | 'Z' | 'X'))
+}
+
 /// Kill all of a run's processes, including any they start meanwhile. Gives up
 /// on one that the kernel can't end, such as one waiting for a broken disk.
 pub fn kill_all(id: &str) {
@@ -409,11 +415,12 @@ pub fn kill_all(id: &str) {
         // Stop all of them first. Else a shell whose program is killed before it
         // would go on with the next line of its script.
         let mut running = processes.clone();
-        running.retain(|pid| !stopped.contains(pid));
+        running.retain(|pid| !stopped.contains(pid) || !halted(*pid));
         if !running.is_empty() && start.elapsed() < Duration::from_secs(1) {
             send(&running, libc::SIGSTOP);
             stopped.extend(running);
-            // They may have started others before that.
+            // It takes a moment, and they may have started others before that.
+            std::thread::sleep(Duration::from_millis(1));
             continue;
         }
         send(&processes, libc::SIGKILL);

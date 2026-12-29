@@ -2,7 +2,7 @@
 //! reserved, and a limit while it runs.
 
 use crate::config::Config;
-use crate::disk;
+use crate::disk::{Closed, Measured, Walk};
 use crate::queue::Ticket;
 use crate::store::{Copy, ProjectDir};
 use entrepot_core::size::Size;
@@ -10,7 +10,10 @@ use entrepot_core::write_atomic;
 use eyre::Result;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const PAUSE: Duration = if cfg!(debug_assertions) {
@@ -36,10 +39,39 @@ fn earlier(project: &ProjectDir) -> Option<u64> {
         .ok()
 }
 
-fn measure(dirs: [PathBuf; 2], open: bool) -> Receiver<u64> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || tx.send(disk::usage_together(&dirs, open)));
-    rx
+/// Measures on the side, until this is dropped.
+struct Measuring {
+    begin: Instant,
+    result: Receiver<Measured>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Measuring {
+    fn start(dirs: [PathBuf; 2], walk: Walk) -> Self {
+        let (tx, result) = mpsc::channel();
+        let stop = walk.stop.clone();
+        let thread = std::thread::spawn(move || {
+            let _ = tx.send(walk.measure(&dirs));
+        });
+        Self {
+            begin: Instant::now(),
+            result,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Measuring {
+    /// Waits until directories that were opened are closed again. This process
+    /// may end right after it.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// What a run has added so far. Measuring takes a while in a large copy, so it
@@ -53,7 +85,8 @@ pub struct Growth<'a> {
     before: Option<u64>,
     most: u64,
     next: Instant,
-    measuring: Option<(Instant, Receiver<u64>)>,
+    measuring: Option<Measuring>,
+    closed: Closed,
 }
 
 impl<'a> Growth<'a> {
@@ -74,21 +107,25 @@ impl<'a> Growth<'a> {
             most: 0,
             next: Instant::now() + PAUSE,
             measuring: None,
+            closed: Closed::new(),
         }
     }
 
     /// Call this when the copy is ready, before the command starts. If the size
     /// isn't known, it is measured now, since what the command writes before that
-    /// wouldn't count. That includes what is in closed directories, as in a size
-    /// that is known, since the command may open them.
+    /// wouldn't count. That includes what is in closed directories, since the
+    /// command may open them.
     pub fn ready(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
         if self.before.is_some() {
             return Ok(());
         }
-        let measured = measure(self.dirs.clone(), true);
+        let measuring = Measuring::start(self.dirs.clone(), Walk::opening());
         loop {
-            match measured.recv_timeout(Duration::from_millis(50)) {
-                Ok(size) => self.before = Some(size),
+            match measuring.result.recv_timeout(Duration::from_millis(50)) {
+                Ok(measured) => {
+                    self.before = Some(measured.bytes);
+                    self.closed = measured.closed;
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     check()?;
                     continue;
@@ -101,14 +138,15 @@ impl<'a> Growth<'a> {
 
     /// Call this often. Returns why the run has to be stopped.
     pub fn check(&mut self) -> Option<String> {
-        let Some((begin, measured)) = &self.measuring else {
+        let Some(measuring) = &self.measuring else {
             if Instant::now() >= self.next {
-                self.measuring = Some((Instant::now(), measure(self.dirs.clone(), false)));
+                let walk = Walk::knowing(self.closed.clone());
+                self.measuring = Some(Measuring::start(self.dirs.clone(), walk));
             }
             return None;
         };
-        let size = match measured.try_recv() {
-            Ok(size) => size,
+        let size = match measuring.result.try_recv() {
+            Ok(measured) => measured.bytes,
             Err(TryRecvError::Empty) => return None,
             // It failed, and 0 would make everything that is there look new.
             Err(TryRecvError::Disconnected) => {
@@ -117,7 +155,7 @@ impl<'a> Growth<'a> {
                 return None;
             }
         };
-        self.next = Instant::now() + PAUSE.max(begin.elapsed() * 20);
+        self.next = Instant::now() + PAUSE.max(measuring.begin.elapsed() * 20);
         self.measuring = None;
         let added = self.add(size);
         // Only an estimate for others, so not worth failing for.
@@ -146,5 +184,35 @@ impl<'a> Growth<'a> {
         let earlier = earlier(project).unwrap_or(0);
         let most = self.most.max(earlier - earlier / 20);
         let _ = write_atomic(&project.dir.join("growth"), most.to_string().as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn directories_are_closed_again_when_measuring_is_given_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        fs::create_dir(&closed).unwrap();
+        for i in 0..5000 {
+            fs::write(closed.join(i.to_string()), "").unwrap();
+        }
+        let set = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode));
+        let mode = || fs::metadata(&closed).unwrap().permissions().mode() & 0o777;
+        let mut caught = false;
+        for _ in 0..100 {
+            set(0).unwrap();
+            let dirs = [dir.path().to_owned(), dir.path().join("missing")];
+            let measuring = Measuring::start(dirs, Walk::opening());
+            while mode() == 0 && !measuring.thread.as_ref().unwrap().is_finished() {}
+            caught |= mode() != 0;
+            drop(measuring);
+            assert_eq!(mode(), 0);
+        }
+        assert!(caught);
+        set(0o700).unwrap();
     }
 }

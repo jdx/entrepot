@@ -1,12 +1,14 @@
 //! Free space and the size of directories.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Space {
@@ -53,73 +55,127 @@ pub fn usage(path: &Path) -> u64 {
     measure(path, false).bytes
 }
 
-/// What directories take together. A file with links in several counts once.
-/// `open` is as for [`measure`].
-pub fn usage_together(paths: &[PathBuf], open: bool) -> u64 {
-    let (mut linked, mut measured) = (HashSet::new(), Measured::default());
-    for path in paths {
-        add(path, open, &mut linked, &mut measured);
-    }
-    measured.bytes
-}
-
 /// Whether both are on the same filesystem, and so share its free space.
 pub fn same(a: &Path, b: &Path) -> bool {
     let device = |path| fs::metadata(path).map(|meta| meta.dev());
     matches!((device(a), device(b)), (Ok(a), Ok(b)) if a == b)
 }
 
+/// Device and inode.
+type Id = (u64, u64);
+
+/// What closed directories contain. Files with several links are left out, since
+/// they may count elsewhere.
+pub type Closed = HashMap<Id, u64>;
+
 #[derive(Debug, Default)]
 pub struct Measured {
     pub bytes: u64,
     /// Something could not be looked into, so it takes more than `bytes`.
     pub partial: bool,
+    /// The directories that were opened.
+    pub closed: Closed,
 }
 
 /// What a directory takes on disk. With `open`, directories that a command
 /// closed are opened for a moment, so nothing may be running there.
 pub fn measure(path: &Path, open: bool) -> Measured {
-    let mut measured = Measured::default();
-    add(path, open, &mut HashSet::new(), &mut measured);
-    measured
+    let walk = if open {
+        Walk::opening()
+    } else {
+        Walk::default()
+    };
+    walk.measure(&[path.to_owned()])
 }
 
-fn add(path: &Path, open: bool, linked: &mut HashSet<(u64, u64)>, to: &mut Measured) {
-    let vanished = |e: &io::Error| {
-        use io::ErrorKind::{NotADirectory, NotFound};
-        matches!(e.kind(), NotFound | NotADirectory)
-    };
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) => {
-            to.partial |= !vanished(&e);
-            return;
+/// How to measure directories.
+#[derive(Default)]
+pub struct Walk {
+    open: bool,
+    known: Closed,
+    /// Ends it early. What was opened is closed again.
+    pub stop: Arc<AtomicBool>,
+    linked: HashSet<Id>,
+    /// The part of the size that files with several links have no share in.
+    unlinked: u64,
+    measured: Measured,
+}
+
+impl Walk {
+    /// Open closed directories for a moment. Nothing may be running there.
+    pub fn opening() -> Self {
+        Self {
+            open: true,
+            ..Self::default()
         }
-    };
-    // Cargo links its output into place, which takes space only once.
-    if !meta.is_dir() && meta.nlink() > 1 && !linked.insert((meta.dev(), meta.ino())) {
-        return;
     }
-    to.bytes += meta.blocks() * 512;
-    if !meta.is_dir() {
-        return;
+
+    /// Leave closed directories alone, but count what they are known to contain.
+    pub fn knowing(known: Closed) -> Self {
+        Self {
+            known,
+            ..Self::default()
+        }
     }
-    let mode = meta.mode() & 0o7777;
-    let set = |mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
-    let opened = open && mode & 0o500 != 0o500 && set(mode | 0o700).is_ok();
-    match fs::read_dir(path) {
-        Ok(entries) => {
-            for entry in entries {
-                match entry {
-                    Ok(entry) => add(&entry.path(), open, linked, to),
-                    Err(_) => to.partial = true,
+
+    /// What directories take together. A file with links in several counts once.
+    pub fn measure(mut self, paths: &[PathBuf]) -> Measured {
+        for path in paths {
+            self.add(path);
+        }
+        self.measured
+    }
+
+    /// Returns false if there is something that can't be looked at.
+    fn add(&mut self, path: &Path) -> bool {
+        let vanished = |e: &io::Error| {
+            use io::ErrorKind::{NotADirectory, NotFound};
+            matches!(e.kind(), NotFound | NotADirectory)
+        };
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.measured.partial |= !vanished(&e);
+                return vanished(&e);
+            }
+        };
+        let id = (meta.dev(), meta.ino());
+        let size = meta.blocks() * 512;
+        if meta.is_dir() || meta.nlink() == 1 {
+            self.unlinked += size;
+        } else if !self.linked.insert(id) {
+            // Cargo links its output into place, which takes space only once.
+            return true;
+        }
+        self.measured.bytes += size;
+        if !meta.is_dir() {
+            return true;
+        }
+        let mode = meta.mode() & 0o7777;
+        let set = |mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        let opened = self.open && mode & 0o500 != 0o500 && set(mode | 0o700).is_ok();
+        let before = self.unlinked;
+        let mut seen = true;
+        match fs::read_dir(path) {
+            Ok(entries) => {
+                for entry in entries {
+                    if self.stop.load(Ordering::Relaxed) {
+                        self.measured.partial = true;
+                        break;
+                    }
+                    seen &= entry.is_ok_and(|entry| self.add(&entry.path()));
                 }
             }
+            Err(e) => seen = vanished(&e),
         }
-        Err(e) => to.partial |= !vanished(&e),
-    }
-    if opened {
-        let _ = set(mode);
+        self.measured.partial |= !seen;
+        if opened {
+            let _ = set(mode);
+            self.measured.closed.insert(id, self.unlinked - before);
+        } else if !seen {
+            self.measured.bytes += self.known.get(&id).unwrap_or(&0);
+        }
+        true
     }
 }
 
@@ -162,6 +218,9 @@ mod tests {
             assert_eq!((opened.bytes, opened.partial), (full, false), "{mode:o}");
             let after = fs::metadata(&closed).unwrap().mode() & 0o777;
             assert_eq!(after, mode, "it is as it was");
+            let walk = Walk::knowing(opened.closed);
+            let known = walk.measure(&[dir.path().to_owned()]).bytes;
+            assert_eq!(known, full, "{mode:o}");
         }
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!measure(&dir.path().join("missing"), false).partial);

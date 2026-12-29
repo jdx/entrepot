@@ -148,6 +148,31 @@ fn what_a_run_only_opens_does_not_count_as_added() {
 }
 
 #[test]
+fn closed_directories_hide_nothing_that_a_run_adds() {
+    let world = World::new();
+    world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
+    for script in [
+        "mkdir a.ignored; head -c 15M /dev/zero >a.ignored/1",
+        "head -c 15M /dev/zero >a.ignored/2; chmod 0 a.ignored",
+    ] {
+        assert_eq!(world.sh(script).code, 0);
+        eventually("it settles", || !busy(&world));
+    }
+    let size = world.in_copies("../../size").pop().unwrap();
+    for known in [true, false] {
+        eventually("it is measured", || size.exists());
+        if !known {
+            fs::remove_file(&size).unwrap();
+        }
+        let result = world.sh("head -c 25M /dev/zero >b.ignored; sleep 20; echo done");
+        assert_eq!((result.code, &*result.stdout), (125, ""), "{known}");
+        eventually("it settles", || !busy(&world));
+        assert_eq!(world.sh("rm b.ignored").code, 0);
+        eventually("it settles", || !busy(&world));
+    }
+}
+
+#[test]
 fn what_is_deleted_from_an_inherited_copy_makes_no_room_for_a_run() {
     let world = World::new();
     world.worker_config("min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'");
