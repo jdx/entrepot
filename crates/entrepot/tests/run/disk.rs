@@ -117,8 +117,7 @@ fn only_what_a_run_adds_counts_and_all_of_it() {
     let result = world.sh("ln *.ignored $TMPDIR/; sleep 2; echo done");
     assert_eq!(result.stdout, "done\n", "{}", result.stderr);
     eventually("it settles", || !busy(&world));
-    // The size isn't known, as after a crash, and the command writes at once.
-    fs::remove_file(world.in_copies("../../size").pop().unwrap()).unwrap();
+    // This one writes at once.
     let result = world.sh("head -c 25M /dev/zero >c.ignored; sleep 60; echo done");
     assert_eq!((result.code, &*result.stdout), (125, ""));
     assert!(
@@ -140,8 +139,6 @@ fn what_a_run_only_opens_does_not_count_as_added() {
         assert_eq!(result.code, 0, "{}", result.stderr);
         eventually("it settles", || !busy(&world));
     }
-    // The size isn't known, as after a crash.
-    fs::remove_file(world.in_copies("../../size").pop().unwrap()).unwrap();
     let result =
         world.sh("stat -c %a a.ignored; chmod 700 a.ignored; ls a.ignored; sleep 2; echo done");
     assert_eq!(result.stdout, "0\n1\n2\ndone\n", "{}", result.stderr);
@@ -158,18 +155,8 @@ fn closed_directories_hide_nothing_that_a_run_adds() {
         assert_eq!(world.sh(script).code, 0);
         eventually("it settles", || !busy(&world));
     }
-    let size = world.in_copies("../../size").pop().unwrap();
-    for known in [true, false] {
-        eventually("it is measured", || size.exists());
-        if !known {
-            fs::remove_file(&size).unwrap();
-        }
-        let result = world.sh("head -c 25M /dev/zero >b.ignored; sleep 20; echo done");
-        assert_eq!((result.code, &*result.stdout), (125, ""), "{known}");
-        eventually("it settles", || !busy(&world));
-        assert_eq!(world.sh("rm b.ignored").code, 0);
-        eventually("it settles", || !busy(&world));
-    }
+    let result = world.sh("head -c 25M /dev/zero >b.ignored; sleep 20; echo done");
+    assert_eq!((result.code, &*result.stdout), (125, ""));
 }
 
 #[test]
@@ -185,6 +172,61 @@ fn what_a_snapshot_deletes_makes_no_room_for_a_run() {
     world.write("repo/.gitignore", "");
     let result = world.sh("ls *.ignored; head -c 25M /dev/zero >c; sleep 20; echo done");
     assert_eq!((result.code, &*result.stdout), (125, ""));
+}
+
+#[test]
+fn what_an_update_replaces_does_not_change_what_a_run_may_add() {
+    let add = "head -c 25M /dev/zero >b.ignored; sleep 20; echo done";
+    let cases = [
+        // What a command leaves, what the next one does, and whether that is
+        // stopped. Each of the first ones goes when the copy is updated.
+        (
+            "git init -q d; head -c 15M /dev/zero >d/a; ln d/a d/b",
+            add,
+            true,
+        ),
+        (
+            "mkdir -p .git/logs; head -c 15M /dev/zero >.git/logs/a",
+            add,
+            true,
+        ),
+        (
+            "cd ../..; rm -r work; head -c 15M /dev/zero >work",
+            add,
+            true,
+        ),
+        (
+            "d=$PWD; cd ..; rm -r $d; head -c 15M /dev/zero >$d",
+            add,
+            true,
+        ),
+        // This was never in the copy.
+        (
+            "mkdir -p ~/other/objects; rm -r .git; ln -s ~/other .git; \
+             head -c 15M /dev/zero | tee ~/other/objects/a >~/other/objects/b; \
+             head -c 15M /dev/zero >d.ignored",
+            "sleep 2; echo done",
+            false,
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (leave, next, stopped) in cases {
+            scope.spawn(move || {
+                let world = World::new();
+                world.worker_config(
+                    "min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'",
+                );
+                // Together they are more than one run may add.
+                for script in ["head -c 15M /dev/zero >c.ignored", leave] {
+                    assert_eq!(world.sh(script).code, 0, "{leave}");
+                    eventually("it settles", || !busy(&world));
+                }
+                let result = world.sh(next);
+                let expected = if stopped { (125, "") } else { (0, "done\n") };
+                assert_eq!((result.code, &*result.stdout), expected, "{leave}");
+            });
+        }
+    });
 }
 
 #[test]

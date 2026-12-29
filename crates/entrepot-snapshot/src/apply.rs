@@ -10,7 +10,7 @@
 //! edit was made there would otherwise look newer than the edit.
 
 use crate::git::{self, IndexEntry};
-use crate::tree::{self, Stat, lstat, remove_all, remove_unless_own, size};
+use crate::tree::{self, Stat, lstat, remove_all, remove_unless_own};
 use entrepot_core::protocol::GitState;
 use entrepot_core::{Entry, Hash, Kind, Manifest, RelPath, write_atomic};
 use eyre::{Context as _, Result, bail, ensure};
@@ -63,9 +63,6 @@ impl CopyDir {
 pub struct Applied {
     pub written: u64,
     pub deleted: u64,
-    /// About how many bytes more than before the copy takes on disk because of
-    /// this, or less if it is negative.
-    pub added: i64,
 }
 
 /// The content of a file that was sent is missing or damaged. Sending the
@@ -149,9 +146,7 @@ pub fn apply(
     prepare_scan(copy, &git.excludes)?;
     remove_extra(copy, manifest, &mut writer)?;
     keep_going()?;
-    writer.applied.added -= size(&root.join(".git/objects"));
     reset_git(&root, git, source.objects)?;
-    writer.applied.added += size(&root.join(".git/objects"));
 
     let applied = writer.applied;
     if applied.written > 0 {
@@ -270,16 +265,10 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// [`remove_all`], counting the space.
-    fn remove_all(&mut self, path: &Path) -> io::Result<()> {
-        self.applied.added -= size(path);
-        remove_all(path)
-    }
-
     fn make_dir(&mut self, dir: &Path) -> Result<()> {
         let full = self.root.join(dir);
         if !usable_dir(&full)? {
-            self.remove_all(&full)?;
+            remove_all(&full)?;
             fs::create_dir(&full)?;
         }
         self.real_dirs.insert(dir.to_owned());
@@ -301,7 +290,6 @@ impl Writer<'_> {
                 }
             }
             Some(_) => {
-                self.applied.added -= size(&full);
                 fs::remove_file(&full)
                     .or_else(|_| remove_all(&full))
                     .wrap_err_with(|| format!("could not delete `{path}`"))?;
@@ -337,12 +325,7 @@ impl Writer<'_> {
             if self.may_stay(entry, &stat, known) && self.already_right(entry, &full, &meta)? {
                 return Ok(Stat::of(&fs::symlink_metadata(&full)?));
             }
-            if meta.is_file() {
-                // Renaming over it replaces it.
-                self.applied.added -= size(&full);
-            } else {
-                self.remove_all(&full)?;
-            }
+            remove_unless_file(&full, &meta)?;
             self.real_dirs
                 .retain(|dir| !dir.starts_with(entry.path.as_path()));
         }
@@ -358,7 +341,6 @@ impl Writer<'_> {
                 self.write(hash, *size, *mode)?;
                 fs::rename(&self.incoming, &full)?;
                 self.applied.written += 1;
-                self.applied.added += tree::size(&full);
             }
         }
         Ok(Stat::of(&fs::symlink_metadata(&full)?))
@@ -464,6 +446,14 @@ pub fn usable_dir(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Renaming over a file replaces it, so only other things have to go first.
+fn remove_unless_file(full: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    if meta.is_file() {
+        return Ok(());
+    }
+    remove_all(full)
+}
+
 /// Create the empty repository for [`list`], with the snapshot's ignore rules.
 fn prepare_scan(copy: &CopyDir, excludes: &[u8]) -> Result<()> {
     let scan = copy.scan();
@@ -501,8 +491,7 @@ fn remove_extra(copy: &CopyDir, manifest: &Manifest, writer: &mut Writer<'_>) ->
     for _ in 0..100 {
         let mut again = false;
         for path in git::split_nul(&list(copy, &[])?) {
-            if let Some(dir) = like_git(copy, path) {
-                writer.remove_all(&dir)?;
+            if remove_like_git(copy, path)? {
                 writer.applied.deleted += 1;
                 continue;
             }
@@ -510,10 +499,10 @@ fn remove_extra(copy: &CopyDir, manifest: &Manifest, writer: &mut Writer<'_>) ->
                 let rel = RelPath::new(dir)?;
                 writer.reachable(&rel)?;
                 if manifest.has_below(dir) || manifest.get(dir).is_some() {
-                    writer.remove_all(&copy.tree().join(rel.as_path()).join(".git"))?;
+                    remove_all(&copy.tree().join(rel.as_path()).join(".git"))?;
                     again = true;
                 } else {
-                    writer.remove_all(&copy.tree().join(rel.as_path()))?;
+                    remove_all(&copy.tree().join(rel.as_path()))?;
                     writer.prune_above(&rel);
                 }
                 writer.applied.deleted += 1;
@@ -529,13 +518,15 @@ fn remove_extra(copy: &CopyDir, manifest: &Manifest, writer: &mut Writer<'_>) ->
     bail!("could not clear the repositories that a command left in the copy")
 }
 
-/// The directory that a command left under a name such as `.GIT`, if `path` is
-/// below that. No snapshot has such a path, because on some filesystems it is
-/// `.git`.
-fn like_git(copy: &CopyDir, path: &[u8]) -> Option<PathBuf> {
+/// Delete what a command left under a name such as `.GIT`, if `path` is below
+/// that. No snapshot has such a path, because on some filesystems it is `.git`.
+fn remove_like_git(copy: &CopyDir, path: &[u8]) -> Result<bool> {
     let first = path.split(|b| *b == b'/').next().unwrap_or_default();
     let like_git = first != b".git" && first.eq_ignore_ascii_case(b".git");
-    like_git.then(|| copy.tree().join(OsStr::from_bytes(first)))
+    if like_git {
+        remove_all(&copy.tree().join(OsStr::from_bytes(first)))?;
+    }
+    Ok(like_git)
 }
 
 /// Whether the repository of [`prepare_scan`] is there, without links.
@@ -585,8 +576,7 @@ pub fn hand_over(copy: &CopyDir) -> Result<()> {
     }
     let ignored = list(copy, &["--ignored", "--directory"])?;
     for path in git::split_nul(&ignored) {
-        if let Some(dir) = like_git(copy, path) {
-            remove_all(&dir)?;
+        if remove_like_git(copy, path)? {
             continue;
         }
         let path = path.strip_suffix(b"/").unwrap_or(path);

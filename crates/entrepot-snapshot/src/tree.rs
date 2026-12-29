@@ -86,24 +86,6 @@ pub fn remove_all(path: &Path) -> io::Result<()> {
     }
 }
 
-/// About what `path` takes on disk, at least: a file with another name may
-/// still be there under that, and closed directories are not looked into.
-pub(crate) fn size(path: &Path) -> i64 {
-    let Ok(Some(meta)) = lstat(path) else {
-        return 0;
-    };
-    if !meta.is_dir() && meta.nlink() > 1 {
-        return 0;
-    }
-    let mut size = i64::try_from(meta.blocks() * 512).unwrap_or(i64::MAX);
-    if meta.is_dir() {
-        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
-            size = size.saturating_add(self::size(&entry.path()));
-        }
-    }
-    size
-}
-
 /// Delete what is at `path` unless it is a file that has no other name. Files
 /// of entrepot are like that. A command can put something else in their place:
 /// a link to a file that isn't entrepot's, or a pipe, which can't be read.

@@ -81,7 +81,8 @@ pub struct Growth<'a> {
     dirs: [PathBuf; 2],
     reserved: u64,
     limit: u64,
-    /// The size at the start, once it is known.
+    /// The size at the start, once it is known. 0 for a new copy, so that all of
+    /// it counts.
     before: Option<u64>,
     most: u64,
     next: Instant,
@@ -94,7 +95,7 @@ impl<'a> Growth<'a> {
         ticket: &'a Ticket,
         copy: &Copy,
         tmp: PathBuf,
-        before: Option<u64>,
+        new: bool,
         reserved: u64,
         config: &Config,
     ) -> Self {
@@ -103,7 +104,7 @@ impl<'a> Growth<'a> {
             dirs: [copy.dir.clone(), tmp],
             reserved,
             limit: config.max_run_size,
-            before,
+            before: new.then_some(0),
             most: 0,
             next: Instant::now() + PAUSE,
             measuring: None,
@@ -111,15 +112,10 @@ impl<'a> Growth<'a> {
         }
     }
 
-    /// The copy takes this much more than before because of its new snapshot. That
-    /// isn't what the command adds.
-    pub fn updated(&mut self, added: i64) {
-        self.before = self.before.map(|size| size.saturating_add_signed(added));
-    }
-
-    /// Call this when the copy is ready, before the command starts. If the size
-    /// isn't known, it is measured now, since what the command writes before that
-    /// wouldn't count. That includes what is in closed directories, since the
+    /// Call this when the copy is ready, before the command starts. A copy that
+    /// was there before is measured now: what the command writes before that
+    /// wouldn't count, and earlier the update may still delete much. It takes
+    /// about a second for a million files. Closed directories count too, since the
     /// command may open them.
     pub fn ready(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
         if self.before.is_some() {

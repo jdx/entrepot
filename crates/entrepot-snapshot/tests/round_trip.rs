@@ -217,52 +217,7 @@ fn files(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
 const NOTHING: Applied = Applied {
     written: 0,
     deleted: 0,
-    added: 0,
 };
-
-/// Make files that take space in the copy. How much depends on the filesystem.
-fn big(path: &Path) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, vec![1; 1_000_000]).unwrap();
-}
-
-#[test]
-fn what_an_update_adds_on_disk_is_known() {
-    let world = World::new();
-    world.write("large", "small");
-    world.write("moved/a", "x");
-    world.sync();
-    let about = |world: &World, millions: i64| {
-        let added = world.sync().added;
-        let off = added - millions * 1_000_000;
-        assert!(off.abs() < 200_000, "{added} instead of {millions} million");
-    };
-    big(&world.repo().join("large"));
-    big(&world.repo().join("moved/a"));
-    about(&world, 2);
-    fs::rename(world.repo().join("moved"), world.repo().join("to")).unwrap();
-    about(&world, 0);
-    // What commands leave: a file, a directory in place of a file, Git
-    // repositories under several names, and objects.
-    let tree = world.copy().tree();
-    big(&tree.join("left"));
-    fs::remove_file(tree.join("to/a")).unwrap();
-    big(&tree.join("to/a/b"));
-    big(&tree.join("to/a/c.log"));
-    git(&tree, &["init", "-q", "nested"]);
-    big(&tree.join("nested/file"));
-    big(&tree.join(".GIT/file"));
-    big(&tree.join(".git/objects/file"));
-    // All six go, and `to/a` is written again.
-    about(&world, -5);
-    // Ignored files stay, until they aren't ignored any more.
-    big(&tree.join("some.log"));
-    about(&world, 0);
-    world.write(".gitignore", "/target\n.env\n");
-    about(&world, -1);
-    world.write("large", "small");
-    about(&world, -1);
-}
 
 #[test]
 fn uncommitted_changes_are_included() {

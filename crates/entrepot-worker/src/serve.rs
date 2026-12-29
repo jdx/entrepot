@@ -180,19 +180,13 @@ impl<'a> Server<'a> {
         let live = &request.live_worktrees;
         let chosen = project.choose(&request.worktree, live, self.began, &mut wait)?;
         let copy = chosen.copy;
-        let before = match chosen.origin {
-            _ if request.fresh => Some(0),
-            Origin::New => Some(0),
-            Origin::Own => copy.known_size(),
-            // Most of what is in it will be deleted.
-            Origin::Inherited => None,
-        };
+        let new = chosen.origin == Origin::New || request.fresh;
         copy.touch()?;
         let ticket = Ticket::take(&self.store)?;
         let reserve = growth::expected(&project, &self.config);
         let reserve = self.wait_for_slot(&ticket, reserve)?;
         let tmp = job::temp_dir(&ticket.job);
-        let mut growth = Growth::new(&ticket, &copy, tmp, before, reserve, &self.config);
+        let mut growth = Growth::new(&ticket, &copy, tmp, new, reserve, &self.config);
         let waited = begin.elapsed();
 
         let begin = Instant::now();
@@ -210,11 +204,8 @@ impl<'a> Server<'a> {
         };
         let applied = self.apply(&tree, &request, source)?;
         drop(sent);
-        if chosen.origin == Origin::Own && !request.fresh {
-            growth.updated(applied.added);
-        }
         let started = Started {
-            new_copy: chosen.origin == Origin::New || request.fresh,
+            new_copy: new,
             written: applied.written,
             deleted: applied.deleted,
             waited,
