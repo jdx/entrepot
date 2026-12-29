@@ -20,7 +20,7 @@ use std::os::fd::FromRawFd as _;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -35,6 +35,27 @@ pub struct RunOptions {
     pub fresh: bool,
     pub quiet: bool,
     pub verbose: bool,
+    /// Give up if the command can't start within this time.
+    pub max_wait: Option<Duration>,
+    /// The exit code for a failure of entrepot after which the command certainly
+    /// didn't start.
+    pub not_started: Option<u8>,
+}
+
+/// [`RunOptions::not_started`], or 0 without it.
+static NOT_STARTED: AtomicI32 = AtomicI32::new(0);
+
+/// The worker has had all it needs to start the command. From then on only the
+/// worker can say that it didn't.
+static MAY_HAVE_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// The exit code to end with when entrepot itself failed.
+pub fn failure_code() -> i32 {
+    match NOT_STARTED.load(Ordering::SeqCst) {
+        0 => FAILED,
+        _ if MAY_HAVE_STARTED.load(Ordering::SeqCst) => FAILED,
+        code => code,
+    }
 }
 
 /// How often to start over when files change while they are being sent.
@@ -44,6 +65,7 @@ const ATTEMPTS: u32 = 5;
 /// means that entrepot failed and the command has no result.
 pub fn run(worker: &Worker, options: &RunOptions) -> Result<i32> {
     ensure!(!options.command.is_empty(), "there is no command to run");
+    NOT_STARTED.store(options.not_started.unwrap_or(0).into(), Ordering::SeqCst);
     let dir = std::env::current_dir().wrap_err("could not find the current directory")?;
     for attempt in 1.. {
         let path = match attempt_run(worker, options, &dir)? {
@@ -179,6 +201,7 @@ fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Atte
         },
         project,
         fresh: options.fresh,
+        max_wait: options.max_wait,
     };
     let ready = begin.elapsed();
     session.forward_signals()?;
@@ -411,7 +434,7 @@ impl<'a> Session<'a> {
                     say(&format!(
                         "entrepot: error: worker `{name}` stopped answering, so the command has no result"
                     ));
-                    std::process::exit(FAILED);
+                    std::process::exit(failure_code());
                 }
             }
         });
@@ -488,6 +511,7 @@ impl<'a> Session<'a> {
 
     fn converse(&self, snapshot: Option<&Snapshot>) -> Result<Answer> {
         let mut closed = [false; 2];
+        let mut started = false;
         loop {
             let Some(frame) = self.next()? else {
                 return match interrupted_just_now() {
@@ -520,21 +544,24 @@ impl<'a> Session<'a> {
                         }
                     }
                     FromWorker::Status(message) => self.note(&message),
-                    FromWorker::Started(started) => {
+                    FromWorker::Started(how) => {
+                        started = true;
                         if self.options.verbose {
                             self.note(&format!(
                                 "running on {} in {} copy: waited {:.2}s, prepared in {:.2}s ({} written, {} deleted)",
                                 self.worker.name,
-                                if started.new_copy { "a new" } else { "its" },
-                                started.waited.as_secs_f64(),
-                                started.prepared.as_secs_f64(),
-                                started.written,
-                                started.deleted,
+                                if how.new_copy { "a new" } else { "its" },
+                                how.waited.as_secs_f64(),
+                                how.prepared.as_secs_f64(),
+                                how.written,
+                                how.deleted,
                             ));
                         }
                     }
                     FromWorker::Exit(exit) => return Ok(Answer::Exit(exit.code())),
                     FromWorker::Failed(message) => {
+                        // It says so before it starts the command.
+                        MAY_HAVE_STARTED.store(started, Ordering::SeqCst);
                         bail!("on worker `{}`: {message}", self.worker.name)
                     }
                     FromWorker::Cleaned { copies, bytes } => {
@@ -586,6 +613,7 @@ impl<'a> Session<'a> {
             }
             self.upload_pack(snapshot, tips, have)?;
         }
+        MAY_HAVE_STARTED.store(true, Ordering::SeqCst);
         self.send(&ToWorker::Sent)?;
         Ok(None)
     }

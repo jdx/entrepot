@@ -163,12 +163,7 @@ impl World {
     /// Start a command that says when it is ready.
     pub fn start_ready(&self, script: &str) -> Child {
         let mut child = self.start(script);
-        let mut line = String::new();
-        // Left open: closing it would tell the command to stop.
-        let mut out = BufReader::new(child.stdout.take().unwrap());
-        out.read_line(&mut line).unwrap();
-        assert_eq!(line, "ready\n");
-        child.stdout = Some(out.into_inner());
+        wait_ready(&mut child);
         child
     }
 
@@ -215,6 +210,17 @@ impl World {
     pub fn alive(&self, word: &str) -> Vec<i32> {
         processes(|cmdline| cmdline.contains(word) && !cmdline.contains("entrepot"))
     }
+}
+
+/// Wait until the command prints `ready`.
+#[track_caller]
+pub fn wait_ready(child: &mut Child) {
+    let mut line = String::new();
+    // Left open: closing it would tell the command to stop.
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    out.read_line(&mut line).unwrap();
+    assert_eq!(line, "ready\n");
+    child.stdout = Some(out.into_inner());
 }
 
 /// The processes on the worker that serve this world.

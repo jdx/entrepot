@@ -34,6 +34,22 @@ Examples:
         arg <PATH>
     }
     flag --fresh help="Start from an empty copy, without earlier build output"
+    flag --max-wait help="Give up if the command can't start within this many seconds" {
+        long_help #"""
+Give up if the command can't start within this many seconds
+
+Counts while the run waits for another one or for a slot. Giving up is a failure of entrepot, and the command is not started.
+"""#
+        arg <SECONDS>
+    }
+    flag --not-started help="Exit code for a failure of entrepot after which the command certainly didn't start, instead of 125" {
+        long_help #"""
+Exit code for a failure of entrepot after which the command certainly didn't start, instead of 125
+
+A program that calls entrepot can then run the command in another way. 125 still means that it may have started. Use a code that the command itself doesn't end with.
+"""#
+        arg <CODE>
+    }
     flag "-q --quiet" help="Print only errors besides the command's output" conflicts=--verbose
     flag "-v --verbose" help="Print where the time goes"
     flag "-h --help" help="Print help" action=help builtin=#true

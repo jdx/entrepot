@@ -1,11 +1,12 @@
 //! Run commands on another machine as if they ran here.
 
-use entrepot_client::{FAILED, RunOptions, config, say};
+use entrepot_client::{FAILED, RunOptions, config, failure_code, say};
 use jdx_err::{PanicHook, Renderer, Report, Result};
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 use usage_rs::{Args, Cli, Error, Subcommands};
 
 /// Run commands on another machine as if they ran here
@@ -70,6 +71,22 @@ struct Run {
     #[usage(long)]
     fresh: bool,
 
+    /// Give up if the command can't start within this many seconds
+    ///
+    /// Counts while the run waits for another one or for a slot. Giving up is a
+    /// failure of entrepot, and the command is not started.
+    #[usage(long, value_name = "SECONDS")]
+    max_wait: Option<u64>,
+
+    /// Exit code for a failure of entrepot after which the command certainly
+    /// didn't start, instead of 125
+    ///
+    /// A program that calls entrepot can then run the command in another way.
+    /// 125 still means that it may have started. Use a code that the command
+    /// itself doesn't end with.
+    #[usage(long, value_name = "CODE")]
+    not_started: Option<u8>,
+
     /// Print only errors besides the command's output
     #[usage(short, long, conflicts("--verbose"))]
     quiet: bool,
@@ -122,7 +139,7 @@ fn main() -> ExitCode {
             Ok(code) => Err(Report::exit(code)),
             Err(err) => {
                 say(&renderer.render(&err));
-                Err(Report::exit(FAILED))
+                Err(Report::exit(failure_code()))
             }
         },
         Err(message) => {
@@ -169,6 +186,8 @@ fn dispatch(command: Commands) -> Result<i32> {
                     fresh: run.fresh,
                     quiet: run.quiet,
                     verbose: run.verbose,
+                    max_wait: run.max_wait.map(Duration::from_secs),
+                    not_started: run.not_started,
                 },
             )
         }
