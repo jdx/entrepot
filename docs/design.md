@@ -28,7 +28,7 @@ It contains every file that Git tracks or would offer to add, with the bytes tha
 
 Git decides *which* files belong to it. It doesn't provide the *content*: filters and line-ending conversion would make that differ from what a local command reads.
 
-**Ignored files are left out and named,** because they are often secrets such as `.env`. entrepot prints their names when the list changes and again whenever a command fails, since a missing file may be the reason. `--include` sends one anyway. Files that Git hides because of `core.ignorecase` are named too.
+**Ignored files are left out and named,** because they are often secrets such as `.env`. entrepot prints their names when the list changes and again whenever a command fails, since a missing file may be the reason. `--include` sends one anyway. Files that Git hides because of `core.ignorecase` are named too. Untracked sockets and named pipes are not, since Git doesn't list them and they have no content to send.
 
 Left out and named as well: repositories inside the worktree that aren't submodules, sockets and other special files, and untracked links to absolute paths.
 

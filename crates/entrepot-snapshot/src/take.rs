@@ -9,7 +9,7 @@ use entrepot_core::protocol::GitState;
 use entrepot_core::{Entry, Hash, Kind, Manifest, RelPath, write_atomic};
 use eyre::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::os::unix::ffi::OsStrExt as _;
@@ -125,7 +125,8 @@ enum Found {
 struct Listing {
     found: BTreeMap<RelPath, Found>,
     index: Vec<u8>,
-    skipped: Vec<String>,
+    /// What is not sent, although Git doesn't ignore it.
+    skipped: BTreeSet<String>,
     /// Submodules that are checked out.
     submodules: Vec<RelPath>,
     /// When this listing was complete. Files are read after that.
@@ -171,7 +172,7 @@ impl Listing {
             if path.ends_with(b"/") {
                 // Another repository inside this one. Git doesn't look inside,
                 // and it can be large: a worktree of this same project.
-                self.skipped.push(String::from_utf8_lossy(&path).into());
+                self.skipped.insert(String::from_utf8_lossy(&path).into());
             } else {
                 self.add(root, path, false, parents)?;
             }
@@ -233,13 +234,13 @@ impl Listing {
             if !tracked && target.is_absolute() {
                 // It names a place on this machine, such as a build directory
                 // that a tool keeps elsewhere.
-                self.skipped.push(rel.to_string());
+                self.skipped.insert(rel.to_string());
             } else {
                 self.found
                     .insert(rel, Found::Symlink(target.as_os_str().as_bytes().to_vec()));
             }
         } else if !kind.is_dir() {
-            self.skipped.push(rel.to_string());
+            self.skipped.insert(rel.to_string());
         }
         Ok(())
     }
@@ -290,11 +291,8 @@ impl Listing {
             .map(ToString::to_string)
             // Those of the first listing are the ones that get named.
             .or_else(|| {
-                let (a, b) = (&self.skipped, &other.skipped);
-                a.iter()
-                    .find(|path| !b.contains(path))
-                    .or_else(|| b.iter().find(|path| !a.contains(path)))
-                    .cloned()
+                let mut differences = self.skipped.symmetric_difference(&other.skipped);
+                differences.next().cloned()
             })
     }
 }
@@ -324,7 +322,7 @@ fn below_real_dirs(
 
 /// Name what is ignored, here and in submodules.
 fn left_out(repo: &Repo, options: &Options, listing: Listing) -> Result<Vec<String>> {
-    let mut left_out = listing.skipped;
+    let mut left_out = Vec::from_iter(listing.skipped);
     let mut add = |status: &[u8], prefix: &[u8]| {
         for path in git::split_nul(status).filter_map(|line| line.strip_prefix(b"!! ")) {
             let path = [prefix, path].concat();
