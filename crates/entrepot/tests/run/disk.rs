@@ -175,6 +175,61 @@ fn what_a_snapshot_deletes_makes_no_room_for_a_run() {
 }
 
 #[test]
+fn closing_and_linking_does_not_change_what_a_run_may_add() {
+    let add = "head -c 25M /dev/zero >b.ignored; sleep 20; echo done";
+    let cases = [
+        // How a run begins that finds 15 MiB in each of two directories, what it
+        // does then, and whether that is stopped.
+        ("chmod 0 d.ignored e.ignored", add, true),
+        (
+            "ln d.ignored/a d.ignored/b; chmod 0 d.ignored e.ignored",
+            add,
+            true,
+        ),
+        (
+            "chmod 700 *.ignored; ln d.ignored/a $TMPDIR/d; ln e.ignored/a $TMPDIR/e; \
+             chmod 0 *.ignored",
+            "sleep 2; echo done",
+            false,
+        ),
+        (
+            "chmod 700 *.ignored; mv d.ignored/a f.ignored; mv e.ignored/a g.ignored; \
+             chmod 0 [de].ignored",
+            "sleep 2; echo done",
+            false,
+        ),
+        // It is closed only after it was measured during the run.
+        (
+            "mkdir f.ignored; head -c 15M /dev/zero >f.ignored/a; sleep 2; chmod 0 f.ignored",
+            "head -c 15M /dev/zero >b.ignored; sleep 20; echo done",
+            true,
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (begin, next, stopped) in cases {
+            scope.spawn(move || {
+                let world = World::new();
+                world.worker_config(
+                    "min_free = '1MiB'\nmin_free_memory = '1MiB'\nmax_run_size = '20MiB'",
+                );
+                for dir in ["d.ignored", "e.ignored"] {
+                    let script = format!("mkdir {dir}; head -c 15M /dev/zero >{dir}/a");
+                    assert_eq!(world.sh(&script).code, 0);
+                    eventually("it settles", || !busy(&world));
+                }
+                if begin.starts_with("chmod 700") {
+                    assert_eq!(world.sh("chmod 0 *.ignored").code, 0);
+                    eventually("it settles", || !busy(&world));
+                }
+                let result = world.sh(&format!("{begin}; {next}"));
+                let expected = if stopped { (125, "") } else { (0, "done\n") };
+                assert_eq!((result.code, &*result.stdout), expected, "{begin}");
+            });
+        }
+    });
+}
+
+#[test]
 fn what_an_update_replaces_does_not_change_what_a_run_may_add() {
     let add = "head -c 25M /dev/zero >b.ignored; sleep 20; echo done";
     let cases = [
@@ -674,6 +729,22 @@ fn a_tool_that_hangs_does_not_stop_the_tidying_for_good() {
     let (own, session) = session.trim().split_once(' ').unwrap();
     assert_eq!(own, session);
     eventually("the tidying is done", || !busy(&world));
+}
+
+#[test]
+fn what_a_tool_leaves_in_the_background_is_ended() {
+    let world = World::new();
+    let sleep = format!("60.96{}", std::process::id());
+    world.worker_config(&format!(
+        "min_free = '1MiB'\nmin_free_memory = '1MiB'\n\
+         [shared.big]\npath = '~/big'\nmax_size = '1KiB'\n\
+         clean = ['sh', '-c', 'sleep {sleep} & echo >~/cleaned']\n",
+    ));
+    world.write("worker/big/file", &"x".repeat(100_000));
+    world.sh("true");
+    let cleaned = world.dir.path().join("worker/cleaned");
+    eventually("it was cleaned", || cleaned.exists() && !busy(&world));
+    eventually("it ends", || world.alive(&sleep).is_empty());
 }
 
 #[test]

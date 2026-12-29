@@ -97,7 +97,7 @@ Commands run at a lower priority than other work on the machine.
 
 Before the command is sent, there is nothing to pass a signal to, and it just ends `entrepot`. Git may be listing files here at that moment. Ctrl-C in a terminal reaches it too. After a signal to `entrepot` alone, it ends when it is done or when it next writes to the closed pipe.
 
-Killing covers all processes of a run, including those in sessions of their own, those that lost their parent and those that cleared their environment.
+Killing covers all processes of a run, including those in sessions of their own, those that lost their parent and those that cleared their environment. After the worker's process was killed, the next run can miss two kinds: one that has both a session of its own and a cleared environment, and one that ends after a few milliseconds and starts its successor each time.
 
 Background processes that a command leaves behind don't delay its result. They may go on for ten minutes, or until the copy is needed. Build tools use this to tidy their caches.
 
@@ -132,7 +132,7 @@ A disk that fills up slowly is worse than a failed run: it stops everything else
 
 **Before a run**, space is reserved for it: half as much again as earlier runs of the project added, or a fifth of `max_run_size` for a project's first run. The reservation counts for other runs until it is used up. If it doesn't fit next to `min_free`, idle copies are deleted. If that isn't enough, the run waits for the others that have reserved space. If there are none, it starts with what there is, because the reservation is only a guess. Runs that came later wait behind it, even if they would fit. It is refused only when less than `min_free` is free.
 
-**During a run**, it is stopped if it has added more than `max_run_size`, or if the disk falls below a fifth of `min_free`. A copy that was there before is measured right before the command starts, so what the snapshot itself adds or deletes doesn't count. For 100,000 files that takes about 0.1 seconds. Measuring goes on beside the command and pauses for twenty times as long as it took. ext4 has no cheap way to make this limit exact, so a command that writes very fast can exceed it for some seconds. If it ends before that is noticed, its result counts. Failing it then would free nothing, and what it left is cleaned up like everything else.
+**During a run**, it is stopped if it has added more than `max_run_size`, or if the disk falls below a fifth of `min_free`. A copy that was there before is measured right before the command starts, so what the snapshot itself adds or deletes doesn't count. For 100,000 files that takes about 0.2 seconds. Measuring goes on beside the command and pauses for twenty times as long as it took. ext4 has no cheap way to make this limit exact, so a command that writes very fast can exceed it for some seconds. If it ends before that is noticed, its result counts. Failing it then would free nothing, and what it left is cleaned up like everything else.
 
 **Directories of other tools** can be named under `[shared]` with a limit. entrepot measures them once a day, and when their settings change. When one is over its limit, entrepot runs the command given for it, such as `mise prune --yes`, and says so before the next run if that didn't help. It never deletes anything inside them itself. After deleting copies it runs `mise prune --configs`, since mise keeps a note of each configuration that it was told to trust.
 

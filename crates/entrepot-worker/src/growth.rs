@@ -2,7 +2,7 @@
 //! reserved, and a limit while it runs.
 
 use crate::config::Config;
-use crate::disk::{Closed, Measured, Walk};
+use crate::disk::{Contents, Measured, Walk};
 use crate::queue::Ticket;
 use crate::store::{Copy, ProjectDir};
 use entrepot_core::size::Size;
@@ -87,7 +87,8 @@ pub struct Growth<'a> {
     most: u64,
     next: Instant,
     measuring: Option<Measuring>,
-    closed: Closed,
+    /// What was in the directories, for those that the command closes.
+    contents: Contents,
 }
 
 impl<'a> Growth<'a> {
@@ -108,14 +109,14 @@ impl<'a> Growth<'a> {
             most: 0,
             next: Instant::now() + PAUSE,
             measuring: None,
-            closed: Closed::new(),
+            contents: Contents::new(),
         }
     }
 
     /// Call this when the copy is ready, before the command starts. A copy that
     /// was there before is measured now: what the command writes before that
     /// wouldn't count, and earlier the update may still delete much. It takes
-    /// about a second for a million files. Closed directories count too, since the
+    /// about 0.2 seconds for 100,000 files. Closed directories count too, since the
     /// command may open them.
     pub fn ready(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
         if self.before.is_some() {
@@ -126,7 +127,7 @@ impl<'a> Growth<'a> {
             match measuring.result.recv_timeout(Duration::from_millis(50)) {
                 Ok(measured) => {
                     self.before = Some(measured.bytes);
-                    self.closed = measured.closed;
+                    self.contents = measured.contents;
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     check()?;
@@ -142,13 +143,16 @@ impl<'a> Growth<'a> {
     pub fn check(&mut self) -> Option<String> {
         let Some(measuring) = &self.measuring else {
             if Instant::now() >= self.next {
-                let walk = Walk::knowing(self.closed.clone());
+                let walk = Walk::knowing(std::mem::take(&mut self.contents));
                 self.measuring = Some(Measuring::start(self.dirs.clone(), walk));
             }
             return None;
         };
         let size = match measuring.result.try_recv() {
-            Ok(measured) => measured.bytes,
+            Ok(measured) => {
+                self.contents = measured.contents;
+                measured.bytes
+            }
             Err(TryRecvError::Empty) => return None,
             // It failed, and 0 would make everything that is there look new.
             Err(TryRecvError::Disconnected) => {

@@ -258,19 +258,23 @@ fn tidy(store: &Store, command: &[impl AsRef<str>], env: &[(OsString, OsString)]
         Err(e) => return e.kind() == io::ErrorKind::NotFound,
     };
     let start = Instant::now();
-    loop {
+    let done = loop {
         match child.try_wait() {
-            Ok(None) => {}
-            Ok(Some(status)) => return status.success(),
-            Err(_) => return false,
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if start.elapsed() < PATIENCE => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => break false,
         }
-        if start.elapsed() > PATIENCE {
-            job::clear(&id);
-            let _ = child.wait();
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Also what it left in the background.
+    job::clear(&id);
+    if !job::processes(&id).is_empty() {
+        // The kernel can't end it now, as when a disk is broken. Waiting could
+        // take forever. The ticket stays, so that the next run tries again.
+        std::mem::forget(ticket);
     }
+    done
 }
 
 fn entries(dir: &Path) -> Vec<std::path::PathBuf> {
@@ -287,6 +291,8 @@ fn old(path: &Path, limit: Duration) -> bool {
 }
 
 #[cfg(test)]
+// Nothing here may start a program: until it runs, it holds the locks of all
+// other tests too.
 mod tests {
     use super::*;
     use entrepot_core::protocol::Project;
@@ -351,18 +357,6 @@ mod tests {
     }
 
     #[test]
-    fn other_tools_tidy_up_even_when_there_is_no_space_for_a_ticket() {
-        let (dir, store, _project) = project();
-        // No ticket can be made then, as on a full disk.
-        fs::remove_dir(store.root.join("queue")).unwrap();
-        fs::write(store.root.join("queue"), "").unwrap();
-        let done = dir.path().join("done");
-        let env = [("PATH".into(), std::env::var_os("PATH").unwrap())];
-        assert!(tidy(&store, &["touch", done.to_str().unwrap()], &env));
-        assert!(done.exists());
-    }
-
-    #[test]
     fn a_shared_directory_may_have_any_name() {
         let (dir, store, _project) = project();
         let mut config = config(u64::MAX, 0);
@@ -375,20 +369,5 @@ mod tests {
         check_shared(&store, &config.shared[0], &[]);
         forget(&store, &config);
         assert_eq!(store.notes().len(), 1);
-    }
-
-    #[test]
-    fn other_tools_tidy_up_even_when_disk_use_cannot_be_recorded() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let (dir, store, _project) = project();
-        drop(store.mark_run().unwrap());
-        fs::create_dir(store.root.join("disk")).unwrap();
-        fs::write(store.deleted_marker(), "").unwrap();
-        let mise = dir.path().join("mise");
-        fs::write(&mise, "#!/bin/sh\n: >\"$0.done\"\n").unwrap();
-        fs::set_permissions(&mise, fs::Permissions::from_mode(0o755)).unwrap();
-        let env = [("PATH".into(), dir.path().into())];
-        assert!(run(&store, &config(u64::MAX, 0), &env).is_err());
-        assert!(dir.path().join("mise.done").exists());
     }
 }

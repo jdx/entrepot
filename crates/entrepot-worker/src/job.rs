@@ -343,7 +343,13 @@ pub fn processes(id: &str) -> Vec<libc::pid_t> {
     let mut sessions = HashMap::new();
     let mut found = HashSet::new();
     let entries = fs::read_dir("/proc").into_iter().flatten().flatten();
-    for pid in entries.filter_map(|e| e.file_name().to_str()?.parse().ok()) {
+    let mut pids: Vec<libc::pid_t> = entries
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect();
+    // The newest first. They may end, and start others, before all have been
+    // looked at.
+    pids.sort_unstable_by(|a, b| b.cmp(a));
+    for pid in pids {
         let Some(stat) = stat(pid) else {
             continue;
         };
@@ -423,11 +429,13 @@ pub fn kill_all(id: &str) {
     // started another program since it was found, so that nothing tells any more
     // that it belongs to the run.
     let mut told = HashMap::new();
+    let (mut any, mut empty) = (false, 0);
     while start.elapsed() < Duration::from_secs(5) {
         // Stop all of them first. Else a shell whose program is killed before it
         // would go on with the next line of its script.
         let mut running = false;
-        for pid in processes(id) {
+        let found = processes(id);
+        for &pid in &found {
             if let Some(stat) = stat(pid)
                 && told.insert(pid, stat.started) != Some(stat.started)
             {
@@ -440,9 +448,18 @@ pub fn kill_all(id: &str) {
             running |= now.as_ref().is_some_and(|now| !now.halted());
             now.is_some()
         });
-        if told.is_empty() {
-            return;
+        if told.is_empty() && found.is_empty() {
+            // One look can miss a process that is just starting another program,
+            // or that ended after it had started the next one. So where there
+            // were some, it takes several.
+            empty += 1;
+            if !any || empty == 4 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
         }
+        (any, empty) = (true, 0);
         if running && start.elapsed() < Duration::from_secs(1) {
             // It takes a moment, and they may have started others before that.
             std::thread::sleep(Duration::from_millis(1));

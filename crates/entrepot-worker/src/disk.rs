@@ -64,26 +64,25 @@ pub fn same(a: &Path, b: &Path) -> bool {
 /// Device and inode.
 type Id = (u64, u64);
 
-/// What closed directories contain. Files with several links are left out, since
-/// they may count elsewhere.
-pub type Closed = HashMap<Id, u64>;
+/// What each directory contained when it was last looked into, with the size of
+/// each entry itself.
+pub type Contents = HashMap<Id, Vec<(Id, u64)>>;
 
 #[derive(Debug, Default)]
 pub struct Measured {
     pub bytes: u64,
     /// Something could not be looked into, so it takes more than `bytes`.
     pub partial: bool,
-    /// The directories that were opened.
-    pub closed: Closed,
+    /// Only if the [`Walk`] remembers it.
+    pub contents: Contents,
 }
 
 /// What a directory takes on disk. With `open`, directories that a command
 /// closed are opened for a moment, so nothing may be running there.
 pub fn measure(path: &Path, open: bool) -> Measured {
-    let walk = if open {
-        Walk::opening()
-    } else {
-        Walk::default()
+    let walk = Walk {
+        open,
+        ..Walk::default()
     };
     walk.measure(&[path.to_owned()])
 }
@@ -92,28 +91,31 @@ pub fn measure(path: &Path, open: bool) -> Measured {
 #[derive(Default)]
 pub struct Walk {
     open: bool,
-    known: Closed,
+    /// What closed directories contained, if it is to be remembered.
+    known: Option<Contents>,
     /// Ends it early. What was opened is closed again.
     pub stop: Arc<AtomicBool>,
-    linked: HashSet<Id>,
-    /// The part of the size that files with several links have no share in.
-    unlinked: u64,
+    /// What has counted. Without `known`, only what could be found again: files
+    /// with several links.
+    counted: HashSet<Id>,
+    closed: Vec<Id>,
     measured: Measured,
 }
 
 impl Walk {
-    /// Open closed directories for a moment. Nothing may be running there.
+    /// Open closed directories for a moment, and remember what is in all of them.
+    /// Nothing may be running there.
     pub fn opening() -> Self {
         Self {
             open: true,
-            ..Self::default()
+            ..Self::knowing(Contents::new())
         }
     }
 
     /// Leave closed directories alone, but count what they are known to contain.
-    pub fn knowing(known: Closed) -> Self {
+    pub fn knowing(known: Contents) -> Self {
         Self {
-            known,
+            known: Some(known),
             ..Self::default()
         }
     }
@@ -121,41 +123,49 @@ impl Walk {
     /// What directories take together. A file with links in several counts once.
     pub fn measure(mut self, paths: &[PathBuf]) -> Measured {
         for path in paths {
-            self.add(path);
+            // `partial` tells if it can't be looked at.
+            let _ = self.add(path);
+        }
+        // After all others, since something may have been moved or linked from
+        // them to where it can be seen.
+        for dir in std::mem::take(&mut self.closed) {
+            self.add_known(dir);
         }
         self.measured
     }
 
-    /// Returns false if there is something that can't be looked at.
-    fn add(&mut self, path: &Path) -> bool {
+    /// Returns what was found, if anything, and an error if it can't be looked
+    /// at.
+    fn add(&mut self, path: &Path) -> Result<Option<(Id, u64)>, ()> {
         let vanished = |e: &io::Error| {
             use io::ErrorKind::{NotADirectory, NotFound};
             matches!(e.kind(), NotFound | NotADirectory)
         };
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
-            Err(e) => {
-                self.measured.partial |= !vanished(&e);
-                return vanished(&e);
+            Err(e) if vanished(&e) => return Ok(None),
+            Err(_) => {
+                self.measured.partial = true;
+                return Err(());
             }
         };
         let id = (meta.dev(), meta.ino());
         let size = meta.blocks() * 512;
-        if meta.is_dir() || meta.nlink() == 1 {
-            self.unlinked += size;
-        } else if !self.linked.insert(id) {
+        let found = Ok(Some((id, size)));
+        let again = self.known.is_some() || (!meta.is_dir() && meta.nlink() > 1);
+        if again && !self.counted.insert(id) {
             // Cargo links its output into place, which takes space only once.
-            return true;
+            return found;
         }
         self.measured.bytes += size;
         if !meta.is_dir() {
-            return true;
+            return found;
         }
         let mode = meta.mode() & 0o7777;
         let set = |mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
         let opened = self.open && mode & 0o500 != 0o500 && set(mode | 0o700).is_ok();
-        let before = self.unlinked;
-        let mut seen = true;
+        let mut inside = Vec::new();
+        let mut closed = false;
         match fs::read_dir(path) {
             Ok(entries) => {
                 for entry in entries {
@@ -163,19 +173,38 @@ impl Walk {
                         self.measured.partial = true;
                         break;
                     }
-                    seen &= entry.is_ok_and(|entry| self.add(&entry.path()));
+                    match entry.map_err(|_| ()).and_then(|e| self.add(&e.path())) {
+                        Ok(found) => inside.extend(found.filter(|_| self.known.is_some())),
+                        Err(()) => closed = true,
+                    }
                 }
             }
-            Err(e) => seen = vanished(&e),
+            Err(e) => closed = !vanished(&e),
         }
-        self.measured.partial |= !seen;
+        self.measured.partial |= closed;
         if opened {
             let _ = set(mode);
-            self.measured.closed.insert(id, self.unlinked - before);
-        } else if !seen {
-            self.measured.bytes += self.known.get(&id).unwrap_or(&0);
         }
-        true
+        if closed {
+            self.closed.push(id);
+        } else if self.known.is_some() {
+            self.measured.contents.insert(id, inside);
+        }
+        found
+    }
+
+    /// Count what was in a directory that can't be looked into any more.
+    fn add_known(&mut self, dir: Id) {
+        let Some(inside) = self.known.as_mut().and_then(|known| known.remove(&dir)) else {
+            return;
+        };
+        for (id, size) in &inside {
+            if self.counted.insert(*id) {
+                self.measured.bytes += size;
+                self.add_known(*id);
+            }
+        }
+        self.measured.contents.insert(dir, inside);
     }
 }
 
@@ -209,8 +238,9 @@ mod tests {
         fs::create_dir_all(closed.join("in")).unwrap();
         fs::write(closed.join("in/a"), vec![1; 100_000]).unwrap();
         let full = usage(dir.path());
+        let set = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
         for mode in [0o000, 0o400, 0o200] {
-            fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+            set(mode);
             let seen = measure(dir.path(), false);
             // Root can look anywhere.
             assert_eq!(seen.partial, seen.bytes < full, "{mode:o}");
@@ -218,11 +248,16 @@ mod tests {
             assert_eq!((opened.bytes, opened.partial), (full, false), "{mode:o}");
             let after = fs::metadata(&closed).unwrap().mode() & 0o777;
             assert_eq!(after, mode, "it is as it was");
-            let walk = Walk::knowing(opened.closed);
-            let known = walk.measure(&[dir.path().to_owned()]).bytes;
+            let paths = [dir.path().to_owned()];
+            set(0o700);
+            let seen = Walk::opening().measure(&paths).contents;
+            set(mode);
+            // Also when it is measured again and again.
+            let again = Walk::knowing(seen).measure(&paths).contents;
+            let known = Walk::knowing(again).measure(&paths).bytes;
             assert_eq!(known, full, "{mode:o}");
         }
-        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        set(0o700);
         assert!(!measure(&dir.path().join("missing"), false).partial);
     }
 

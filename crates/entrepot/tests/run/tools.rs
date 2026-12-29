@@ -75,6 +75,30 @@ fn mise_forgets_the_copies_that_were_deleted() {
 }
 
 #[test]
+fn mise_is_told_even_when_the_disk_is_full() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // Nothing can be created then: no ticket, and no record of the disk use.
+    for ticket in [true, false] {
+        let world = world();
+        world.sh("true");
+        eventually("it settles", || servers(&world).is_empty());
+        let queue = world.root().join("queue");
+        if ticket {
+            fs::set_permissions(&queue, fs::Permissions::from_mode(0o555)).unwrap();
+        } else {
+            let record = world.root().join("disk");
+            let _ = fs::remove_file(&record);
+            fs::create_dir(&record).unwrap();
+        }
+        assert!(world.entrepot(&["clean"]).status().unwrap().success());
+        eventually("it settles", || servers(&world).is_empty());
+        let told = calls(&world).iter().any(|c| c.contains("prune --configs"));
+        fs::set_permissions(&queue, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(told, "{ticket}");
+    }
+}
+
+#[test]
 fn mise_is_asked_again_when_it_could_not_forget() {
     let world = world();
     world.sh("true");
