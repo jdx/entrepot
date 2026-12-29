@@ -145,6 +145,7 @@ impl<'a> Server<'a> {
 
     fn run(&self, request: RunRequest) -> Result<()> {
         ensure!(!request.command.argv.is_empty(), "there is no command");
+        let running = self.store.mark_run()?;
         for note in self.store.notes() {
             self.link.status(note);
         }
@@ -251,7 +252,7 @@ impl<'a> Server<'a> {
             let _ = copy.touch();
         }
         growth.finish(&project, &copy);
-        drop((lock, ticket, using));
+        drop((lock, ticket, using, running));
         self.store.empty_trash();
         if job::all_collected() {
             let _ = housekeeping::run(&self.store, &self.config, &self.own_environment());

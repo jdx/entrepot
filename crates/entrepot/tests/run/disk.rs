@@ -1,6 +1,7 @@
 //! Limits on the worker's disk.
 
 use crate::world::{World, eventually, finish, read_until, servers};
+use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -287,6 +288,25 @@ fn what_running_commands_write_is_not_taken_for_something_unknown() {
     assert!(!sample.exists());
     world.open_gate();
     assert_eq!(finish(first).code, 0);
+    eventually("the first has tidied up", || servers(&world).is_empty());
+    assert!(sample.exists());
+
+    // The same goes for a run that only receives its files yet. This one can't
+    // go on because somebody tidies its project.
+    fs::remove_file(&sample).unwrap();
+    let projects = fs::read_dir(world.root().join("projects")).unwrap();
+    let project = projects.flatten().next().unwrap().file_name();
+    let lock = fs::File::open(world.root().join("locks").join(project)).unwrap();
+    lock.lock().unwrap();
+    let mut first = world.start("true");
+    let _err = read_until(&mut first, "are tidied");
+    world.git(&["clone", "-q", ".", "../another"]);
+    let mut other = world.command_in(&world.dir.path().join("another"), "true");
+    assert!(other.status().unwrap().success());
+    eventually("the second has tidied up", || servers(&world).len() == 1);
+    assert!(!sample.exists());
+    drop(lock);
+    assert!(first.wait().unwrap().success());
     eventually("the first has tidied up", || servers(&world).is_empty());
     assert!(sample.exists());
 }

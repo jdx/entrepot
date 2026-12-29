@@ -39,7 +39,7 @@ use std::time::{Duration, SystemTime};
 
 /// Released when dropped, or when the process ends in any way.
 #[derive(Debug)]
-pub struct Lock(#[allow(dead_code)] File);
+pub struct Lock(File);
 
 fn open_lock(path: &Path) -> io::Result<File> {
     File::options()
@@ -99,6 +99,24 @@ impl Store {
 
     pub fn lock_path(&self, name: &str) -> PathBuf {
         self.root.join("locks").join(name)
+    }
+
+    /// Hold this for as long as a run may write anything.
+    pub fn mark_run(&self) -> io::Result<Lock> {
+        let file = open_lock(&self.lock_path("runs"))?;
+        file.lock_shared()?;
+        // Setting a time needs no space on a full disk.
+        file.set_modified(SystemTime::now())?;
+        Ok(Lock(file))
+    }
+
+    /// None while there is a run, else when the last one started. If that is the
+    /// same later on, there was none in between.
+    pub fn last_run(&self) -> io::Result<Option<SystemTime>> {
+        match Lock::try_exclusive(&self.lock_path("runs"))? {
+            Some(Lock(file)) => Ok(Some(file.metadata()?.modified()?)),
+            None => Ok(None),
+        }
     }
 
     /// Something to tell whoever runs a command next, or none any more.
@@ -822,6 +840,20 @@ mod tests {
         assert!(!project.store.make_room(u64::MAX).unwrap());
         assert!(a.copy.dir.exists());
         assert_eq!(project.copies().len(), 1);
+    }
+
+    #[test]
+    fn a_run_that_came_and_went_is_noticed() {
+        let (_dir, project) = project();
+        let store = &project.store;
+        let before = store.last_run().unwrap();
+        assert!(before.is_some());
+        assert_eq!(store.last_run().unwrap(), before);
+        let runs = [(); 2].map(|()| store.mark_run().unwrap());
+        assert_eq!(store.last_run().unwrap(), None);
+        drop(runs);
+        let after = store.last_run().unwrap();
+        assert!(after.is_some() && after != before);
     }
 
     #[test]

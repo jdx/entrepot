@@ -60,7 +60,7 @@ pub fn run(store: &Store, config: &Config, env: &[(OsString, OsString)]) -> Resu
         }
     }
 
-    let quiet = queue::is_empty(store)?;
+    let quiet = quiet_since(store)?;
     let recorded = shrink(store, config)?;
     store.empty_trash();
     store.make_room(config.min_free)?;
@@ -73,7 +73,7 @@ pub fn run(store: &Store, config: &Config, env: &[(OsString, OsString)]) -> Resu
         .sum();
     let space = Space::of(&store.root)?;
     // What a command is writing would look like something unknown.
-    if quiet && queue::is_empty(store)? {
+    if quiet.is_some() && quiet_since(store)? == quiet {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_secs();
@@ -90,6 +90,15 @@ pub fn run(store: &Store, config: &Config, env: &[(OsString, OsString)]) -> Resu
         let _ = fs::remove_file(&telling);
     }
     Ok(())
+}
+
+/// None while a run may be writing something, else when the last one started.
+fn quiet_since(store: &Store) -> Result<Option<SystemTime>> {
+    // The command of a run whose process was killed goes on until this ends it.
+    if !queue::is_empty(store)? {
+        return Ok(None);
+    }
+    Ok(store.last_run()?)
 }
 
 /// What a process left that was killed while it made the Git storage, received
