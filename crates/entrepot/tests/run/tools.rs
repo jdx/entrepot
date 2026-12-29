@@ -8,7 +8,9 @@ use std::os::unix::fs::PermissionsExt as _;
 /// program that it should start doesn't exist.
 const MISE: &str = r#"#!/bin/sh
 echo "$*" >>"$HOME/calls"
+if [ "$1" = install ] && [ -e "$HOME/repairable" ]; then rm "$HOME/unusable" "$HOME/repairable"; fi
 [ "$1" = exec ] || { [ ! -e "$HOME/broken" ]; exit; }
+[ ! -e "$HOME/unusable" ] || { echo "mise: a tool is missing" >&2; exit 1; }
 shift 2
 command -v "$1" >/dev/null || { echo "mise: no $1" >&2; exit 1; }
 FROM_MISE=yes exec "$@"
@@ -134,4 +136,40 @@ fn a_missing_program_gives_the_same_code_when_nobody_reads_the_message() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(127));
+}
+
+#[test]
+fn a_failure_of_mise_is_not_the_commands() {
+    let world = world();
+    assert_eq!(world.sh("true").code, 0);
+    world.write("worker/unusable", "");
+    for (flags, code) in [(&[][..], 125), (&["--not-started", "75"][..], 75)] {
+        let result = world.run_with(flags, &["touch", "started"]);
+        assert_eq!(result.code, code, "{}", result.stderr);
+        for expected in ["mise: a tool is missing", "the command was not started"] {
+            assert!(result.stderr.contains(expected), "{}", result.stderr);
+        }
+    }
+    // Nor is a failure to install them again.
+    world.write("worker/broken", "");
+    let result = world.run_with(&["--not-started", "75"], &["touch", "started"]);
+    assert_eq!(result.code, 75, "{}", result.stderr);
+    assert!(world.in_copies("started").is_empty());
+}
+
+#[test]
+fn tools_that_were_deleted_are_installed_again() {
+    let world = world();
+    assert_eq!(world.sh("true").code, 0);
+    world.write("worker/unusable", "");
+    world.write("worker/repairable", "");
+    let result = world.sh("echo $FROM_MISE; ls -A \"$TMPDIR\"; exit 3");
+    assert_eq!(
+        (result.code, &*result.stdout),
+        (3, "yes\n"),
+        "{}",
+        result.stderr
+    );
+    let calls = calls(&world);
+    assert_eq!(calls.iter().filter(|c| c.starts_with("install")).count(), 2);
 }

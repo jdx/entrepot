@@ -444,16 +444,18 @@ impl<'a> Server<'a> {
             open_files: request.command.open_files,
             nice: self.config.nice,
         };
-        if let Some(tools) = mise_config(&request.manifest, &request.command.cwd)
-            && let Some(mise) = find_program(&job.env, "mise")
-        {
-            self.install_tools(&mut job, copy, &mise, tools)?;
-            let own = std::env::current_exe()?;
-            job.argv = vec![mise.into(), "exec".into(), "--".into(), own.into()];
-            job.argv.extend(["launch".into(), "--".into()]);
-        }
         let argv = request.command.argv.iter().cloned();
-        job.argv.extend(argv.map(OsString::from_vec));
+        let argv: Vec<_> = argv.map(OsString::from_vec).collect();
+        let waiting = tmp.join("waiting");
+        let tools = mise_config(&request.manifest, &request.command.cwd)
+            .and_then(|config| Some((config, find_program(&job.env, "mise")?)));
+        if let Some((config, mise)) = &tools {
+            self.install_tools(&mut job, copy, mise, *config)?;
+            job.argv = with_mise(mise, &waiting, &argv)?;
+            File::create(&waiting)?;
+        } else {
+            job.argv = argv.clone();
+        }
 
         growth.ready(|| self.link.check())?;
         started.prepared = begin.elapsed();
@@ -462,7 +464,29 @@ impl<'a> Server<'a> {
             None => Ok(growth.check()),
             full => Ok(full),
         };
-        let outcome = job.run(self.link, &mut guard)?;
+        let mut outcome = job.run(self.link, &mut guard)?;
+        if let Some((config, mise)) = &tools {
+            let failed = |outcome: &Outcome| {
+                matches!(outcome, Outcome::Exit(_)) && waiting.exists() && !self.link.is_stopped()
+            };
+            // The tools may have been deleted since they were installed.
+            if failed(&outcome) && job::all_collected() {
+                self.link
+                    .status("mise could not start the command, trying again");
+                copy.write("tools", "")?;
+                if let Err(e) = self.install_tools(&mut job, copy, mise, *config) {
+                    self.link.check()?;
+                    return Ok(FromWorker::NotStarted(format!("{e:#}")));
+                }
+                job.argv = with_mise(mise, &waiting, &argv)?;
+                outcome = job.run(self.link, &mut guard)?;
+            }
+            if failed(&outcome) {
+                return Ok(FromWorker::NotStarted(
+                    "`mise exec` failed, so the command was not started".into(),
+                ));
+            }
+        }
         // Not worth losing the result for, as on a full disk.
         let _ = apply::finished(tree);
         let result = match outcome {
@@ -578,6 +602,17 @@ impl<'a> Server<'a> {
         copy.write("tools", &config.hex())?;
         Ok(())
     }
+}
+
+/// The command line that runs `argv` with the project's tools. [`job::launch`]
+/// deletes `waiting` when mise gets that far.
+fn with_mise(mise: &Path, waiting: &Path, argv: &[OsString]) -> Result<Vec<OsString>> {
+    let own = std::env::current_exe()?;
+    let mut all = vec![mise.into(), "exec".into(), "--".into(), own.into()];
+    all.extend(["launch".into(), "--waiting".into(), waiting.into()]);
+    all.push("--".into());
+    all.extend_from_slice(argv);
+    Ok(all)
 }
 
 /// How long a run may wait before its command starts.

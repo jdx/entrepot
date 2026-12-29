@@ -91,6 +91,9 @@ cmd worker help="Serve a connection on the worker; started by `entrepot run`" hi
     flag "-h --help" help="Print help" action=help builtin=#true
 }
 cmd launch help="Start a command on the worker, after tools were set up for it" hide=#true {
+    flag --waiting help="File to delete just before the command starts" {
+        arg <WAITING>
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg <COMMAND>... double_dash=required
 }

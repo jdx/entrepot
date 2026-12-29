@@ -45,7 +45,20 @@ pub enum Outcome {
 /// Become `argv`. A launcher such as `mise exec` starts this instead of the
 /// command itself, so that a missing program gives the same exit code with and
 /// without the launcher. Returns the exit code if that fails.
-pub fn launch(argv: &[OsString]) -> i32 {
+///
+/// Deletes `waiting` first. While that file exists, the command certainly hasn't
+/// started, so it doesn't start if the file can't be deleted.
+pub fn launch(waiting: Option<&Path>, argv: &[OsString]) -> i32 {
+    if let Some(waiting) = waiting
+        && let Err(e) = fs::remove_file(waiting)
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "entrepot: could not delete {}: {e}",
+            waiting.display()
+        );
+        return 126;
+    }
     let error = Command::new(&argv[0]).args(&argv[1..]).exec();
     // If nobody reads the message, the exit code has to say it alone.
     // SAFETY: no handler is involved, and the program that would have needed the
