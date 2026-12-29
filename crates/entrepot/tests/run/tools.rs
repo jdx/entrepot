@@ -12,7 +12,8 @@ if [ "$1" = install ] && [ -e "$HOME/repairable" ]; then rm "$HOME/unusable" "$H
 [ "$1" = exec ] || { [ ! -e "$HOME/broken" ]; exit; }
 [ ! -e "$HOME/large" ] || { head -c 30000000 /dev/zero >"$TMPDIR/large"; echo ready; sleep 61.25; }
 [ ! -e "$HOME/slow" ] || { trap 'exit 1' INT; echo ready; while :; do sleep 0.1; done; }
-[ ! -e "$HOME/locked" ] || chmod 555 ../..
+[ ! -e "$HOME/locked" ] || chmod "$(cat "$HOME/locked")" ../..
+[ ! -e "$HOME/locked-once" ] || { rm "$HOME/locked-once"; chmod 555 ../..; }
 [ ! -e "$HOME/background" ] || { sleep 61.375 >/dev/null 2>&1 & exit 1; }
 [ ! -e "$HOME/unusable" ] || { echo "mise: a tool is missing" >&2; exit 1; }
 shift 2
@@ -230,18 +231,32 @@ fn a_command_does_not_start_after_the_worker_gave_up_on_it() {
 }
 
 #[test]
-fn a_command_that_the_launcher_refused_did_not_start() {
+fn a_command_that_the_launcher_refused_has_no_result() {
+    // Without permission to look into the directory, nobody can tell.
+    for (mode, code) in [("555", 75), ("000", 125)] {
+        let world = world();
+        assert_eq!(world.sh("true").code, 0);
+        // Tidying up makes the directory writable again.
+        eventually("it settles", || servers(&world).is_empty());
+        let git = world.in_copies(".git");
+        let copy = git[0].ancestors().nth(3).unwrap();
+        world.write("worker/locked", mode);
+        let result = world.run_with(&["--not-started", "75"], &["touch", "started"]);
+        fs::set_permissions(copy, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(result.code, code, "{}", result.stderr);
+        assert!(world.in_copies("started").is_empty());
+    }
+}
+
+#[test]
+fn another_try_has_the_temporary_directory() {
     let world = world();
     assert_eq!(world.sh("true").code, 0);
-    // Tidying up makes the directory writable again.
     eventually("it settles", || servers(&world).is_empty());
-    let git = world.in_copies(".git");
-    let copy = git[0].ancestors().nth(3).unwrap();
-    world.write("worker/locked", "");
-    let result = world.run_with(&["--not-started", "75"], &["touch", "started"]);
-    fs::set_permissions(copy, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(result.code, 75, "{}", result.stderr);
-    assert!(world.in_copies("started").is_empty());
+    world.write("worker/locked-once", "");
+    let result = world.sh("touch \"$TMPDIR/file\" && exit 3");
+    assert_eq!(result.code, 3, "{}", result.stderr);
+    assert!(result.stderr.contains("trying again"), "{}", result.stderr);
 }
 
 #[test]

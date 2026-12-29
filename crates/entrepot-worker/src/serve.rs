@@ -471,16 +471,19 @@ impl<'a> Server<'a> {
             // Only one side can delete the file. If it was the launcher, the
             // command may have started. If not, the launcher won't start it.
             let claim = || match fs::remove_file(&waiting) {
-                Ok(()) => true,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
                 // The launcher can't delete it either. Once nothing is left that
-                // could, the file tells what happened.
+                // could, the file tells what happened. The temporary directory
+                // stays, for another try.
                 Err(_) => {
-                    job::clear(&ticket.job);
-                    waiting.exists()
+                    job::kill_all(&ticket.job);
+                    waiting
+                        .try_exists()
+                        .wrap_err("could not find out whether the command was started")
                 }
             };
-            let mut unstarted = claim();
+            let mut unstarted = claim()?;
             // The tools may have been deleted since they were installed.
             if unstarted
                 && matches!(outcome, Ok(Outcome::Exit(_)))
@@ -499,7 +502,7 @@ impl<'a> Server<'a> {
                 outcome = match prepared {
                     Ok(()) => {
                         let outcome = job.run(self.link, &mut guard);
-                        unstarted = claim();
+                        unstarted = claim()?;
                         outcome
                     }
                     Err(e) => Err(e),
