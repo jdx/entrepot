@@ -88,6 +88,8 @@ System libraries aren't sent or installed. If a project needs one that the worke
 
 A second run in the same worktree waits for the first, because both need the same copy. It keeps the snapshot from when it was started. Runs in other worktrees go on at the same time, up to `max_jobs`. They start in the order they arrived, and only while enough memory and disk space are available. entrepot says what a run is waiting for. It never skips the command. `--max-wait` sets a limit in seconds, for a caller that would rather do something else than wait; reaching it is a failure of entrepot.
 
+`entrepot hold` runs a command on this side while it holds a slot of the worker, for work that uses the machine in another way, such as a virtual machine that is started over `ssh`. So there is one queue for everything heavy. With `--first` it goes before all that wait, but it doesn't end what is running. The worker gives the slot to others when the connection closes, so if it is lost, the command goes on with a warning.
+
 Commands run at a lower priority than other work on the machine.
 
 ## Stopping

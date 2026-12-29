@@ -3,11 +3,13 @@
 
 pub mod config;
 mod environment;
+mod hold;
 mod identity;
 mod pick;
 mod run;
 mod ssh;
 
+pub use hold::{HoldOptions, hold};
 pub use pick::run_on_any;
 pub use run::{RunOptions, clean, failure_code, run, say, set_not_started};
 

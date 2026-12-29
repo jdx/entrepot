@@ -9,6 +9,7 @@ use entrepot_core::size::Size;
 use jdx_err::Result;
 use std::fs::{self, File};
 use std::io;
+use std::ops::Range;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
@@ -21,6 +22,9 @@ pub struct Ticket {
     /// Keeps the ticket's lock.
     _lock: Lock,
 }
+
+/// Tickets that go first have numbers below this.
+const USUAL: u64 = 1 << 32;
 
 const WAITING: &str = "waiting";
 const RUNNING: &str = "running";
@@ -42,13 +46,24 @@ pub enum Turn {
 
 impl Ticket {
     pub fn take(store: &Store) -> Result<Self> {
+        Self::take_from(store, USUAL..u64::MAX)
+    }
+
+    /// One that comes before all that [`Ticket::take`] gives, but after others
+    /// like it.
+    pub fn take_first(store: &Store) -> Result<Self> {
+        Self::take_from(store, 0..USUAL)
+    }
+
+    fn take_from(store: &Store, numbers: Range<u64>) -> Result<Self> {
         let _queue = Lock::exclusive(&store.lock_path("queue"))?;
         // Clears the tickets of dead processes as well.
         let number = others(store, None)?
             .iter()
-            .map(|other| other.number + 1)
+            .map(|other| other.number)
+            .filter(|number| numbers.contains(number))
             .max()
-            .unwrap_or(0);
+            .map_or(numbers.start, |last| last + 1);
         let mut random = [0; 5];
         std::io::Read::read_exact(&mut File::open("/dev/urandom")?, &mut random)?;
         let job: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -69,18 +84,8 @@ impl Ticket {
     pub fn try_start(&self, config: &Config, reserve: u64) -> Result<Turn> {
         let _queue = Lock::exclusive(&self.store.lock_path("queue"))?;
         let others = others(&self.store, Some(&self.path))?;
-        let running = others.iter().filter(|t| t.state == RUNNING).count();
-        let ahead = others
-            .iter()
-            .filter(|t| t.state == WAITING && t.number < self.number)
-            .count();
-        // Not only when all slots are taken: a run that waits for space would
-        // wait forever if smaller ones kept starting before it.
-        if ahead > 0 || running >= config.max_jobs {
-            return Ok(Turn::Wait(match ahead {
-                0 => format!("waiting for a free slot ({running} running)"),
-                _ => format!("waiting for its turn ({running} running, {ahead} ahead)"),
-            }));
+        if let Some(reason) = self.has_to_wait(config, &others) {
+            return Ok(Turn::Wait(reason));
         }
         if let Some(free) = config::memory().map(|memory| memory.available)
             && free < config.min_free_memory
@@ -103,11 +108,38 @@ impl Ticket {
         if Space::of(&self.store.root)?.below(wanted) {
             return Ok(Turn::NeedsSpace {
                 wanted,
-                others_running: running > 0,
+                others_running: others.iter().any(|t| t.state == RUNNING),
             });
         }
         write(&self.path, RUNNING, reserve)?;
         Ok(Turn::Start)
+    }
+
+    /// Take the slot if it's this one's turn, whatever else is short. Returns why
+    /// not.
+    pub fn try_hold(&self, config: &Config) -> Result<Option<String>> {
+        let _queue = Lock::exclusive(&self.store.lock_path("queue"))?;
+        let others = others(&self.store, Some(&self.path))?;
+        let reason = self.has_to_wait(config, &others);
+        if reason.is_none() {
+            write(&self.path, RUNNING, 0)?;
+        }
+        Ok(reason)
+    }
+
+    /// Why it isn't this one's turn, if so.
+    fn has_to_wait(&self, config: &Config, others: &[Other]) -> Option<String> {
+        let running = others.iter().filter(|t| t.state == RUNNING).count();
+        let ahead = others
+            .iter()
+            .filter(|t| t.state == WAITING && t.number < self.number)
+            .count();
+        // Not only when all slots are taken: a run that waits for space would
+        // wait forever if smaller ones kept starting before it.
+        (ahead > 0 || running >= config.max_jobs).then(|| match ahead {
+            0 => format!("waiting for a free slot ({running} running)"),
+            _ => format!("waiting for its turn ({running} running, {ahead} ahead)"),
+        })
     }
 
     /// Say how much of the reservation is still to come. What was used already
@@ -249,6 +281,27 @@ mod tests {
         assert_eq!((wanted, others_running), (2 * most, true));
         a.still_reserved(0).unwrap();
         assert_eq!(b.try_start(&two, most).unwrap(), Turn::Start);
+    }
+
+    #[test]
+    fn some_go_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let one = config(1, 0);
+        let [a, b] = [(); 2].map(|()| Ticket::take(&store).unwrap());
+        assert_eq!(a.try_start(&one, 0).unwrap(), Turn::Start);
+        let [first, second] = [(); 2].map(|()| Ticket::take_first(&store).unwrap());
+        // It doesn't end what is running.
+        assert!(first.try_hold(&one).unwrap().is_some());
+        drop(a);
+        assert!(waits(&b, &one).contains("2 ahead"));
+        assert!(second.try_hold(&one).unwrap().unwrap().contains("1 ahead"));
+        assert_eq!(first.try_hold(&one).unwrap(), None);
+        drop(first);
+        assert!(waits(&b, &one).contains("1 ahead"));
+        assert_eq!(second.try_hold(&one).unwrap(), None);
+        drop(second);
+        assert_eq!(b.try_start(&one, 0).unwrap(), Turn::Start);
     }
 
     #[test]

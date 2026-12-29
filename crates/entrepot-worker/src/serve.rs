@@ -122,8 +122,40 @@ impl<'a> Server<'a> {
                 let length = queue::length(&self.store)?;
                 Ok(self.link.sender.send(&FromWorker::Queue(length))?)
             }
+            Incoming::Message(ToWorker::Request(Request::Hold { first, max_wait })) => {
+                self.hold(first, max_wait)
+            }
             _ => bail!("the connection began with something other than a request"),
         }
+    }
+
+    /// Keep a slot for a command that runs elsewhere. It may use this machine in
+    /// any way, so nothing but the slot matters here.
+    fn hold(&self, first: bool, max_wait: Option<Duration>) -> Result<()> {
+        let ticket = if first {
+            Ticket::take_first(&self.store)?
+        } else {
+            Ticket::take(&self.store)?
+        };
+        let patience = Patience {
+            begin: Instant::now(),
+            limit: max_wait,
+        };
+        let mut told = String::new();
+        while let Some(reason) = ticket.try_hold(&self.config)? {
+            if told != reason {
+                self.link.status(reason.clone());
+                told = reason;
+            }
+            self.link.check()?;
+            patience.check(told.trim_start_matches("waiting for "))?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.link.sender.send(&FromWorker::Granted)?;
+        while self.link.check().is_ok() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
     }
 
     fn clean(&self, project: &Project) -> Result<()> {

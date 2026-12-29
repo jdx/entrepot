@@ -2,6 +2,7 @@
 
 mod cargo;
 mod disk;
+mod hold;
 mod leaks;
 mod lifetime;
 mod needs;

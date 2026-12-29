@@ -98,6 +98,12 @@ pub enum Request {
     Clean(Project),
     /// Say how many runs are going on or waiting.
     Queue,
+    /// Keep a slot until the connection closes.
+    Hold {
+        /// Before all that wait, except others like this.
+        first: bool,
+        max_wait: Option<Duration>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +155,8 @@ pub enum FromWorker {
         bytes: u64,
     },
     Queue(u32),
+    /// The slot is taken, and nothing else runs in it.
+    Granted,
     Ping,
 }
 

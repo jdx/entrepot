@@ -64,6 +64,33 @@ A program that calls entrepot can then run the command in another way. 125 still
     flag "-h --help" help="Print help" action=help builtin=#true
     arg <COMMAND>... help="Command and arguments to run (after --)" double_dash=required
 }
+cmd hold help="Run a command here while it holds a slot of the worker" {
+    long_help #"""
+Run a command here while it holds a slot of the worker
+
+For work that uses the worker in another way, such as over `ssh`. It waits
+for its turn like `entrepot run`, and counts as one of the commands there.
+Don't use `entrepot run` with the same worker inside it: that one can wait
+for the slot that this one holds.
+
+Examples:
+
+    entrepot hold --worker elm -- ssh elm ./measure.sh
+    entrepot hold --worker elm --first -- ./check-release.sh
+"""#
+    flag "-w --worker" help="Worker whose slot to hold, as named in the configuration or for `ssh`" env=ENTREPOT_WORKER {
+        arg <WORKER>
+    }
+    flag --first help="Go before everything that is waiting, except others with this flag"
+    flag --max-wait help="Give up if the command can't start within this many seconds" {
+        arg <SECONDS>
+    }
+    flag --not-started help="Exit code for a failure of entrepot, after which the command didn't start, instead of 125" {
+        arg <CODE>
+    }
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg <COMMAND>... help="Command and arguments to run (after --)" double_dash=required
+}
 cmd clean help="Delete this project's copies on the worker" {
     long_help #"""
 Delete this project's copies on the worker
