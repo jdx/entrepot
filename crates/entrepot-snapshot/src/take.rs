@@ -326,7 +326,7 @@ fn left_out(repo: &Repo, options: &Options, listing: Listing) -> Result<Vec<Stri
             }
         }
     };
-    let tells_case_apart = tree::lstat(&repo.git_dir.join("head"))?.is_none();
+    let tells_case_apart = tells_case_apart(&repo.root)?;
     let mut list = |git: &dyn Fn() -> Command, prefix: &[u8]| -> Result<()> {
         add(&git::stdout(git().args(LIST_IGNORED))?, prefix);
         if tells_case_apart {
@@ -345,6 +345,16 @@ fn left_out(repo: &Repo, options: &Options, listing: Listing) -> Result<Vec<Stri
     left_out.sort();
     left_out.dedup();
     Ok(left_out)
+}
+
+/// Whether names that differ only in case are different files in a worktree.
+/// Every worktree has a `.git`.
+fn tells_case_apart(root: &Path) -> Result<bool> {
+    let id = |name| -> Result<_> {
+        Ok(tree::lstat(&root.join(name))?.map(|meta| (meta.dev(), meta.ino())))
+    };
+    let git = id(".git")?;
+    Ok(git.is_none() || git != id(".GIT")?)
 }
 
 /// `core.ignorecase` is for filesystems that don't tell `a` from `A`. Elsewhere
@@ -447,10 +457,11 @@ fn hash_files(
 }
 
 /// Whether opening a path failed because it, or a directory above it, was
-/// deleted or replaced.
+/// deleted or replaced. The numbers are what Linux and macOS say about a socket.
 fn replaced(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     matches!(e.kind(), NotFound | NotADirectory)
+        || matches!(e.raw_os_error(), Some(libc::ENXIO | libc::EOPNOTSUPP))
 }
 
 /// None when the file is no longer the one that `stat` describes.

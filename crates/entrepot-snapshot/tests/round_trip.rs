@@ -7,6 +7,7 @@ use entrepot_snapshot::{Applied, CopyDir, Objects, Options, Snapshot, take};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _, symlink};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -1239,10 +1240,27 @@ fn names_that_differ_only_in_case() {
     }
     assert!(!sent("SUB/f") && !sent("SUB/x.log"));
 
+    // Someone may have a file of this name, which says nothing about the disk.
+    write(&world.repo().join(".git/head"), "");
+    assert_eq!(world.take().left_out, snapshot.left_out);
+
     git(&world.repo(), &["config", "--unset", "core.ignorecase"]);
     world.sync();
     assert_eq!(world.read_copy("SUB/f").as_deref(), Some("x"));
     assert_eq!(setting(&tree), "false\n");
+}
+
+#[test]
+fn an_index_with_names_that_differ_only_in_case() {
+    let world = World::new();
+    for path in ["X", "x", "Y", "y"] {
+        world.write(path, path);
+    }
+    git(&world.repo(), &["add", "X", "x"]);
+    git(&world.repo(), &["add", "-N", "Y", "y"]);
+    git(&world.repo(), &["config", "core.ignorecase", "true"]);
+    assert!(git(&world.repo(), &["ls-files"]).ends_with("X\nY\na\nsrc/lib.rs\nx\ny\n"));
+    world.sync();
 }
 
 #[test]
@@ -1266,11 +1284,14 @@ fn a_file_replaced_before_it_is_read() {
         &world.repo(),
         &["config", "core.fsmonitor", script.to_str().unwrap()],
     );
+    let _socket = UnixListener::bind(world.dir.path().join("socket")).unwrap();
     for (replace, expected) in [
         ("mkdir a; echo x >a/below", Some("a/below")),
         ("mkfifo a", None),
+        ("mv ../socket a", None),
     ] {
-        let _ = fs::remove_dir_all(world.repo().join("a"));
+        let a = world.repo().join("a");
+        let _ = fs::remove_file(&a).or_else(|_| fs::remove_dir_all(&a));
         world.write("a", "read by nobody\n");
         write(
             &script,

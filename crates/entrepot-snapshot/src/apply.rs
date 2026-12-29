@@ -803,6 +803,8 @@ fn add_intents(root: &Path, dir: &Path, entries: &[IndexEntry<'_>]) -> Result<()
                 "core.filemode=true",
                 "-c",
                 "core.symlinks=true",
+                "-c",
+                "core.ignorecase=false",
                 "add",
                 "-N",
                 "-f",
