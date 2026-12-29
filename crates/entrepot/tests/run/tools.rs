@@ -14,6 +14,7 @@ if [ "$1" = install ] && [ -e "$HOME/repairable" ]; then rm "$HOME/unusable" "$H
 [ ! -e "$HOME/slow" ] || { trap 'exit 1' INT; echo ready; while :; do sleep 0.1; done; }
 [ ! -e "$HOME/locked" ] || chmod "$(cat "$HOME/locked")" ../..
 [ ! -e "$HOME/locked-once" ] || { rm "$HOME/locked-once"; chmod 555 ../..; }
+[ ! -e "$HOME/background-once" ] || { rm "$HOME/background-once"; sleep 61.125 >/dev/null 2>&1 & exit 1; }
 [ ! -e "$HOME/background" ] || { sleep 61.375 >/dev/null 2>&1 & exit 1; }
 [ ! -e "$HOME/unusable" ] || { echo "mise: a tool is missing" >&2; exit 1; }
 shift 2
@@ -266,4 +267,13 @@ fn nothing_of_mise_goes_on_when_the_command_did_not_start() {
     let result = world.run_with(&["--not-started", "75"], &["true"]);
     assert_eq!(result.code, 75, "{}", result.stderr);
     assert!(world.alive("61.375").is_empty());
+}
+
+#[test]
+fn a_process_that_mise_left_does_not_prevent_another_try() {
+    let world = world();
+    world.write("worker/background-once", "");
+    let result = world.sh("exit 3");
+    assert_eq!(result.code, 3, "{}", result.stderr);
+    assert!(world.alive("61.125").is_empty());
 }

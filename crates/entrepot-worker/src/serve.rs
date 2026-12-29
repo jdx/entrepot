@@ -485,6 +485,10 @@ impl<'a> Server<'a> {
                 }
             };
             let mut unstarted = claim()?;
+            if unstarted {
+                // What mise left would be in the way of another try.
+                process::kill_all(&ticket.job);
+            }
             // The tools may have been deleted since they were installed.
             if unstarted
                 && matches!(outcome, Ok(Outcome::Exit(_)))
