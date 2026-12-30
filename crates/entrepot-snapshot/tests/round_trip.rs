@@ -640,6 +640,11 @@ fn submodules() {
     );
     world.sync();
     assert!(world.copy().tree().join("vendor/lib").is_dir());
+    // Deleting what a command left there doesn't take the directory with it.
+    write(&world.copy().tree().join("vendor/lib/left-over"), "x");
+    world.sync();
+    assert_eq!(world.read_copy("vendor/lib/left-over"), None);
+    assert!(world.copy().tree().join("vendor/lib").is_dir());
 }
 
 #[test]
@@ -1214,8 +1219,16 @@ fn settings_in_any_spelling_that_git_knows() {
 
 /// Whether the disk takes `a` and `A` for the same name.
 fn folds_case(dir: &Path) -> bool {
-    fs::write(dir.join("probe"), "").unwrap();
-    dir.join("PROBE").exists()
+    !holds(dir, b"probe", b"PROBE")
+}
+
+/// Whether the disk can have files with both names in one directory. A disk can
+/// tell `a` from `A` and still take two ways to write `é` for the same name.
+fn holds(dir: &Path, one: &[u8], other: &[u8]) -> bool {
+    let dir = tempfile::tempdir_in(dir).unwrap();
+    let [one, other] = [one, other].map(|name| dir.path().join(OsStr::from_bytes(name)));
+    fs::write(one, "").unwrap();
+    !other.exists() && fs::write(other, "").is_ok()
 }
 
 /// A snapshot in which `path` is also there as `other`, which the disk here may
@@ -1235,7 +1248,6 @@ fn a_snapshot_that_the_disk_cannot_hold_is_an_error() {
     world.write("dir/\u{e9}", "x");
     world.write("dir/stra\u{df}e", "x");
     world.sync();
-    let folds = folds_case(world.dir.path());
     let cases: [(&str, &[u8], &str); 6] = [
         ("a", b"A", "are the same file"),
         ("src/lib.rs", b"SRC/other.rs", "are the same file"),
@@ -1254,7 +1266,18 @@ fn a_snapshot_that_the_disk_cannot_hold_is_an_error() {
         let twin = with_twin(world.take(), path, other);
         let result = apply::apply(&world.copy(), &twin.manifest, &twin.git, source, &|| Ok(()));
         let name = String::from_utf8_lossy(other);
-        if folds {
+        // The first parts that differ. For `a` and `dir/\xff` it is the last one.
+        let parts = |path: &[u8]| -> Vec<Vec<u8>> {
+            path.split(|b| *b == b'/').map(<[u8]>::to_vec).collect()
+        };
+        let (ours, theirs) = (parts(path.as_bytes()), parts(other));
+        let differ = ours.iter().zip(&theirs).find(|(a, b)| a != b).unwrap();
+        let fits = if message.contains("store") {
+            holds(world.dir.path(), b"a", theirs.last().unwrap())
+        } else {
+            holds(world.dir.path(), differ.0, differ.1)
+        };
+        if !fits {
             let error = result.unwrap_err();
             assert!(error.is::<BadName>(), "{name}: {error}");
             assert!(error.to_string().contains(message), "{name}: {error}");
@@ -1269,6 +1292,41 @@ fn a_snapshot_that_the_disk_cannot_hold_is_an_error() {
         // Nothing of it stays, and the next one is fine.
         world.sync();
     }
+}
+
+#[test]
+fn a_link_with_another_spelling_of_a_directory_does_not_lead_outside() {
+    let world = World::new();
+    world.sync();
+    let outside = world.dir.path().join("outside");
+    write(&outside.join("d/x"), "outside");
+    // A directory that a command left, where the snapshot has a link and, to a
+    // disk that folds case, also a directory.
+    fs::create_dir_all(world.copy().tree().join("link/d")).unwrap();
+    symlink(&outside, world.repo().join("LINK")).unwrap();
+    let (blobs, objects) = world.send(&world.take());
+    let source = Source {
+        blobs: &blobs,
+        objects: &objects,
+    };
+    let twin = with_twin(world.take(), "a", b"link/d/x");
+    let result = apply::apply(&world.copy(), &twin.manifest, &twin.git, source, &|| Ok(()));
+    assert_eq!(result.is_err(), folds_case(world.dir.path()));
+    assert_eq!(fs::read_to_string(outside.join("d/x")).unwrap(), "outside");
+}
+
+#[test]
+fn a_file_with_another_spelling_and_another_name() {
+    let world = World::new();
+    world.sync();
+    let tree = world.copy().tree();
+    fs::rename(tree.join("a"), tree.join("A")).unwrap();
+    // Several, since any of them could be taken for the other spelling.
+    for i in 0..8 {
+        fs::hard_link(tree.join("A"), tree.join(format!("link{i}"))).unwrap();
+    }
+    world.sync();
+    assert_eq!(files(&world.repo()), files(&tree));
 }
 
 #[test]
