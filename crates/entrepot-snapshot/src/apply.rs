@@ -257,7 +257,11 @@ impl<'a> Names<'a> {
                     [shown] => fs::rename(full.join(shown), full.join(name))?,
                     // Nothing tells which one it is, and renaming a file to
                     // another of its names does nothing. It is written again.
-                    _ => fs::remove_file(full.join(name))?,
+                    _ => match fs::remove_file(full.join(name)) {
+                        // It was also the other spelling of the name before.
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        result => result?,
+                    },
                 }
             }
         }
