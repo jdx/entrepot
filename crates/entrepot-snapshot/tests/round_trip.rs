@@ -1330,6 +1330,23 @@ fn a_file_with_another_spelling_and_another_name() {
     }
     world.sync();
     assert_eq!(files(&world.repo()), files(&tree));
+
+    // The snapshot has two more spellings of it, which has to be the error.
+    world.write("ab", "x");
+    world.sync();
+    fs::rename(tree.join("ab"), tree.join("aB")).unwrap();
+    fs::hard_link(tree.join("aB"), tree.join("link")).unwrap();
+    let (blobs, objects) = world.send(&world.take());
+    let source = Source {
+        blobs: &blobs,
+        objects: &objects,
+    };
+    let twin = with_twin(world.take(), "ab", b"AB");
+    let result = apply::apply(&world.copy(), &twin.manifest, &twin.git, source, &|| Ok(()));
+    match result {
+        Ok(_) => assert!(!folds_case(world.dir.path())),
+        Err(e) => assert!(e.is::<BadName>(), "{e}"),
+    }
 }
 
 #[test]
