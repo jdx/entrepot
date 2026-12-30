@@ -63,18 +63,20 @@ fn one(world: &World, n: u32, killed: &AtomicU32) {
         }
         2 => {
             std::thread::sleep(after);
-            // Whichever it is, also one that is tidying up. On a slow machine
-            // there may not be one yet.
-            while child.try_wait().unwrap().is_none() {
-                let Some(pid) = servers(world).into_iter().next() else {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
-                };
+            // Whichever it is, also one that is tidying up after its client has
+            // ended. On a slow machine there may not be one yet.
+            loop {
+                let ended = child.try_wait().unwrap().is_some();
+                let pid = servers(world).into_iter().next();
                 // SAFETY: no memory is involved. It may have ended by itself.
-                if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
+                if pid.is_some_and(|pid| unsafe { libc::kill(pid, libc::SIGKILL) } == 0) {
                     killed.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
+                if ended {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
         _ => {}
