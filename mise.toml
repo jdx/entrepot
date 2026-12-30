@@ -3,6 +3,7 @@ min_version = "2026.12.0"
 [tools]
 arbitre = { version = "latest", minimum_release_age = "0s" }
 cargo-zigbuild = "latest"
+git-cliff = "latest"
 hk = { version = "latest", minimum_release_age = "0s" }
 mr-boxington = { version = "latest", minimum_release_age = "0s" }
 pkl = "latest"

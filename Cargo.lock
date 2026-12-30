@@ -84,7 +84,7 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "entrepot"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "blake3",
  "entrepot-client",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "entrepot-client"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "blake3",
  "entrepot-core",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "entrepot-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "blake3",
  "jdx-err",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "entrepot-snapshot"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "blake3",
  "entrepot-core",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "entrepot-worker"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "blake3",
  "entrepot-core",
