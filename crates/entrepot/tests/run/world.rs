@@ -178,11 +178,15 @@ impl World {
         child
     }
 
-    /// Part of a script that waits until [`World::open_gate`].
+    /// Part of a script that waits until [`World::open_gate`]. It gives up after
+    /// a few minutes, so that a test that fails before that ends too.
     pub fn gate(&self) -> String {
         let gate = self.dir.path().join("gate");
         let _ = fs::remove_file(&gate);
-        format!("while [ ! -e '{}' ]; do sleep 0.02; done", gate.display())
+        format!(
+            "gate=0; while [ ! -e '{}' ] && [ $gate -lt 6000 ]; do gate=$((gate + 1)); sleep 0.02; done",
+            gate.display()
+        )
     }
 
     pub fn open_gate(&self) {

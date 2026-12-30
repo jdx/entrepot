@@ -72,7 +72,7 @@ Commands get a temporary directory of their own, `/tmp/entrepot-<id>`, which is 
 
 ## Which worker
 
-Without options, it is the one in the configuration. `--needs macos` takes one of those that the configuration says run macOS. A worktree stays on the one it used before, because its build output is there. A new one goes to the machine with the fewest runs going on or waiting. If a machine can't be reached, entrepot says so and takes another one, where the worktree then stays.
+Without options, it is the one in the configuration. `--needs macos` takes one of those that the configuration says run macOS. A worktree stays on the one it used before, because its build output is there. A new one goes to the machine where the fewest runs have a slot or wait for one. A run that still waits for another one in its own worktree doesn't count, since it can't use a slot yet. If a machine can't be reached or doesn't get ready, entrepot says so and takes another one, where the worktree then stays. Once a machine is ready, the run stays there, because the command may have started.
 
 ## The environment
 
@@ -88,7 +88,7 @@ System libraries aren't sent or installed. If a project needs one that the worke
 
 A second run in the same worktree waits for the first, because both need the same copy. It keeps the snapshot from when it was started. Runs in other worktrees go on at the same time, up to `max_jobs`. They start in the order they arrived, and only while enough memory and disk space are available. entrepot says what a run is waiting for. It never skips the command. `--max-wait` sets a limit in seconds, for a caller that would rather do something else than wait; reaching it is a failure of entrepot.
 
-`entrepot hold` runs a command on this side while it holds a slot of the worker, for work that uses the machine in another way, such as a virtual machine that is started over `ssh`. So there is one queue for everything heavy. With `--first` it goes before all that wait, but it doesn't end what is running. The worker gives the slot to others when the connection closes, so if it is lost, the command goes on with a warning.
+`entrepot hold` runs a command on this side while it holds a slot of the worker, for work that uses the machine in another way, such as a virtual machine that is started over `ssh`. So there is one queue for everything heavy. With `--first` it goes before all that wait, but it doesn't end what is running. The worker gives the slot to others when the connection closes, so if it is lost, the command goes on with a warning. Signals are passed on to the command. In a terminal, an interrupt that is sent only to entrepot isn't, because it can't be told from Ctrl-C, which reaches the command anyway.
 
 Commands run at a lower priority than other work on the machine.
 
@@ -99,7 +99,7 @@ Commands run at a lower priority than other work on the machine.
 | Ctrl-C, or `SIGTERM`, `SIGHUP`, `SIGQUIT` | Passes the signal to the command. After 5 seconds, or at a second signal, it kills it |
 | `entrepot` is killed, or the connection closes | The worker does the same, starting with `SIGTERM` |
 | The connection goes silent | Both ends give up after 30 seconds without a single byte |
-| The worker doesn't get ready, as when its login shell hangs | The run here fails with 125 after a minute without progress |
+| The worker doesn't get ready, as when its login shell hangs | The run here fails with 125 after a minute without progress, or with `--needs` tries another worker |
 | The same signal also ends `ssh`, as when a whole tree of processes is stopped | The run ends with the signal's code, such as 143, not with 125 |
 | The worker's process fails | The command is killed, and the run here fails with 125 |
 | The worker's process is killed | The run here fails with 125. The next run ends what is left of it |

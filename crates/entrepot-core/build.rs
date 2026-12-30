@@ -13,8 +13,11 @@ fn main() {
     }
     let mut hasher = blake3::Hasher::new();
     for file in files {
-        println!("cargo:rerun-if-changed={}", file.display());
-        // Not all have a build script. One that is made later counts too.
+        // Not all have a build script. Cargo would take a missing file for one that
+        // always changes. One that is made later changes the directory.
+        if file.exists() {
+            println!("cargo:rerun-if-changed={}", file.display());
+        }
         let content = fs::read(&file).unwrap_or_default();
         let name = file.strip_prefix(&root).expect("it is in there");
         for part in [name.as_os_str().as_encoded_bytes(), &content] {
