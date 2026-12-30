@@ -50,7 +50,9 @@ pub fn hold(worker: &Worker, options: &HoldOptions) -> Result<i32> {
             // A terminal sends these to the command as well. On macOS nothing
             // tells whether it was the terminal, and to many programs a second
             // one means that they shouldn't clean up. So one that was sent only
-            // to this process gets lost if a terminal is there.
+            // to this process gets lost if a terminal is there. A hangup is always
+            // passed on: when the terminal is gone, nothing tells that it was
+            // there, and without one the command would keep the slot.
             let twice = matches!(signal, libc::SIGINT | libc::SIGQUIT) && has_terminal();
             if !twice {
                 // SAFETY: no memory is involved. The command is only collected
