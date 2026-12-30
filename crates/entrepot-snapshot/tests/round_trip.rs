@@ -1343,9 +1343,11 @@ fn a_file_with_another_spelling_and_another_name() {
     };
     let twin = with_twin(world.take(), "ab", b"AB");
     let result = apply::apply(&world.copy(), &twin.manifest, &twin.git, source, &|| Ok(()));
-    match result {
-        Ok(_) => assert!(!folds_case(world.dir.path())),
-        Err(e) => assert!(e.is::<BadName>(), "{e}"),
+    if folds_case(world.dir.path()) {
+        let error = result.unwrap_err();
+        assert!(error.is::<BadName>(), "{error}");
+    } else {
+        result.unwrap();
     }
 }
 
