@@ -54,9 +54,9 @@ Runs in one worktree take turns, and each worker runs only a few commands at onc
 entrepot says what it waits for. That isn't a hang, so don't kill it or start the same run
 again. `--max-wait SECONDS` gives up instead, without starting the command.
 
-For a script that falls back to running locally, add `--not-started CODE` with a code
-that the command never ends with, such as 75. That code then means that the command certainly
-didn't start. After 125, don't run it again automatically.
+For a script that falls back to running locally, add `--not-started 75`, or another code
+that the command never ends with, but not 0 or 125. That code then means that the command
+certainly didn't start. After 125, don't run it again automatically.
 
 ## Use a worker in another way
 
