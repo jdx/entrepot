@@ -1,5 +1,6 @@
 //! `--needs`: finding a worker by its system.
 
+use crate::lifetime::script;
 use crate::world::{World, finish, read_until, wait_ready};
 use std::path::Path;
 
@@ -78,6 +79,40 @@ fn another_worker_takes_over_from_one_that_cannot_be_reached() {
     let args = ["run", "--needs", "macos", "--worker", &first, "--", "true"];
     let result = finish(world.entrepot(&args).spawn().unwrap());
     assert_eq!(result.code, 125, "{}", result.stderr);
+}
+
+/// Makes one worker print `says` and then nothing more.
+fn stall(world: &mut World, worker: &str, says: &str) {
+    let text = format!(
+        "#!/bin/sh\ncase \"$*\" in *{worker}*) printf '{says}'; exec sleep 120;; esac\nexec \"$@\"\n"
+    );
+    world.wrapper = script(world, "stall", &text);
+}
+
+#[test]
+fn another_worker_takes_over_from_one_that_does_not_get_ready() {
+    let mut world = World::new();
+    configure(&world, CONFIG);
+    let first = used(&world, &world.repo());
+    stall(&mut world, &first, "");
+    assert_ne!(used(&world, &world.repo()), first);
+}
+
+#[test]
+fn a_stalled_worker_does_not_keep_others_from_being_chosen() {
+    // Before it is ready, and when it is asked how busy it is.
+    std::thread::scope(|scope| {
+        for says in ["", "\\0entrepot worker ready\\n"] {
+            for (stalled, other) in [("elm", "ash"), ("ash", "elm")] {
+                scope.spawn(move || {
+                    let mut world = World::new();
+                    configure(&world, CONFIG);
+                    stall(&mut world, stalled, says);
+                    assert_eq!(used(&world, &world.repo()), other);
+                });
+            }
+        }
+    });
 }
 
 #[test]

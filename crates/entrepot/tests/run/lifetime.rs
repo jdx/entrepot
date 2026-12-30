@@ -588,7 +588,7 @@ fn many_first_runs_at_once_all_work() {
 }
 
 /// Put an executable script in this world, and return its path.
-fn script(world: &World, name: &str, text: &str) -> String {
+pub fn script(world: &World, name: &str, text: &str) -> String {
     world.write(name, text);
     let path = world.dir.path().join(name);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();

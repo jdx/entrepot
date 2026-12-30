@@ -148,14 +148,35 @@ exec "$b" worker --root "$r""#,
     format!("sh -c {}", sh_quote(&script))
 }
 
+/// What to do when a worker stops answering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnStall {
+    /// End this process, whatever else it is stuck in.
+    Exit,
+    /// Return an error, because another worker can be asked.
+    Fail,
+}
+
 /// Gives up on a worker that takes more than [`STARTUP`] for one step before it
 /// is ready. `ssh` only notices when the machine itself is gone.
+#[derive(Clone)]
 struct Patience(Arc<Mutex<Option<Instant>>>);
 
 impl Patience {
-    fn new(worker: &str, ssh: &Child, errors: &Errors) -> Self {
-        let since = Arc::new(Mutex::new(Some(Instant::now())));
-        let (watched, worker, errors) = (Arc::clone(&since), worker.to_owned(), errors.clone());
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Some(Instant::now()))))
+    }
+
+    fn is_over(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() > STARTUP)
+    }
+
+    /// End this process when it is over.
+    fn or_exit(&self, worker: &str, ssh: &Child, errors: &Errors) {
+        let (watched, worker, errors) = (Arc::clone(&self.0), worker.to_owned(), errors.clone());
         let ssh = ssh.id() as libc::pid_t;
         std::thread::spawn(move || {
             loop {
@@ -168,7 +189,8 @@ impl Patience {
                     // The main thread is stuck, so end it all here.
                     Some(_) => {
                         let message = format!(
-                            "entrepot: error: worker `{worker}` did not get ready, so the command has no result{}",
+                            "entrepot: error: {}, so the command has no result{}",
+                            not_ready(&worker),
                             errors.tail()
                         );
                         // SAFETY: no memory is involved. Nobody has waited for
@@ -186,22 +208,23 @@ impl Patience {
                 }
             }
         });
-        Self(since)
     }
 
     /// Another step begins.
     fn renew(&self) {
         *self.0.lock().unwrap() = Some(Instant::now());
     }
-}
 
-impl Drop for Patience {
-    fn drop(&mut self) {
+    fn end(&self) {
         *self.0.lock().unwrap() = None;
     }
 }
 
-pub fn connect(worker: &Worker) -> Result<Connection> {
+fn not_ready(worker: &str) -> String {
+    format!("worker `{worker}` did not get ready")
+}
+
+pub fn connect(worker: &Worker, on_stall: OnStall) -> Result<Connection> {
     let exe = if cfg!(target_os = "linux") {
         // Right even after the file was replaced by a newer build.
         PathBuf::from("/proc/self/exe")
@@ -228,11 +251,45 @@ pub fn connect(worker: &Worker) -> Result<Connection> {
         .stderr(Stdio::piped())
         .spawn()
         .wrap_err("could not run ssh")?;
+    let errors = Errors::collect(child.stderr.take().expect("stderr is piped"));
+    let patience = Patience::new();
+    if on_stall == OnStall::Exit {
+        patience.or_exit(&worker.name, &child, &errors);
+        let connection = get_ready(worker, child, errors, &exe, &patience);
+        patience.end();
+        return connection;
+    }
+    let ssh = child.id() as libc::pid_t;
+    let (tx, rx) = mpsc::channel();
+    let (theirs, same, said) = (worker.clone(), patience.clone(), errors.clone());
+    // Left behind if it is stuck: something that `ssh` started can keep the
+    // connection open even when `ssh` is gone.
+    std::thread::spawn(move || tx.send(get_ready(&theirs, child, errors, &exe, &same)));
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(connection) => return connection,
+            Err(mpsc::RecvTimeoutError::Timeout) if !patience.is_over() => {}
+            Err(_) => {
+                // SAFETY: no memory is involved. Nobody waits for it, so no
+                // other process has its number.
+                unsafe { libc::kill(ssh, libc::SIGKILL) };
+                let message = format!("{}{}", not_ready(&worker.name), said.tail());
+                return Err(Unreachable(message).into());
+            }
+        }
+    }
+}
+
+/// Wait for the worker, and copy entrepot there if needed.
+fn get_ready(
+    worker: &Worker,
+    mut child: Child,
+    errors: Errors,
+    exe: &[u8],
+    patience: &Patience,
+) -> Result<Connection> {
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
-    let errors = Errors::collect(child.stderr.take().expect("stderr is piped"));
-
-    let patience = Patience::new(&worker.name, &child, &errors);
     let unreachable =
         |what: &str| format!("{what} worker `{}` over ssh{}", worker.name, errors.tail());
     let Some(first) = wait_for(&mut stdout, &[MAGIC, NEED_BINARY])? else {
@@ -242,7 +299,7 @@ pub fn connect(worker: &Worker) -> Result<Connection> {
         patience.renew();
         let theirs = read_line(&mut stdout)?;
         let ours = system()?;
-        let program = program_for(&theirs, &ours, &exe, MACOS_PROGRAM)
+        let program = program_for(&theirs, &ours, exe, MACOS_PROGRAM)
             .wrap_err_with(|| format!("can't use worker `{}`", worker.name))?;
         let answer = format!("send {}\n", program.len());
         let mut parts = [answer.as_bytes()].into_iter().chain(program.chunks(CHUNK));

@@ -1,9 +1,9 @@
 //! Which of several machines gets a run.
 
 use crate::config::{System, Worker};
-use crate::run::{cache_dir, queue_length, say};
-use crate::ssh::Unreachable;
-use crate::{RunOptions, identity, run};
+use crate::run::{cache_dir, queue_length, run_or, say};
+use crate::ssh::{OnStall, Unreachable};
+use crate::{RunOptions, identity};
 use entrepot_core::{Hash, write_atomic};
 use entrepot_snapshot::git::Repo;
 use jdx_err::{Context as _, Result};
@@ -24,7 +24,12 @@ pub fn run_on_any(workers: Vec<Worker>, system: System, options: &RunOptions) ->
         if options.verbose {
             say(&format!("entrepot: using worker `{}`", worker.name));
         }
-        match run(&worker, options) {
+        let on_stall = if left.is_empty() {
+            OnStall::Exit
+        } else {
+            OnStall::Fail
+        };
+        match run_or(&worker, options, on_stall) {
             // Not started, so another one can do it.
             Err(e) if e.is::<Unreachable>() && !left.is_empty() => {
                 say(&format!("entrepot: {e}\nentrepot: trying another worker"));
