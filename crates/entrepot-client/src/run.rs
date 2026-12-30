@@ -1,7 +1,7 @@
 //! One run, from this side.
 
 use crate::config::Worker;
-use crate::ssh::{self, Connection, Errors};
+use crate::ssh::{self, Connection, Errors, OnStall};
 use crate::{FAILED, environment, identity};
 use entrepot_core::protocol::{
     CHUNK, Command, Frame, FromWorker, HEARTBEAT, Listener, Request, RunRequest, Sender, Silence,
@@ -69,10 +69,16 @@ const ATTEMPTS: u32 = 5;
 /// Run a command on the worker. Returns the exit code to end with. An error
 /// means that entrepot failed and the command has no result.
 pub fn run(worker: &Worker, options: &RunOptions) -> Result<i32> {
+    run_or(worker, options, OnStall::Exit)
+}
+
+/// Like [`run`]. `on_stall` is for a worker that doesn't get ready; when it stops
+/// answering later, the command may have started.
+pub(crate) fn run_or(worker: &Worker, options: &RunOptions, on_stall: OnStall) -> Result<i32> {
     ensure!(!options.command.is_empty(), "there is no command to run");
     let dir = std::env::current_dir().wrap_err("could not find the current directory")?;
     for attempt in 1.. {
-        let path = match attempt_run(worker, options, &dir)? {
+        let path = match attempt_run(worker, options, &dir, on_stall)? {
             Attempt::Done(code) => return Ok(code),
             Attempt::Changed(path) => path,
         };
@@ -126,7 +132,7 @@ enum Attempt {
     Changed(String),
 }
 
-fn cache_dir() -> Option<PathBuf> {
+pub(crate) fn cache_dir() -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_CACHE_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
@@ -147,7 +153,12 @@ fn forget_old(dir: &Path) {
     }
 }
 
-fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Attempt> {
+fn attempt_run(
+    worker: &Worker,
+    options: &RunOptions,
+    dir: &Path,
+    on_stall: OnStall,
+) -> Result<Attempt> {
     let begin = Instant::now();
     let repo = Repo::find(dir)?;
     let worktree = identity::worktree(&repo.git_dir);
@@ -166,8 +177,10 @@ fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Atte
     // Signing in takes a while, so don't wait until the snapshot is done. That
     // can take long as well, and the session shows the worker that we are here.
     let (snapshot, session) = std::thread::scope(|scope| {
-        let session = scope
-            .spawn(|| -> Result<_> { Ok(Session::new(worker, ssh::connect(worker)?, options)) });
+        let session = scope.spawn(|| -> Result<_> {
+            let connection = ssh::connect(worker, on_stall)?;
+            Ok(Session::new(worker, connection, options, OnStall::Exit))
+        });
         let snapshot = take(dir, &snapshot_options);
         (snapshot, session.join().expect("connecting panicked"))
     });
@@ -218,7 +231,9 @@ fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Atte
     let code = match session.converse(Some(&snapshot))? {
         Answer::Exit(code) => code,
         Answer::Changed(path) => return Ok(Attempt::Changed(path)),
-        Answer::Cleaned { .. } => bail!("the worker answered another question"),
+        Answer::Cleaned { .. } | Answer::Queue(_) => {
+            bail!("the worker answered another question")
+        }
     };
     if options.verbose {
         say(&format!(
@@ -243,9 +258,9 @@ fn attempt_run(worker: &Worker, options: &RunOptions, dir: &Path) -> Result<Atte
 pub fn clean(worker: &Worker) -> Result<()> {
     let repo = Repo::find(&std::env::current_dir()?)?;
     let project = identity::project(&repo);
-    let connection = ssh::connect(worker)?;
+    let connection = ssh::connect(worker, OnStall::Exit)?;
     let options = RunOptions::default();
-    let session = Session::new(worker, connection, &options);
+    let session = Session::new(worker, connection, &options, OnStall::Exit);
     session.send(&ToWorker::Request(Request::Clean(project.clone())))?;
     let Answer::Cleaned { copies, bytes } = session.converse(None)? else {
         bail!("the worker answered another question");
@@ -259,6 +274,19 @@ pub fn clean(worker: &Worker) -> Result<()> {
     );
     write(Stream::Stdout, done.as_bytes())?;
     Ok(())
+}
+
+/// How many runs are going on or waiting on the worker.
+pub(crate) fn queue_length(worker: &Worker) -> Result<u32> {
+    let options = RunOptions::default();
+    // Others are asked at the same time, and they can take the run.
+    let connection = ssh::connect(worker, OnStall::Fail)?;
+    let session = Session::new(worker, connection, &options, OnStall::Fail);
+    session.send(&ToWorker::Request(Request::Queue))?;
+    let Answer::Queue(length) = session.converse(None)? else {
+        bail!("the worker answered another question");
+    };
+    Ok(length)
 }
 
 /// Resolve `.` and `..` without looking at the filesystem.
@@ -363,6 +391,7 @@ enum Answer {
     Exit(i32),
     Changed(String),
     Cleaned { copies: u32, bytes: u64 },
+    Queue(u32),
 }
 
 /// State that the threads of a session share.
@@ -460,7 +489,12 @@ impl Drop for Session<'_> {
 }
 
 impl<'a> Session<'a> {
-    fn new(worker: &'a Worker, connection: Connection, options: &'a RunOptions) -> Self {
+    fn new(
+        worker: &'a Worker,
+        connection: Connection,
+        options: &'a RunOptions,
+        on_stall: OnStall,
+    ) -> Self {
         let shared = Arc::new(Shared {
             sender: Sender::new(connection.stdin),
             silence: Silence::default(),
@@ -488,6 +522,7 @@ impl<'a> Session<'a> {
         let reader = Arc::clone(&shared);
         // Bounded, so that whoever reads our output slows the command down.
         let (tx, frames) = mpsc::sync_channel(8);
+        let stalled = tx.clone();
         // A thread of its own also listens while we send. Otherwise a worker that
         // takes nothing and says nothing would be waited for forever.
         std::thread::spawn(move || {
@@ -513,6 +548,11 @@ impl<'a> Session<'a> {
             while !watch.over.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_secs(1));
                 if watch.silence.is_too_long() && !watch.over.load(Ordering::Relaxed) {
+                    if on_stall == OnStall::Fail {
+                        let error = jdx_err::err!("worker `{name}` stopped answering");
+                        let _ = stalled.send(Err(error));
+                        return;
+                    }
                     // The main thread may be stuck sending, so end it all here.
                     say(&format!(
                         "entrepot: error: worker `{name}` stopped answering, so the command has no result"
@@ -652,6 +692,7 @@ impl<'a> Session<'a> {
                         MAY_HAVE_STARTED.store(false, Ordering::SeqCst);
                         bail!("on worker `{}`: {message}", self.worker.name)
                     }
+                    FromWorker::Queue(length) => return Ok(Answer::Queue(length)),
                     FromWorker::Cleaned { copies, bytes } => {
                         return Ok(Answer::Cleaned { copies, bytes });
                     }

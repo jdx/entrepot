@@ -8,7 +8,7 @@ use crate::link::{DataReader, Incoming, Link, Stop, next};
 use crate::process;
 use crate::queue::{Ticket, Turn};
 use crate::store::{Copy, Lock, Origin, ProjectDir, Store};
-use crate::{disk, housekeeping};
+use crate::{disk, housekeeping, queue};
 use entrepot_core::protocol::{
     Exit, FromWorker, MAGIC, Project, Request, RunRequest, Started, ToWorker,
 };
@@ -118,6 +118,10 @@ impl<'a> Server<'a> {
         match next(self.link, self.rx)? {
             Incoming::Message(ToWorker::Request(Request::Run(request))) => self.run(*request),
             Incoming::Message(ToWorker::Request(Request::Clean(project))) => self.clean(&project),
+            Incoming::Message(ToWorker::Request(Request::Queue)) => {
+                let length = queue::length(&self.store)?;
+                Ok(self.link.sender.send(&FromWorker::Queue(length))?)
+            }
             _ => bail!("the connection began with something other than a request"),
         }
     }
