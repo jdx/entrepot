@@ -150,6 +150,8 @@ pub fn apply(
     note_new_files(copy, &old, &known, manifest)?;
     let names = Names::of(manifest);
     names.respell(&mut writer)?;
+    // It may know a directory under a name that is about to become a link's.
+    writer.real_dirs.clear();
     let mut files = Vec::with_capacity(manifest.entries().len());
     for entry in manifest.entries() {
         keep_going()?;
@@ -164,6 +166,14 @@ pub fn apply(
     }
     prepare_scan(copy, &git.excludes)?;
     remove_extra(copy, manifest, &mut writer)?;
+    // Such as that of a submodule without files, if a command's file was in it.
+    writer.real_dirs.clear();
+    for entry in manifest.entries() {
+        if matches!(entry.kind, Kind::Dir) {
+            writer.make_parents(&entry.path)?;
+            writer.make_dir(entry.path.as_path())?;
+        }
+    }
     names.check(&root)?;
     keep_going()?;
     reset_git(&root, git, source.objects)?;
@@ -209,12 +219,10 @@ impl<'a> Names<'a> {
         Self(names)
     }
 
-    /// The names that a listing of `dir` doesn't show, each with the one that it
-    /// shows for the same file, if any.
-    fn wrong(
-        dir: &Path,
-        names: &BTreeSet<&'a OsStr>,
-    ) -> Result<Vec<(&'a OsStr, Option<OsString>)>> {
+    /// The names that a listing of `dir` doesn't show, each with those that it
+    /// shows for the same file. One of them is the same name in another spelling,
+    /// and any others are hard links.
+    fn wrong(dir: &Path, names: &BTreeSet<&'a OsStr>) -> Result<Vec<(&'a OsStr, Vec<OsString>)>> {
         let mut there = HashMap::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -223,11 +231,8 @@ impl<'a> Names<'a> {
         let mut wrong = Vec::new();
         for name in names.iter().filter(|name| !there.contains_key(**name)) {
             let inode = lstat(&dir.join(name))?.map(|meta| meta.ino());
-            let shown = there
-                .iter()
-                .find(|(_, other)| Some(**other) == inode)
-                .map(|(shown, _)| shown.clone());
-            wrong.push((*name, shown));
+            let shown = there.iter().filter(|(_, other)| Some(**other) == inode);
+            wrong.push((*name, shown.map(|(shown, _)| shown.clone()).collect()));
         }
         Ok(wrong)
     }
@@ -245,9 +250,14 @@ impl<'a> Names<'a> {
                 continue;
             }
             for (name, shown) in Self::wrong(&full, names)? {
-                // Unless both are in the snapshot, which `check` reports.
-                if let Some(shown) = shown.filter(|shown| !names.contains(&**shown)) {
-                    fs::rename(full.join(shown), full.join(name))?;
+                match &shown[..] {
+                    [] => {}
+                    // If both are in the snapshot, `check` reports it.
+                    [shown] if names.contains(&**shown) => {}
+                    [shown] => fs::rename(full.join(shown), full.join(name))?,
+                    // Nothing tells which one it is, and renaming a file to
+                    // another of its names does nothing. It is written again.
+                    _ => fs::remove_file(full.join(name))?,
                 }
             }
         }
@@ -262,7 +272,10 @@ impl<'a> Names<'a> {
                 continue;
             };
             let name = dir.join(name);
-            let Some(shown) = shown else {
+            // Everything in the snapshot was just written under its own name, so
+            // only another one from there can be in the way.
+            let in_snapshot = shown.iter().find(|shown| names.contains(&***shown));
+            let Some(shown) = in_snapshot.or(shown.first()) else {
                 bail!("`{}` is missing in the copy", name.display());
             };
             let message = format!(
@@ -440,8 +453,10 @@ impl Writer<'_> {
                 return Ok(Stat::of(&fs::symlink_metadata(&full)?));
             }
             remove_unless_file(&full, &meta)?;
-            self.real_dirs
-                .retain(|dir| !dir.starts_with(entry.path.as_path()));
+            if meta.is_dir() {
+                // All below it are gone, also under other spellings.
+                self.real_dirs.clear();
+            }
         }
         self.make_parents(&entry.path)?;
         match &entry.kind {
