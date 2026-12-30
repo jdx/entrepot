@@ -39,9 +39,9 @@ account. Don't use it for code from strangers, such as a reproduction from an is
   cause or try again, or run the command locally if that is safe to repeat.
 - If a program is missing, the project has to declare it, for example in `mise.toml`.
 - Files that Git ignores aren't sent. entrepot names some of them, but not all: it leaves out
-  `node_modules`, Cargo's `target` and caches, and shortens a long list. If a command misses
-  a file, check with `git check-ignore PATH` and add `--include PATH`. Don't send a file with
-  secrets unless the user agrees.
+  `node_modules`, Cargo's `target` and caches, and shortens a long list. With `--quiet` it
+  names none. If a command misses a file, check with `git check-ignore PATH` and add
+  `--include PATH`. Don't send a file with secrets unless the user agrees.
 - Only a few environment variables are sent, such as `RUSTFLAGS` and `RUST_LOG`. Add
   others with `--env NAME`.
 - If only the worker fails, compare the versions of the tools and the system libraries
