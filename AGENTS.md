@@ -8,6 +8,7 @@ entrepot runs commands on another machine against an exact snapshot of a worktre
 - **The repository is public.** Never put real host names, addresses, accounts or details of anyone's machines in code, docs, commits or pull requests. Use made-up names such as `oak`.
 - **Write everything here yourself.** Don't copy code from similar tools or read their source to imitate it.
 - **Nothing is released.** Don't publish crates or add release credentials.
+- **`skills/entrepot` tells agents how to use entrepot.** Change it in the same pull request as the behavior it describes. It is for everyone, so nothing about one user's machines belongs there.
 
 ## Layout
 
