@@ -44,6 +44,7 @@ Bringing a copy up to date follows these rules:
 - **A file that did change gets the time it was written on the worker,** never its time on the other machine. Suppose you edit a file at 10:00 while the worker is still building the version from 9:59, and that build ends at 10:05. With the original time, the edit would look older than the build, and the next check would pass without compiling it. The time is also kept ahead of earlier runs if the worker's clock is set back. It gets a new time even if a command already put the same content there.
 - **Nothing is assumed about what a command left behind.** A file counts as unchanged only while its size, times and inode are exactly as entrepot recorded them. Changed files are put back. Files that aren't in the snapshot and aren't ignored are deleted. In the copy's `.git`, only the index stays; Git objects that a command made are deleted, and links are removed rather than followed, so an update never writes outside the copy.
 - **Ignored files that a command made stay,** as they would locally.
+- **Every name is there exactly as in the snapshot.** To the usual filesystem of macOS, `a` and `A` are one name, and so are two ways to write `é`. If a worktree has both, the copy can't hold it, so the run fails and names them instead of testing one in place of the other. The same goes for a name that isn't valid Unicode. What a command left under another spelling is renamed, so a directory that only changed its case keeps its build output.
 - **Content is hashed again as it is written,** and paths never lead through a link out of the copy.
 
 **A new worktree inherits build output.** It takes over the copy of a worktree that was deleted, or one that nobody used for an hour, before it starts an empty one. Everything ignored is deleted first except directories marked with [`CACHEDIR.TAG`](https://bford.info/cachedir/), such as Cargo's `target`. The copy is marked until that is done, so that an interrupted run doesn't leave the other worktree's files to the next one.
@@ -151,10 +152,11 @@ The worker never connects back, and gets no credentials unless one is named with
 
 ## Limits
 
-- Both machines have to run the same system, Linux or macOS, on the same kind of processor, and the worker needs Git. On macOS, copies aren't exact yet when names differ only in case or in the form of their accents.
+- Both machines have to run the same system, Linux or macOS, on the same kind of processor, and the worker needs Git.
 - `stdin` is empty, and there is no terminal.
 - The worktree has another path there. Tools that print absolute paths show that one.
 - Files that commands create aren't brought back.
+- A worktree with names that the worker's disk can't tell apart or can't store doesn't run there.
 - Toolchains aren't compared. If the machines have different versions of Rust and the project doesn't pin one, results can differ.
 - A submodule's files are there, but not its own Git repository.
 - Empty directories that Git doesn't know about aren't sent.

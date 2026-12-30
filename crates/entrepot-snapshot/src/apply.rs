@@ -15,13 +15,14 @@ use entrepot_core::protocol::GitState;
 use entrepot_core::{Entry, Hash, Kind, Manifest, RelPath, write_atomic};
 use jdx_err::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{
-    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink,
+    DirBuilderExt as _, DirEntryExt as _, MetadataExt as _, OpenOptionsExt as _,
+    PermissionsExt as _, symlink,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -81,6 +82,18 @@ impl std::fmt::Display for BadContent {
 
 impl std::error::Error for BadContent {}
 
+/// The worker's disk can't hold the snapshot as it is. Trying again is no help.
+#[derive(Debug)]
+pub struct BadName(String);
+
+impl std::fmt::Display for BadName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for BadName {}
+
 const STATE_VERSION: u32 = 1;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -135,16 +148,33 @@ pub fn apply(
         }
     }
     note_new_files(copy, &old, &known, manifest)?;
+    let names = Names::of(manifest);
+    names.respell(&mut writer)?;
+    // It may know a directory under a name that is about to become a link's.
+    writer.real_dirs.clear();
     let mut files = Vec::with_capacity(manifest.entries().len());
     for entry in manifest.entries() {
         keep_going()?;
-        let stat = writer
-            .place(entry, known.get(&entry.path).copied())
-            .wrap_err_with(|| format!("could not write `{}`", entry.path))?;
+        let stat = match writer.place(entry, known.get(&entry.path).copied()) {
+            Err(e) if is_bad_name(&e) => {
+                let message = format!("the worker's disk can't store the name `{}`", entry.path);
+                return Err(BadName(message).into());
+            }
+            stat => stat.wrap_err_with(|| format!("could not write `{}`", entry.path))?,
+        };
         files.push((entry.clone(), stat));
     }
     prepare_scan(copy, &git.excludes)?;
     remove_extra(copy, manifest, &mut writer)?;
+    // Such as that of a submodule without files, if a command's file was in it.
+    writer.real_dirs.clear();
+    for entry in manifest.entries() {
+        if matches!(entry.kind, Kind::Dir) {
+            writer.make_parents(&entry.path)?;
+            writer.make_dir(entry.path.as_path())?;
+        }
+    }
+    names.check(&root)?;
     keep_going()?;
     reset_git(&root, git, source.objects)?;
 
@@ -160,6 +190,107 @@ pub fn apply(
     };
     write_atomic(&copy.state(), &postcard::to_stdvec(&state)?)?;
     Ok(applied)
+}
+
+/// What macOS says about a name that isn't valid Unicode.
+fn is_bad_name(error: &jdx_err::Report) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.raw_os_error() == Some(libc::EILSEQ))
+}
+
+/// The names that the snapshot has in each directory, starting at the root.
+///
+/// To some filesystems, such as that of macOS, `a` and `A` are the same name,
+/// and so are two ways to write `é`. Such a file is found under each of them,
+/// although a listing shows only one.
+struct Names<'a>(BTreeMap<&'a Path, BTreeSet<&'a OsStr>>);
+
+impl<'a> Names<'a> {
+    fn of(manifest: &'a Manifest) -> Self {
+        let mut names: BTreeMap<&Path, BTreeSet<&OsStr>> = BTreeMap::new();
+        for entry in manifest.entries() {
+            for path in entry.path.parents().chain([entry.path.as_path()]) {
+                if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+                    names.entry(dir).or_default().insert(name);
+                }
+            }
+        }
+        Self(names)
+    }
+
+    /// The names that a listing of `dir` doesn't show, each with those that it
+    /// shows for the same file. One of them is the same name in another spelling,
+    /// and any others are hard links.
+    fn wrong(dir: &Path, names: &BTreeSet<&'a OsStr>) -> Result<Vec<(&'a OsStr, Vec<OsString>)>> {
+        let mut there = HashMap::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            there.insert(entry.file_name(), entry.ino());
+        }
+        let mut wrong = Vec::new();
+        for name in names.iter().filter(|name| !there.contains_key(**name)) {
+            let inode = lstat(&dir.join(name))?.map(|meta| meta.ino());
+            let shown = there.iter().filter(|(_, other)| Some(**other) == inode);
+            wrong.push((*name, shown.map(|(shown, _)| shown.clone()).collect()));
+        }
+        Ok(wrong)
+    }
+
+    /// Give what is there under another spelling the right one, so that build
+    /// output in a renamed directory stays.
+    fn respell(&self, writer: &mut Writer<'_>) -> Result<()> {
+        for (dir, names) in &self.0 {
+            let full = writer.root.join(dir);
+            // Not below links. Those above it have their right names by now.
+            let real = dir.as_os_str().is_empty()
+                || writer.reachable(&RelPath::new(dir.as_os_str().as_bytes())?)?
+                    && usable_dir(&full)?;
+            if !real {
+                continue;
+            }
+            for (name, shown) in Self::wrong(&full, names)? {
+                match &shown[..] {
+                    [] => {}
+                    // If both are in the snapshot, `check` reports it.
+                    [shown] if names.contains(&**shown) => {}
+                    [shown] => fs::rename(full.join(shown), full.join(name))?,
+                    // Nothing tells which one it is, and renaming a file to
+                    // another of its names does nothing. It is written again.
+                    _ => match fs::remove_file(full.join(name)) {
+                        // It was also the other spelling of the name before.
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        result => result?,
+                    },
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fail unless every name is there exactly as in the snapshot.
+    fn check(&self, root: &Path) -> Result<()> {
+        for (dir, names) in &self.0 {
+            let Some((name, shown)) = Self::wrong(&root.join(dir), names)?.into_iter().next()
+            else {
+                continue;
+            };
+            let name = dir.join(name);
+            // Everything in the snapshot was just written under its own name, so
+            // only another one from there can be in the way.
+            let in_snapshot = shown.iter().find(|shown| names.contains(&***shown));
+            let Some(shown) = in_snapshot.or(shown.first()) else {
+                bail!("`{}` is missing in the copy", name.display());
+            };
+            let message = format!(
+                "`{}` and `{}` are the same file on the worker's disk, so it can't hold this worktree",
+                dir.join(shown).display(),
+                name.display()
+            );
+            return Err(BadName(message).into());
+        }
+        Ok(())
+    }
 }
 
 /// Record the files that are about to be made. If this update is interrupted,
@@ -326,8 +457,10 @@ impl Writer<'_> {
                 return Ok(Stat::of(&fs::symlink_metadata(&full)?));
             }
             remove_unless_file(&full, &meta)?;
-            self.real_dirs
-                .retain(|dir| !dir.starts_with(entry.path.as_path()));
+            if meta.is_dir() {
+                // All below it are gone, also under other spellings.
+                self.real_dirs.clear();
+            }
         }
         self.make_parents(&entry.path)?;
         match &entry.kind {
@@ -465,7 +598,8 @@ fn prepare_scan(copy: &CopyDir, excludes: &[u8]) -> Result<()> {
     fs::write(scan.join("HEAD"), "ref: refs/heads/none\n")?;
     fs::write(
         scan.join("config"),
-        "[core]\n\trepositoryformatversion = 0\n\texcludesFile = /dev/null\n",
+        "[core]\n\trepositoryformatversion = 0\n\texcludesFile = /dev/null\n\
+         \tprecomposeunicode = false\n",
     )?;
     fs::write(scan.join("info/exclude"), excludes)?;
     Ok(())
@@ -639,7 +773,7 @@ fn reset_git(root: &Path, git: &GitState, objects: &Path) -> Result<()> {
         "[core]\n\tbare = false\n\tlogallrefupdates = true\n\
          \texcludesFile = /dev/null\n\tattributesFile = /dev/null\n\
          \tautocrlf = false\n\teol = native\n\tfilemode = true\n\
-         \tignorecase = false\n\tsymlinks = true\n",
+         \tignorecase = false\n\tprecomposeunicode = false\n\tsymlinks = true\n",
     );
     if git.object_format == "sha1" {
         config += "\trepositoryformatversion = 0\n";

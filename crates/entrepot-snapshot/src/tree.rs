@@ -52,7 +52,8 @@ pub(crate) fn open(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// A missing file is `None`; so is one below something that isn't a directory.
+/// A missing file is `None`; so is one below something that isn't a directory,
+/// and one with a name that no file can have here.
 pub(crate) fn lstat(path: &Path) -> io::Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
@@ -60,7 +61,7 @@ pub(crate) fn lstat(path: &Path) -> io::Result<Option<Metadata>> {
             if matches!(
                 e.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
+            ) || e.raw_os_error() == Some(libc::EILSEQ) =>
         {
             Ok(None)
         }
