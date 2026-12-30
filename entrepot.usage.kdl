@@ -1,7 +1,7 @@
 // @generated from usage-rs metadata
 name entrepot
 bin entrepot
-version "0.0.0"
+version "0.1.0"
 about "Run commands on another machine as if they ran here"
 subcommand_required #true
 flag "-h --help" help="Print help" action=help builtin=#true
