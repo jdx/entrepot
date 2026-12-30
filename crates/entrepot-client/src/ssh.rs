@@ -88,21 +88,44 @@ fn system() -> Result<String> {
     Ok(format!("{} {}", text(&name.sysname), text(&name.machine)))
 }
 
+/// From the build script, which checks that it is the same build. Empty if there
+/// was none.
+static MACOS_PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/macos"));
+
+/// What to run on a worker of the kind that `theirs` names.
+fn program_for<'a>(theirs: &str, ours: &str, own: &'a [u8], macos: &'a [u8]) -> Result<&'a [u8]> {
+    if theirs == ours {
+        return Ok(own);
+    }
+    ensure!(
+        theirs == "Darwin arm64",
+        "it runs {theirs}, and this entrepot was built for {ours}"
+    );
+    ensure!(
+        !macos.is_empty(),
+        "it runs {theirs}, and this entrepot was built without the program for that. `mise run install` in a checkout of entrepot builds both"
+    );
+    Ok(macos)
+}
+
 /// Start entrepot on the worker, copying this very program there if needed, so
 /// that both ends are always the same build.
 ///
+/// On another system it is that system's program, and named after this one all
+/// the same: this one contains it.
+///
 /// `ln` doesn't replace a copy that another run made meanwhile. That run may
 /// still need to find its own program by its path.
-fn script(worker: &Worker, hash: &Hash, size: usize) -> String {
+fn script(worker: &Worker, hash: &Hash) -> String {
     let root = worker.shell_root();
     let need = String::from_utf8_lossy(NEED_BINARY).replace('\0', "\\0");
     let script = format!(
         r#"r={root}; b=$r/bin/entrepot-{hash}
 if [ ! -x "$b" ]; then
   printf '{need}%s\n' "$(uname -sm)"
-  read -r answer && [ "$answer" = send ] || exit 1
+  read -r answer size && [ "$answer" = send ] || exit 1
   umask 077
-  mkdir -p "$r/bin" && head -c {size} >"$b.$$" && [ "$(wc -c <"$b.$$")" -eq {size} ] &&
+  mkdir -p "$r/bin" && head -c "$size" >"$b.$$" && [ "$(wc -c <"$b.$$")" -eq "$size" ] &&
     chmod 700 "$b.$$" && {{ ln "$b.$$" "$b" 2>/dev/null || [ -x "$b" ] || mv "$b.$$" "$b"; }} ||
     {{ rm -f "$b.$$"; exit 1; }}
   rm -f "$b.$$"
@@ -187,7 +210,7 @@ pub fn connect(worker: &Worker) -> Result<Connection> {
         // doesn't need the terminal.
         .process_group(0)
         .arg(&worker.host)
-        .arg(script(worker, &Hash::of(&exe), exe.len()))
+        .arg(script(worker, &Hash::of(&exe)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -207,12 +230,10 @@ pub fn connect(worker: &Worker) -> Result<Connection> {
         patience.renew();
         let theirs = read_line(&mut stdout)?;
         let ours = system()?;
-        ensure!(
-            theirs == ours,
-            "worker `{}` runs {theirs}, and this entrepot was built for {ours}. For now both machines have to be of the same kind",
-            worker.name
-        );
-        let mut parts = [&b"send\n"[..]].into_iter().chain(exe.chunks(CHUNK));
+        let program = program_for(&theirs, &ours, &exe, MACOS_PROGRAM)
+            .wrap_err_with(|| format!("can't use worker `{}`", worker.name))?;
+        let answer = format!("send {}\n", program.len());
+        let mut parts = [answer.as_bytes()].into_iter().chain(program.chunks(CHUNK));
         let sent = parts.try_for_each(|part| {
             patience.renew();
             stdin.write_all(part)
@@ -261,6 +282,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_system_gets_its_own_program() {
+        let get = |theirs, macos| program_for(theirs, "Linux x86_64", b"own", macos);
+        assert_eq!(get("Linux x86_64", b"mac").unwrap(), b"own");
+        assert_eq!(get("Darwin arm64", b"mac").unwrap(), b"mac");
+        let error = get("Darwin arm64", b"").unwrap_err().to_string();
+        assert!(error.contains("built without the program"), "{error}");
+        // Only for the other processor.
+        assert!(get("Darwin x86_64", b"mac").is_err());
+        assert!(get("Linux aarch64", b"mac").is_err());
+    }
+
+    #[test]
     fn noise_before_the_marker_is_skipped() {
         let mut from: &[u8] = b"Welcome!\n\0entrepot worker ready\nrest";
         assert_eq!(wait_for(&mut from, &[MAGIC, NEED_BINARY]).unwrap(), Some(0));
@@ -279,7 +312,7 @@ mod tests {
         };
         let program = b"#!/bin/sh\necho started\n";
         let hash = Hash::of(program);
-        let script = script(&worker, &hash, program.len());
+        let script = script(&worker, &hash);
         let start = || {
             let mut child = Command::new("sh")
                 .args(["-c", &script])
@@ -294,7 +327,7 @@ mod tests {
         };
         let finish = |(mut child, mut out): (Child, BufReader<ChildStdout>)| {
             let mut input = child.stdin.take().unwrap();
-            input.write_all(b"send\n").unwrap();
+            writeln!(input, "send {}", program.len()).unwrap();
             input.write_all(program).unwrap();
             drop(input);
             let mut rest = String::new();
