@@ -1,0 +1,34 @@
+# Changelog
+
+## [0.1.0] - 2026-12-30
+
+### Added
+
+- *(snapshot)* take exact snapshots of a worktree and apply them ([#3](https://github.com/jdx/entrepot/pull/3))
+- *(run)* run commands on another machine ([#4](https://github.com/jdx/entrepot/pull/4))
+- *(disk)* reserve space for runs and account for what stays ([#5](https://github.com/jdx/entrepot/pull/5))
+- *(run)* say when a command certainly did not start, and limit the wait ([#9](https://github.com/jdx/entrepot/pull/9))
+- *(worker)* find and end a run's processes on macOS ([#11](https://github.com/jdx/entrepot/pull/11))
+- *(run)* copy the program for macOS to a worker that needs it ([#15](https://github.com/jdx/entrepot/pull/15))
+- *(run)* choose a worker by its system with --needs ([#16](https://github.com/jdx/entrepot/pull/16))
+- *(hold)* run a command here while it holds a slot of the worker ([#17](https://github.com/jdx/entrepot/pull/17))
+- *(skill)* tell agents how to use entrepot ([#21](https://github.com/jdx/entrepot/pull/21))
+
+### Fixed
+
+- *(run)* report an interrupt that also ends ssh as an interrupt ([#7](https://github.com/jdx/entrepot/pull/7))
+- *(run)* keep first runs of a new version and mise failures from looking like failed commands ([#12](https://github.com/jdx/entrepot/pull/12))
+- *(snapshot)* refuse names that the worker's disk can't tell apart ([#14](https://github.com/jdx/entrepot/pull/14))
+
+### Other
+
+- Initial commit
+- set up the repository and describe the design ([#1](https://github.com/jdx/entrepot/pull/1))
+- set up Entire and keep Clippy out of the Git hooks ([#2](https://github.com/jdx/entrepot/pull/2))
+- migrate from eyre to jdx-err ([#6](https://github.com/jdx/entrepot/pull/6))
+- say that this is a personal project ([#8](https://github.com/jdx/entrepot/pull/8))
+- *(deps)* update usage to v8 ([#13](https://github.com/jdx/entrepot/pull/13))
+- test on macOS once a day ([#18](https://github.com/jdx/entrepot/pull/18))
+- *(run)* wait for a worker to kill on slow machines ([#20](https://github.com/jdx/entrepot/pull/20))
+- prepare releases with a signed packslip ([#22](https://github.com/jdx/entrepot/pull/22))
+- get the release token from octroi ([#24](https://github.com/jdx/entrepot/pull/24))
