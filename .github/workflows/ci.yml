@@ -39,7 +39,7 @@ jobs:
           ARBITRE_ONLINE: 1
           GITHUB_TOKEN: ${{ github.token }}
       - run: mise run render:check
-      # Tests don't run on macOS here, but it has to compile.
+      # `macos.yml` runs the tests there once a day. Here it only has to compile.
       - run: mise run build:macos
       # The full-disk test needs a real filesystem that is too small.
       - name: Make a small filesystem
