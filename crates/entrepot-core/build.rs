@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = vec![root.join("Cargo.toml"), root.join("Cargo.lock")];
-    for package in list(&root.join("crates")) {
+    let packages = list(&root.join("crates"));
+    // Finder leaves files such as `.DS_Store`.
+    for package in packages.into_iter().filter(|path| path.is_dir()) {
         files.extend([package.join("Cargo.toml"), package.join("build.rs")]);
         add(&package.join("src"), &mut files);
     }
