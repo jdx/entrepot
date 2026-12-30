@@ -1304,12 +1304,15 @@ fn a_link_with_another_spelling_of_a_directory_does_not_lead_outside() {
     // disk that folds case, also a directory.
     fs::create_dir_all(world.copy().tree().join("link/d")).unwrap();
     symlink(&outside, world.repo().join("LINK")).unwrap();
+    // Such a link is only sent if Git tracks it.
+    world.commit("link");
     let (blobs, objects) = world.send(&world.take());
     let source = Source {
         blobs: &blobs,
         objects: &objects,
     };
     let twin = with_twin(world.take(), "a", b"link/d/x");
+    assert!(twin.manifest.get(b"LINK").is_some());
     let result = apply::apply(&world.copy(), &twin.manifest, &twin.git, source, &|| Ok(()));
     assert_eq!(result.is_err(), folds_case(world.dir.path()));
     assert_eq!(fs::read_to_string(outside.join("d/x")).unwrap(), "outside");
