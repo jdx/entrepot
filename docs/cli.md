@@ -55,6 +55,34 @@ Examples:
 - **`-v --verbose`** — Print where the time goes
 - **`-h --help`** — Print help
 
+## `entrepot hold`
+
+- **Usage:** `entrepot hold [FLAGS] <-- COMMAND>…`
+
+Run a command here while it holds a slot of the worker
+
+For work that uses the worker in another way, such as over `ssh`. It waits
+for its turn like `entrepot run`, and counts as one of the commands there.
+Don't use `entrepot run` with the same worker inside it: that one can wait
+for the slot that this one holds.
+
+Examples:
+
+    entrepot hold --worker elm -- ssh elm ./measure.sh
+    entrepot hold --worker elm --first -- ./check-release.sh
+
+### Arguments
+- **`<-- COMMAND>…`** — Command and arguments to run (after --)
+
+### Flags
+- **`-w --worker <WORKER>`** — Worker whose slot to hold, as named in the configuration or for `ssh`
+
+  **Environment Variable:** `ENTREPOT_WORKER`
+- **`--first`** — Go before everything that is waiting, except others with this flag
+- **`--max-wait <SECONDS>`** — Give up if the command can't start within this many seconds
+- **`--not-started <CODE>`** — Exit code for a failure of entrepot, after which the command didn't start, instead of 125
+- **`-h --help`** — Print help
+
 ## `entrepot clean`
 
 - **Usage:** `entrepot clean [-w --worker <WORKER>]`

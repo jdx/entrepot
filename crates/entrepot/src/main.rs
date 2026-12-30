@@ -1,7 +1,9 @@
 //! Run commands on another machine as if they ran here.
 
 use entrepot_client::config::System;
-use entrepot_client::{FAILED, RunOptions, config, failure_code, say, set_not_started};
+use entrepot_client::{
+    FAILED, HoldOptions, RunOptions, config, failure_code, say, set_not_started,
+};
 use jdx_err::{PanicHook, Renderer, Report, Result};
 use std::ffi::OsString;
 use std::io;
@@ -21,6 +23,7 @@ struct Entrepot {
 #[derive(Debug, Subcommands)]
 enum Commands {
     Run(Run),
+    Hold(Hold),
     Clean(Clean),
     /// Generate shell completions
     Completion(usage_rs::completion::Completion),
@@ -106,6 +109,42 @@ struct Run {
     verbose: bool,
 }
 
+/// Run a command here while it holds a slot of the worker
+///
+/// For work that uses the worker in another way, such as over `ssh`. It waits
+/// for its turn like `entrepot run`, and counts as one of the commands there.
+/// Don't use `entrepot run` with the same worker inside it: that one can wait
+/// for the slot that this one holds.
+///
+/// Examples:
+///
+///     entrepot hold --worker elm -- ssh elm ./measure.sh
+///     entrepot hold --worker elm --first -- ./check-release.sh
+#[derive(Debug, Args)]
+#[usage(verbatim_doc_comment)]
+struct Hold {
+    /// Command and arguments to run (after --)
+    #[usage(double_dash = "required", required)]
+    command: Vec<OsString>,
+
+    /// Worker whose slot to hold, as named in the configuration or for `ssh`
+    #[usage(short, long, env = "ENTREPOT_WORKER")]
+    worker: Option<String>,
+
+    /// Go before everything that is waiting, except others with this flag
+    #[usage(long)]
+    first: bool,
+
+    /// Give up if the command can't start within this many seconds
+    #[usage(long, value_name = "SECONDS")]
+    max_wait: Option<u64>,
+
+    /// Exit code for a failure of entrepot, after which the command didn't
+    /// start, instead of 125
+    #[usage(long, value_name = "CODE")]
+    not_started: Option<u8>,
+}
+
 /// Delete this project's copies on the worker
 ///
 /// Copies are deleted by themselves when they haven't been used for a while or
@@ -164,12 +203,15 @@ fn main() -> ExitCode {
     renderer.handle_exit(result)
 }
 
-/// A mistake in the arguments of `run` must not look like the command's own
+/// A mistake in the arguments of `run` or `hold` must not look like the command's own
 /// failure, so it doesn't get the usual exit code 2.
 fn parse() -> Result<Entrepot, String> {
     let args: Vec<_> = std::env::args_os().collect();
     let args: Vec<_> = args.iter().map(OsString::as_os_str).collect();
-    if args.get(1).is_some_and(|arg| *arg == "run") {
+    if args
+        .get(1)
+        .is_some_and(|arg| *arg == "run" || *arg == "hold")
+    {
         match Entrepot::try_parse_from(&args) {
             // The parser answers these below.
             Err(Error::Help { .. } | Error::HelpAll { .. } | Error::Version { .. }) => {}
@@ -210,6 +252,19 @@ fn dispatch(command: Commands) -> Result<i32> {
                 }
                 None => entrepot_client::run(&config::worker(worker)?, &options),
             }
+        }
+        Commands::Hold(hold) => {
+            if let Some(code) = hold.not_started {
+                set_not_started(code)?;
+            }
+            entrepot_client::hold(
+                &config::worker(hold.worker.as_deref())?,
+                &HoldOptions {
+                    command: hold.command,
+                    first: hold.first,
+                    max_wait: hold.max_wait.map(Duration::from_secs),
+                },
+            )
         }
         Commands::Clean(clean) => {
             entrepot_client::clean(&config::worker(clean.worker.as_deref())?)?;

@@ -54,6 +54,11 @@ pub fn set_not_started(code: u8) -> Result<()> {
     Ok(())
 }
 
+/// From now on, a failure doesn't mean that nothing happened.
+pub(crate) fn may_have_started() {
+    MAY_HAVE_STARTED.store(true, Ordering::SeqCst);
+}
+
 /// The exit code to end with when entrepot itself failed.
 pub fn failure_code() -> i32 {
     match NOT_STARTED.load(Ordering::SeqCst) {
@@ -177,10 +182,7 @@ fn attempt_run(
     // Signing in takes a while, so don't wait until the snapshot is done. That
     // can take long as well, and the session shows the worker that we are here.
     let (snapshot, session) = std::thread::scope(|scope| {
-        let session = scope.spawn(|| -> Result<_> {
-            let connection = ssh::connect(worker, on_stall)?;
-            Ok(Session::new(worker, connection, options, OnStall::Exit))
-        });
+        let session = scope.spawn(|| Session::open(worker, options, on_stall, OnStall::Exit));
         let snapshot = take(dir, &snapshot_options);
         (snapshot, session.join().expect("connecting panicked"))
     });
@@ -231,7 +233,7 @@ fn attempt_run(
     let code = match session.converse(Some(&snapshot))? {
         Answer::Exit(code) => code,
         Answer::Changed(path) => return Ok(Attempt::Changed(path)),
-        Answer::Cleaned { .. } | Answer::Queue(_) => {
+        Answer::Cleaned { .. } | Answer::Queue(_) | Answer::Granted => {
             bail!("the worker answered another question")
         }
     };
@@ -258,9 +260,8 @@ fn attempt_run(
 pub fn clean(worker: &Worker) -> Result<()> {
     let repo = Repo::find(&std::env::current_dir()?)?;
     let project = identity::project(&repo);
-    let connection = ssh::connect(worker, OnStall::Exit)?;
     let options = RunOptions::default();
-    let session = Session::new(worker, connection, &options, OnStall::Exit);
+    let session = Session::open(worker, &options, OnStall::Exit, OnStall::Exit)?;
     session.send(&ToWorker::Request(Request::Clean(project.clone())))?;
     let Answer::Cleaned { copies, bytes } = session.converse(None)? else {
         bail!("the worker answered another question");
@@ -280,8 +281,7 @@ pub fn clean(worker: &Worker) -> Result<()> {
 pub(crate) fn queue_length(worker: &Worker) -> Result<u32> {
     let options = RunOptions::default();
     // Others are asked at the same time, and they can take the run.
-    let connection = ssh::connect(worker, OnStall::Fail)?;
-    let session = Session::new(worker, connection, &options, OnStall::Fail);
+    let session = Session::open(worker, &options, OnStall::Fail, OnStall::Fail)?;
     session.send(&ToWorker::Request(Request::Queue))?;
     let Answer::Queue(length) = session.converse(None)? else {
         bail!("the worker answered another question");
@@ -392,6 +392,7 @@ enum Answer {
     Changed(String),
     Cleaned { copies: u32, bytes: u64 },
     Queue(u32),
+    Granted,
 }
 
 /// State that the threads of a session share.
@@ -471,7 +472,7 @@ fn wait_until_closed(pipe: &OwnedFd) -> bool {
     }
 }
 
-struct Session<'a> {
+pub(crate) struct Session<'a> {
     worker: &'a Worker,
     options: &'a RunOptions,
     child: Child,
@@ -489,6 +490,36 @@ impl Drop for Session<'_> {
 }
 
 impl<'a> Session<'a> {
+    /// What to do when the worker stops answering depends on whether that is
+    /// before it is ready or `later`.
+    pub(crate) fn open(
+        worker: &'a Worker,
+        options: &'a RunOptions,
+        at_first: OnStall,
+        later: OnStall,
+    ) -> Result<Self> {
+        let connection = ssh::connect(worker, at_first)?;
+        Ok(Self::new(worker, connection, options, later))
+    }
+
+    /// Returns when nothing else runs in this session's slot of the worker. It
+    /// is given back when the session ends.
+    pub(crate) fn wait_for_slot(&self, first: bool, max_wait: Option<Duration>) -> Result<()> {
+        let request = Request::Hold { first, max_wait };
+        self.send(&ToWorker::Request(request))?;
+        let Answer::Granted = self.converse(None)? else {
+            bail!("the worker answered another question");
+        };
+        // Losing the connection is no reason to end this process any more.
+        self.shared.over.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        let closed = self.shared.closed.lock();
+        closed.unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     fn new(
         worker: &'a Worker,
         connection: Connection,
@@ -692,6 +723,7 @@ impl<'a> Session<'a> {
                         MAY_HAVE_STARTED.store(false, Ordering::SeqCst);
                         bail!("on worker `{}`: {message}", self.worker.name)
                     }
+                    FromWorker::Granted => return Ok(Answer::Granted),
                     FromWorker::Queue(length) => return Ok(Answer::Queue(length)),
                     FromWorker::Cleaned { copies, bytes } => {
                         return Ok(Answer::Cleaned { copies, bytes });
@@ -845,7 +877,7 @@ fn write(stream: Stream, mut data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn is_ignored(signal: libc::c_int) -> bool {
+pub(crate) fn is_ignored(signal: libc::c_int) -> bool {
     // SAFETY: an all-zero `sigaction` is a valid value of that plain C struct,
     // and passing no new action only reads the current one.
     unsafe {
