@@ -99,6 +99,21 @@ fn another_worker_takes_over_from_one_that_does_not_get_ready() {
 }
 
 #[test]
+fn another_worker_takes_over_from_one_that_cannot_take_the_program() {
+    // The connection ends before or after it says which system it is.
+    for says in ["", "$(uname -sm)\\n"] {
+        let mut world = World::new();
+        configure(&world, CONFIG);
+        let first = used(&world, &world.repo());
+        let text = format!(
+            "#!/bin/sh\ncase \"$*\" in *{first}*) printf \"\\0entrepot needs binary {says}\"; exit 1;; esac\nexec \"$@\"\n"
+        );
+        world.wrapper = script(&world, "broken", &text);
+        assert_ne!(used(&world, &world.repo()), first);
+    }
+}
+
+#[test]
 fn a_stalled_worker_does_not_keep_others_from_being_chosen() {
     // Before it is ready, and when it is asked how busy it is.
     std::thread::scope(|scope| {

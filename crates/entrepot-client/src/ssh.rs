@@ -298,6 +298,9 @@ fn get_ready(
     if first == 1 {
         patience.renew();
         let theirs = read_line(&mut stdout)?;
+        if theirs.is_empty() {
+            return Err(Unreachable(unreachable("could not install entrepot on")).into());
+        }
         let ours = system()?;
         let program = program_for(&theirs, &ours, exe, MACOS_PROGRAM)
             .wrap_err_with(|| format!("can't use worker `{}`", worker.name))?;
@@ -309,7 +312,7 @@ fn get_ready(
         });
         patience.renew();
         if sent.is_err() || wait_for(&mut stdout, &[MAGIC])?.is_none() {
-            bail!(unreachable("could not install entrepot on"));
+            return Err(Unreachable(unreachable("could not install entrepot on")).into());
         }
     }
     Ok(Connection {
