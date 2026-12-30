@@ -1,7 +1,8 @@
 //! `--not-started`: a caller may run the command itself, so that code must
 //! never be used once the command may have started.
 
-use crate::world::{World, finish, servers, signal};
+use crate::world::{World, eventually, finish, read_until, servers, signal};
+use std::io::Read as _;
 use std::path::Path;
 
 fn size(path: &Path) -> u64 {
@@ -92,14 +93,18 @@ fn a_connection_lost_while_sending_started_nothing() {
     let large = std::fs::File::create(world.repo().join("large")).unwrap();
     large.set_len(1 << 30).unwrap();
     let args = ["run", "--not-started", "75", "--", "touch", "started"];
-    let child = world.entrepot(&args).spawn().unwrap();
+    let mut child = world.entrepot(&args).spawn().unwrap();
+    // It is read in full first, which takes a busy machine a while.
+    let (_, mut err) = read_until(&mut child, "sending ");
     let projects = world.root().join("projects");
-    crate::world::eventually("it is being sent", || size(&projects) > 1 << 20);
+    eventually("it is being sent", || size(&projects) > 1 << 20);
     for server in servers(&world) {
         signal(server as u32, libc::SIGKILL);
     }
+    let mut stderr = String::new();
+    err.read_to_string(&mut stderr).unwrap();
     let result = finish(child);
-    assert_eq!(result.code, 75, "{}", result.stderr);
+    assert_eq!(result.code, 75, "{stderr}");
     assert!(world.in_copies("started").is_empty());
 }
 

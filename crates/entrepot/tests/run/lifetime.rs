@@ -449,8 +449,9 @@ fn waiting_for_a_project_that_is_being_tidied_can_be_interrupted() {
     let lock = fs::File::open(world.root().join("locks").join(project)).unwrap();
     // Housekeeping after the run has it for a moment.
     lock.lock().unwrap();
-    let child = world.start("echo never");
-    std::thread::sleep(Duration::from_secs(1));
+    let mut child = world.start("echo never");
+    // Before it is connected, an interrupt simply ends the process.
+    let _err = read_until(&mut child, "files are tidied");
     let begin = Instant::now();
     signal(child.id(), libc::SIGINT);
     let result = finish(child);
