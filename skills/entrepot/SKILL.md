@@ -31,13 +31,17 @@ account. Don't use it for code from strangers, such as a reproduction from an is
 | Exit code | Meaning |
 | --- | --- |
 | 125 with `entrepot: error:` | entrepot failed. **The command has no result**, and may have started |
-| 127 | The program isn't on the worker. The project has to declare it, for example in `mise.toml` |
+| 125 with `the command itself ended with exit code 125` | The command's own |
+| 127 | Usually a program that isn't on the worker. Read the output, since a command can also end with 127 itself |
 | Any other | The command's own |
 
-- Never report 125 as a passed or failed test. Read the message, fix the cause or try
-  again, or run the command locally if that is safe to repeat.
-- entrepot names ignored files that it didn't send. If a command misses one, add
-  `--include PATH`. Don't send a file with secrets unless the user agrees.
+- Never report a failure of entrepot as a passed or failed test. Read the message, fix the
+  cause or try again, or run the command locally if that is safe to repeat.
+- If a program is missing, the project has to declare it, for example in `mise.toml`.
+- Files that Git ignores aren't sent. entrepot names some of them, but not all: it leaves out
+  `node_modules`, Cargo's `target` and caches, and shortens a long list. If a command misses
+  a file, check with `git check-ignore PATH` and add `--include PATH`. Don't send a file with
+  secrets unless the user agrees.
 - Only a few environment variables are sent, such as `RUSTFLAGS` and `RUST_LOG`. Add
   others with `--env NAME`.
 - If only the worker fails, compare the versions of the tools and the system libraries
@@ -50,8 +54,9 @@ Runs in one worktree take turns, and each worker runs only a few commands at onc
 entrepot says what it waits for. That isn't a hang, so don't kill it or start the same run
 again. `--max-wait SECONDS` gives up instead, without starting the command.
 
-For a script that falls back to running locally, add `--not-started 75`. Then 75 means that
-the command certainly didn't start. After 125, don't run it again automatically.
+For a script that falls back to running locally, add `--not-started CODE` with a code
+that the command never ends with, such as 75. That code then means that the command certainly
+didn't start. After 125, don't run it again automatically.
 
 ## Use a worker in another way
 
