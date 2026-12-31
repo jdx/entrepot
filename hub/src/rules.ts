@@ -63,6 +63,8 @@ export interface Problem {
   toldAt?: number;
   /** A mail said that it is over, though it may be back. */
   toldOver?: boolean;
+  /** A mail said that no machine answers, and this is the silence of one of them. */
+  everywhere?: boolean;
 }
 
 export interface Machine {
@@ -374,9 +376,15 @@ export function look(
       return machine && isOpen(machine.problems.get(SILENCE)) && now - machine.seen >= SILENT;
     });
     if (silent.length < machines.length) {
-      const back = news.over.some(({ machine, check }) => check === SILENCE && machines.includes(machine));
-      // Others elsewhere have nothing to do with it, unless all were silent at once.
-      if (back && (place || allWereSilent(hub, machines))) news.still.push(...silent);
+      const back = news.over.filter(({ machine, check }) => check === SILENCE && machines.includes(machine));
+      const still = silent.filter((name) => {
+        const machine = hub.machines.get(name);
+        // After the hub was down, nobody knows yet.
+        if (!machine || age(machine) < SILENT) return false;
+        // Others elsewhere have nothing to do with it, unless a mail named them all.
+        return place || machine.problems.get(SILENCE)?.everywhere;
+      });
+      if (back.some(({ problem }) => place || problem.everywhere)) news.still.push(...still);
       continue;
     }
     const together = news.fresh.filter(
@@ -408,6 +416,13 @@ export function look(
       problem.toldAt = now;
       problem.toldOver = true;
       if (problem.since === since) delete problem.due;
+    }
+    for (const { place, machines } of news.outages) {
+      if (place) continue;
+      for (const name of machines) {
+        const silence = hub.machines.get(name)?.problems.get(SILENCE);
+        if (silence) silence.everywhere = true;
+      }
     }
     for (const name of about) {
       const mails = hub.machines.get(name)?.mails;
@@ -449,19 +464,6 @@ function undecided(
     }
   }
   return waiting;
-}
-
-/** Whether all of them were silent at one time, going by what isn't forgotten yet. */
-function allWereSilent(hub: Hub, machines: string[]): boolean {
-  let last = 0;
-  let first = Infinity;
-  for (const name of machines) {
-    const silence = hub.machines.get(name)?.problems.get(SILENCE);
-    if (!silence) return false;
-    last = Math.max(last, silence.since);
-    first = Math.min(first, silence.ended ?? Infinity);
-  }
-  return first - last >= SILENT;
 }
 
 function isOpen(problem: Problem | undefined): boolean {

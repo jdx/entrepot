@@ -419,7 +419,7 @@ test("a machine that is taken over can't fill the storage", () => {
 test("a machine that is taken out of the settings is forgotten", () => {
   const world = running(fine);
   world.names = [];
-  assert.deepEqual(world.silence(10), []);
+  assert.deepEqual(world.silence(2), []);
   assert.equal(world.hub.machines.size, 0);
 });
 
@@ -473,6 +473,37 @@ test("after everything was silent, the mail names all that still are", () => {
   assert.deepEqual(world.silence(10), ["No machine answers"]);
   assert.deepEqual(world.only(["oak", "elm"], 30, fine), ["oak, elm report again"]);
   assert.match(world.text, /Still silent\n- ash\n- fir/);
+});
+
+test("a new machine doesn't hide those that are still silent", () => {
+  const world = home();
+  world.silence(10);
+  world.names.push("yew");
+  world.only(["yew"], 10, fine);
+  assert.deepEqual(world.only(["oak", "elm", "yew"], 30, fine), ["oak, elm report again"]);
+  assert.match(world.text, /Still silent\n- ash\n- fir/);
+});
+
+test("a machine that comes and goes doesn't hide those that are still silent", () => {
+  const world = home();
+  world.silence(10);
+  assert.deepEqual(world.only(["ash"], 10, fine), ["ash reports again"]);
+  assert.match(world.text, /Still silent\n- oak\n- elm\n- fir/);
+  assert.deepEqual(world.silence(2), []);
+  assert.deepEqual(world.only(["fir"], 10, fine), ["fir reports again"]);
+  assert.match(world.text, /Still silent\n- oak\n- elm\n- ash/);
+});
+
+test("nothing is called still silent right after the hub was down itself", () => {
+  const world = home();
+  world.silence(10);
+  // The mail that these two are back doesn't go out before the hub is down.
+  world.works = false;
+  world.only(["oak", "elm"], 10, fine);
+  world.works = true;
+  world.now += 10 * MINUTE;
+  assert.deepEqual(world.only(["oak", "elm"], 1, fine), ["oak, elm report again"]);
+  assert.doesNotMatch(world.text, /Still silent/);
 });
 
 test("a machine elsewhere that was silent anyway isn't named", () => {
