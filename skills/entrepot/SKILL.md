@@ -56,6 +56,9 @@ worktree. **Don't add `--all` unless the user asks for it.** It deletes the copi
 the project's worktrees, also those that others work in, and their next build starts from
 nothing.
 
+Both keep a copy that is in use and still end with 0, so read what they say before you
+report that a copy is gone.
+
 ## Waiting
 
 Runs in one worktree take turns, and each worker runs only a few commands at once.
