@@ -98,6 +98,56 @@ take too much space, so this is rarely needed.
   **Environment Variable:** `ENTREPOT_WORKER`
 - **`-h --help`** — Print help
 
+## `entrepot health`
+
+- **Usage:** `entrepot health <SUBCOMMAND>`
+
+Check this machine and report when something is wrong
+
+Needs a receiver on your own Cloudflare account, which sends the mails. See
+`docs/health.md` in entrepot's repository.
+
+### Flags
+- **`-h --help`** — Print help
+
+## `entrepot health check`
+
+- **Usage:** `entrepot health check [--config <FILE>]`
+
+Check once and print the outcome, without reporting it
+
+Exits with 1 unless everything is fine.
+
+### Flags
+- **`--config <FILE>`** — What to check
+
+  **Default:** `/etc/entrepot/health.toml`
+- **`-h --help`** — Print help
+
+## `entrepot health run`
+
+- **Usage:** `entrepot health run [--config <FILE>]`
+
+Check and report every minute until stopped, as a service
+
+### Flags
+- **`--config <FILE>`** — What to check, and where to report
+
+  **Default:** `/etc/entrepot/health.toml`
+- **`-h --help`** — Print help
+
+## `entrepot health new-key`
+
+- **Usage:** `entrepot health new-key`
+
+Make a key for this machine's reports
+
+Prints the secret half, to be stored, and on stderr the public half, for the
+receiver's settings.
+
+### Flags
+- **`-h --help`** — Print help
+
 ## `entrepot completion`
 
 - **Usage:** `entrepot completion [--install] [--force] <SHELL>`

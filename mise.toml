@@ -1,11 +1,14 @@
 min_version = "2026.12.0"
 
 [tools]
+# `aube` and `node` are for the hub.
+aube = { version = "latest", minimum_release_age = "0s" }
 arbitre = { version = "latest", minimum_release_age = "0s" }
 cargo-zigbuild = "latest"
 git-cliff = "latest"
 hk = { version = "latest", minimum_release_age = "0s" }
 mr-boxington = { version = "latest", minimum_release_age = "0s" }
+node = "24"
 pkl = "latest"
 shellcheck = "latest"
 shfmt = "latest"
@@ -38,6 +41,27 @@ env = { ENTREPOT_MACOS_PROGRAM = "{{config_root}}/target/aarch64-apple-darwin/re
 description = "Run all tests"
 run = "cargo test --workspace"
 
+[tasks."hub:install"]
+description = "Install what the hub is tested and deployed with"
+dir = "hub"
+run = "aube install --frozen-lockfile"
+
+[tasks."hub:test"]
+description = "Test the hub, which receives health reports, and check its types"
+depends = ["hub:install"]
+dir = "hub"
+run = [
+  "node --test 'test/*.test.ts'",
+  "aube exec tsc",
+  "aube exec wrangler deploy --dry-run --config wrangler.example.jsonc",
+]
+
+[tasks."hub:deploy"]
+description = "Deploy the hub with your own hub/wrangler.jsonc"
+depends = ["hub:test"]
+dir = "hub"
+run = "aube exec wrangler deploy"
+
 [tasks.lint]
 description = "Check formatting, clippy, scripts and workflows"
 run = "hk check --all"
@@ -62,6 +86,6 @@ run = "git diff --exit-code -- entrepot.usage.kdl docs/cli.md"
 
 [tasks.ci]
 description = "Everything CI runs"
-depends = ["lint", "test"]
+depends = ["lint", "test", "hub:test"]
 # Afterwards, since it writes files that the others read.
 run = [{ task = "render:check" }]

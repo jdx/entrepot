@@ -1,0 +1,45 @@
+# For /etc/systemd/system. docs/health.md says how to set it up.
+[Unit]
+Description=Check this machine's health and report it
+Wants=network-online.target
+After=network-online.target
+# Try forever, not only five times.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/entrepot health run
+Restart=always
+RestartSec=10
+# An account of its own that exists only while it runs.
+DynamicUser=yes
+LoadCredentialEncrypted=entrepot-health-key:/etc/entrepot/health-key.cred
+
+# It has to work when nothing else does.
+OOMScoreAdjust=-1000
+MemorySwapMax=0
+LimitMEMLOCK=infinity
+
+# To read in the kernel's log which programs it killed.
+AmbientCapabilities=CAP_SYSLOG
+CapabilityBoundingSet=CAP_SYSLOG
+DevicePolicy=closed
+DeviceAllow=/dev/kmsg r
+
+# It needs nothing else. Hiding directories would hide disks, too.
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

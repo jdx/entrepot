@@ -1,0 +1,5 @@
+{
+  "body": "{\"format\":1,\"machine\":\"oak\",\"version\":\"0.1.0\",\"at\":1767787200000,\"up\":1767787,\"checks\":[{\"name\":\"memory\",\"state\":\"ok\",\"text\":\"50.0 GiB of 64.0 GiB are available\",\"certain\":false},{\"name\":\"disk /\",\"state\":\"warn\",\"text\":\"88% full, 60.0 GiB free. Look at “it”\",\"certain\":false}]}",
+  "key": "BHeQuq/k6zIRG/rZ8/PMep8eUTUtjrL+dZfsGogIjH63nfnnCKkRUG6IXbAgEk8XZ4kdBESPdu2nnQMm65LN0uE=",
+  "signature": "b6uavf8O5hb1iGNIpxp2KwgpWmLE5RIpMHOuJpw6DARJQ9X1sFIIL90/MhjpnRteOmc8Ukktcb+LFOxqJkcAxQ=="
+}

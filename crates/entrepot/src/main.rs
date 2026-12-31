@@ -25,6 +25,7 @@ enum Commands {
     Run(Run),
     Hold(Hold),
     Clean(Clean),
+    Health(Health),
     /// Generate shell completions
     Completion(usage_rs::completion::Completion),
     /// Generate a usage spec for the CLI
@@ -157,6 +158,51 @@ struct Clean {
     worker: Option<String>,
 }
 
+/// Check this machine and report when something is wrong
+///
+/// Needs a receiver on your own Cloudflare account, which sends the mails. See
+/// `docs/health.md` in entrepot's repository.
+#[derive(Debug, Args)]
+#[usage(verbatim_doc_comment)]
+struct Health {
+    #[usage(subcommand)]
+    command: HealthCommands,
+}
+
+#[derive(Debug, Subcommands)]
+enum HealthCommands {
+    Check(HealthCheck),
+    Run(HealthRun),
+    NewKey(HealthNewKey),
+}
+
+/// Check once and print the outcome, without reporting it
+///
+/// Exits with 1 unless everything is fine.
+#[derive(Debug, Args)]
+#[usage(verbatim_doc_comment)]
+struct HealthCheck {
+    /// What to check
+    #[usage(long, value_name = "FILE", default = "/etc/entrepot/health.toml")]
+    config: PathBuf,
+}
+
+/// Check and report every minute until stopped, as a service
+#[derive(Debug, Args)]
+struct HealthRun {
+    /// What to check, and where to report
+    #[usage(long, value_name = "FILE", default = "/etc/entrepot/health.toml")]
+    config: PathBuf,
+}
+
+/// Make a key for this machine's reports
+///
+/// Prints the secret half, to be stored, and on stderr the public half, for the
+/// receiver's settings.
+#[derive(Debug, Args)]
+#[usage(verbatim_doc_comment)]
+struct HealthNewKey {}
+
 #[derive(Debug, Args)]
 struct Usage {}
 
@@ -270,6 +316,17 @@ fn dispatch(command: Commands) -> Result<i32> {
             entrepot_client::clean(&config::worker(clean.worker.as_deref())?)?;
             Ok(0)
         }
+        Commands::Health(health) => match health.command {
+            HealthCommands::Check(check) => Ok(i32::from(!entrepot_health::check(&check.config)?)),
+            HealthCommands::Run(run) => {
+                entrepot_health::run(&run.config)?;
+                Ok(0)
+            }
+            HealthCommands::NewKey(_) => {
+                entrepot_health::new_key(&mut io::stdout(), &mut io::stderr())?;
+                Ok(0)
+            }
+        },
         Commands::Completion(completion) => {
             completion.run_split("entrepot", &mut io::stdout(), &mut io::stderr())?;
             Ok(0)

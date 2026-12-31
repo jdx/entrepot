@@ -1,0 +1,153 @@
+//! What to check, from `/etc/entrepot/health.toml`.
+
+use entrepot_core::size::Size;
+use jdx_err::{Context as _, Result, ensure};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Where reports go, without the path.
+    pub send_to: String,
+    /// This machine's name there.
+    pub machine: String,
+    /// The file with the key. systemd gives the service one otherwise.
+    pub key: Option<PathBuf>,
+    pub memory: Option<Memory>,
+    /// By the path where the disk is mounted.
+    #[serde(default)]
+    pub disk: BTreeMap<PathBuf, Disk>,
+    /// Services that have to run, by a name of one's own.
+    #[serde(default)]
+    pub service: BTreeMap<String, Service>,
+    pub failed_services: Option<FailedServices>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Memory {
+    pub warn_below: Option<Size>,
+}
+
+/// In percent, as `df` counts.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Disk {
+    #[serde(default = "warn_at")]
+    pub warn_at: u8,
+    #[serde(default = "fail_at")]
+    pub fail_at: u8,
+    /// Added to the warning, such as a command that shows what fills the disk.
+    pub hint: Option<String>,
+}
+
+fn warn_at() -> u8 {
+    85
+}
+
+fn fail_at() -> u8 {
+    92
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub unit: String,
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailedServices {
+    #[serde(default)]
+    pub ignore: Vec<String>,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("can't read {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("in {}", path.display()))
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let config: Self = toml::from_str(text)?;
+        let to = &config.send_to;
+        let here = ["http://127.0.0.1:", "http://localhost:"];
+        ensure!(
+            to.starts_with("https://") || here.iter().any(|here| to.starts_with(here)),
+            "`send_to` has to begin with `https://`"
+        );
+        ensure!(
+            !config.machine.is_empty()
+                && config.machine.len() <= 40
+                && config
+                    .machine
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "`machine` can only have small letters, digits and `-`"
+        );
+        for (path, disk) in &config.disk {
+            ensure!(
+                disk.warn_at <= disk.fail_at && disk.fail_at <= 100,
+                "the limits of the disk {} are the wrong way round or over 100",
+                path.display()
+            );
+        }
+        ensure!(
+            config.memory.is_some()
+                || !config.disk.is_empty()
+                || !config.service.is_empty()
+                || config.failed_services.is_some(),
+            "there is nothing to check"
+        );
+        Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START: &str = "send_to = \"https://report.example.com\"\nmachine = \"oak\"\n";
+
+    fn error(text: &str) -> String {
+        format!("{:#}", Config::parse(text).unwrap_err())
+    }
+
+    #[test]
+    fn reads_all_kinds() {
+        let config = Config::parse(&format!(
+            "{START}
+            [memory]
+            warn_below = \"8GiB\"
+            [disk.\"/\"]
+            warn_at = 80
+            hint = \"look\"
+            [service.mine]
+            unit = \"user@1000.service\"
+            [failed_services]
+            ignore = [\"a.service\"]"
+        ))
+        .unwrap();
+        assert_eq!(config.memory.unwrap().warn_below, Some(Size(8 << 30)));
+        let disk = &config.disk[Path::new("/")];
+        assert_eq!((disk.warn_at, disk.fail_at), (80, 92));
+        assert_eq!(config.service["mine"].unit, "user@1000.service");
+        assert_eq!(config.failed_services.unwrap().ignore, ["a.service"]);
+    }
+
+    #[test]
+    fn mistakes_are_errors() {
+        assert!(error(START).contains("nothing to check"));
+        assert!(error(&format!("{START}[memry]")).contains("memry"));
+        let http = START.replace("https", "http");
+        assert!(error(&format!("{http}[memory]")).contains("https://"));
+        let name = START.replace("oak", "Oak tree");
+        assert!(error(&format!("{name}[memory]")).contains("small letters"));
+        let limits = "[disk.\"/\"]\nwarn_at = 95";
+        assert!(error(&format!("{START}{limits}")).contains("wrong way round"));
+    }
+}

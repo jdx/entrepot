@@ -1,0 +1,28 @@
+[package]
+name = "entrepot-health"
+description = "Checks the health of a machine and reports it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ring.workspace = true
+base64.workspace = true
+entrepot-core.workspace = true
+entrepot-worker.workspace = true
+jdx-err.workspace = true
+libc.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

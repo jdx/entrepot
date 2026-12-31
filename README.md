@@ -78,6 +78,10 @@ max_size = "20GiB"
 clean = ["mise", "prune", "--yes"]
 ```
 
+## Health checks
+
+`entrepot health` is a separate service that checks a Linux machine once a minute. It mails you when memory runs out, a disk fills up, services stop, or the machine goes silent. The mails come from your own Cloudflare account. See [Health checks](docs/health.md).
+
 ## License
 
 [MIT](LICENSE)

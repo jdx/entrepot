@@ -13,7 +13,9 @@ use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Space {
+    /// What an account without special rights can still use.
     pub free: u64,
+    pub used: u64,
     pub total: u64,
     /// Files that can still be created, as a share from 0 to 1.
     pub files: f64,
@@ -30,13 +32,15 @@ impl Space {
         }
         // The types of these fields differ between systems.
         #[allow(clippy::unnecessary_cast)]
-        let (free, total, unit) = (
+        let (free, unused, total, unit) = (
             stat.f_bavail as u64,
+            stat.f_bfree as u64,
             stat.f_blocks as u64,
             stat.f_frsize as u64,
         );
         Ok(Self {
             free: free * unit,
+            used: total.saturating_sub(unused) * unit,
             total: total * unit,
             files: if stat.f_files == 0 {
                 1.0
@@ -44,6 +48,15 @@ impl Space {
                 stat.f_favail as f64 / stat.f_files as f64
             },
         })
+    }
+
+    /// How full it is, as `df` counts: without what only root can use.
+    pub fn percent(&self) -> u8 {
+        let all = self.used + self.free;
+        if all == 0 {
+            return 100;
+        }
+        (self.used as f64 / all as f64 * 100.0).ceil() as u8
     }
 
     pub fn below(&self, bytes: u64) -> bool {

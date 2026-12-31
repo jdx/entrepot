@@ -1,0 +1,249 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { compose } from "../src/mail.ts";
+import type { Check, State } from "../src/report.ts";
+import { type Hub, look, receive } from "../src/rules.ts";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const ZONE = "America/New_York";
+/** A Wednesday at noon in New York, so no reminder is near. */
+const NOON = Date.UTC(2026, 0, 7, 17);
+
+function check(name: string, state: State, text = "text", certain = false): Check {
+  return { name, state, text, certain };
+}
+
+/** Machines that report each minute, and a hub that looks right after. */
+class World {
+  hub: Hub = { machines: {} };
+  now = NOON;
+  up = 1_000_000;
+  names = ["oak"];
+  works = true;
+  subjects: string[] = [];
+  texts: string[] = [];
+
+  /** Returns the subjects of the mails that went out. */
+  minutes(count: number, ...checks: Check[]): string[] {
+    return this.#pass(count, () => {
+      this.up += 60;
+      for (const name of this.names) {
+        const report = { at: this.now, up: this.up, version: "1", checks };
+        assert.equal(receive(this.hub, name, report, this.now), undefined);
+      }
+    });
+  }
+
+  silence(count: number): string[] {
+    return this.#pass(count, () => {});
+  }
+
+  #pass(count: number, each: () => void): string[] {
+    const before = this.subjects.length;
+    for (let i = 0; i < count; i++) {
+      this.now += MINUTE;
+      each();
+      // As it is after being stored.
+      this.hub = structuredClone(this.hub);
+      const found = look(this.hub, this.names, this.now, ZONE);
+      if (!found) continue;
+      const mail = compose(found.news, ZONE);
+      if (!this.works) continue;
+      found.sent();
+      this.subjects.push(mail.subject.replace("[entrepot] ", ""));
+      this.texts.push(mail.text);
+    }
+    return this.subjects.slice(before);
+  }
+
+  get text(): string {
+    return this.texts.at(-1) ?? "";
+  }
+}
+
+const fine = check("disk /", "ok");
+const warn = check("disk /", "warn", "88% full");
+const fail = check("disk /", "fail", "95% full");
+
+function running(...checks: Check[]): World {
+  const world = new World();
+  assert.deepEqual(world.minutes(1, ...checks), ["oak reports now"]);
+  assert.deepEqual(world.minutes(10, ...checks), []);
+  return world;
+}
+
+test("one failing report is not enough, two are", () => {
+  const world = running(fine);
+  assert.deepEqual(world.minutes(1, fail), []);
+  assert.deepEqual(world.minutes(1, fine), []);
+  assert.deepEqual(world.minutes(1, fail), []);
+  assert.deepEqual(world.minutes(1, fail), ["oak: disk / is failing"]);
+  assert.match(world.text, /^Needs you\n- oak, disk \/: 95% full\. Since Wed/);
+  assert.deepEqual(world.minutes(60, fail), []);
+});
+
+test("what is certain is mailed at once, also while the machine starts", () => {
+  const world = running(fine);
+  world.up = 0;
+  const killed = check("memory", "fail", "no memory was left", true);
+  assert.deepEqual(world.minutes(1, fine, killed), ["oak: memory is failing"]);
+});
+
+test("a warning that becomes a failure is mailed again, and only then", () => {
+  const world = running(fine);
+  assert.deepEqual(world.minutes(2, warn), ["oak: disk / needs a look"]);
+  assert.deepEqual(world.minutes(2, fail), ["oak: disk / is failing"]);
+  assert.deepEqual(world.minutes(5, warn), []);
+  assert.deepEqual(world.minutes(5, fail), []);
+});
+
+test("it is over after five minutes", () => {
+  const world = running(fine);
+  world.minutes(2, fail);
+  assert.deepEqual(world.minutes(5, fine), []);
+  assert.deepEqual(world.minutes(1, fine), ["oak: disk / is fine again"]);
+  assert.deepEqual(world.minutes(90, fine), []);
+});
+
+test("what comes back within an hour is no news unless it stays or is worse", () => {
+  const world = running(fine);
+  world.minutes(2, warn);
+  world.minutes(6, fine);
+  assert.deepEqual(world.minutes(10, warn), []);
+  assert.deepEqual(world.minutes(10, fine), []);
+  assert.deepEqual(world.minutes(2, fail), ["oak: disk / is failing"]);
+  world.minutes(10, fine);
+  assert.deepEqual(world.minutes(40, fail), []);
+  assert.deepEqual(world.minutes(30, fail), ["oak: disk / is failing"]);
+});
+
+test("what comes back later is news", () => {
+  const world = running(fine);
+  world.minutes(2, warn);
+  world.minutes(75, fine);
+  assert.deepEqual(world.minutes(2, warn), ["oak: disk / needs a look"]);
+});
+
+test("services get five minutes to start", () => {
+  const world = running(fine);
+  world.up = 0;
+  assert.deepEqual(world.minutes(4, fail), []);
+  assert.deepEqual(world.minutes(2, fail), ["oak: disk / is failing"]);
+});
+
+test("a problem isn't over because the machine restarted", () => {
+  const world = running(fine);
+  world.minutes(2, fail);
+  world.up = 0;
+  assert.deepEqual(world.minutes(20, fail), []);
+});
+
+test("a machine is silent after five minutes, and back after five more", () => {
+  const world = running(fine);
+  assert.deepEqual(world.silence(4), []);
+  assert.deepEqual(world.silence(1), ["oak is silent"]);
+  assert.match(world.text, /oak is silent: it doesn't report\. Last report: Wed 12:11/);
+  assert.deepEqual(world.silence(60), []);
+  assert.deepEqual(world.minutes(5, fine), []);
+  assert.deepEqual(world.minutes(1, fine), ["oak reports again"]);
+});
+
+test("everything new is in one mail", () => {
+  const world = new World();
+  world.names = ["oak", "elm"];
+  world.minutes(2, fine);
+  assert.deepEqual(world.silence(6), ["oak is silent, and 1 more"]);
+  assert.match(world.text, /elm is silent/);
+});
+
+test("a wrong clock explains the silence", () => {
+  const world = running(fine);
+  for (let i = 0; i < 5; i++) {
+    const report = { at: world.now + 20 * MINUTE, up: 1, version: "1", checks: [fine] };
+    assert.match(receive(world.hub, "oak", report, world.now) ?? "", /20 minutes ahead/);
+    world.silence(1);
+  }
+  assert.match(world.text, /it reports, but its clock is 20 minutes ahead/);
+});
+
+test("an old report can't be sent again, nor too many", () => {
+  const world = running(fine);
+  const report = { at: world.now, up: 1, version: "1", checks: [fine] };
+  assert.match(receive(world.hub, "oak", report, world.now + MINUTE) ?? "", /newer report/);
+  const next = { ...report, at: world.now + 1 };
+  assert.match(receive(world.hub, "oak", next, world.now + 1000) ?? "", /seconds ago/);
+});
+
+test("a check that vanishes while failing isn't called fixed", () => {
+  const world = running(fine);
+  world.minutes(2, fail);
+  assert.deepEqual(world.minutes(1, check("memory", "ok")), ["oak: disk / is no longer checked"]);
+  assert.match(world.text, /may still be wrong/);
+});
+
+test("the hub doesn't call everything silent after it was down itself", () => {
+  const world = running(fine);
+  world.now += 3 * HOUR;
+  assert.deepEqual(world.silence(1), []);
+  assert.deepEqual(world.minutes(5, fine), []);
+  world.now += 3 * HOUR;
+  assert.deepEqual(world.silence(5), []);
+  assert.deepEqual(world.silence(1), ["oak is silent"]);
+});
+
+test("a failure is repeated each morning, a warning on Mondays", () => {
+  const world = running(fine);
+  world.minutes(2, fail, check("memory", "warn"));
+  // Thursday, 8:59 in New York.
+  const morning = Date.UTC(2026, 0, 8, 13, 59);
+  const at = (days: number, ...checks: Check[]) => {
+    world.now = morning + days * 24 * HOUR - 2 * MINUTE;
+    assert.deepEqual(world.minutes(2, ...checks), []);
+    return world.minutes(30, ...checks);
+  };
+  const memory = check("memory", "warn");
+  assert.deepEqual(at(0, fail, memory), ["still open: oak: disk / is failing"]);
+  assert.doesNotMatch(world.text, /memory/);
+  assert.deepEqual(at(4, fail, memory), [
+    "still open: oak: disk / is failing, and 1 more",
+  ]);
+});
+
+test("a mail that doesn't go out is tried again, also when it is over by then", () => {
+  const world = running(fine);
+  world.works = false;
+  world.minutes(3, fail);
+  world.minutes(200, fine);
+  world.works = true;
+  assert.deepEqual(world.minutes(1, fine), ["oak: disk / is fine again"]);
+  assert.match(world.text, /Wrong: Wed/);
+  assert.deepEqual(world.minutes(90, fine), []);
+});
+
+test("one machine leads to ten mails a day, and the rest comes the next", () => {
+  const world = running(fine);
+  const bad = Array.from({ length: 12 }, (_, i) => check(`check ${i}`, "fail"));
+  let count = 0;
+  for (let i = 1; i <= bad.length; i++) count += world.minutes(2, ...bad.slice(0, i)).length;
+  assert.equal(count, 10);
+  assert.match(world.text, /last mail about oak today/);
+  world.now = NOON + 13 * HOUR;
+  assert.deepEqual(world.minutes(1, ...bad), ["oak: check 10 is failing, and 1 more"]);
+});
+
+test("a machine that is taken over can't fill the storage", () => {
+  const world = running(fine);
+  for (let i = 0; i < 20; i++) {
+    const checks = Array.from({ length: 100 }, (_, n) => check(`${i}.${n}`, "fail", "x", true));
+    world.minutes(1, ...checks);
+  }
+  assert.ok(Object.keys(world.hub.machines.oak?.problems ?? {}).length <= 201);
+});
+
+test("a machine that is taken out of the settings is forgotten", () => {
+  const world = running(fine);
+  world.names = [];
+  assert.deepEqual(world.silence(10), []);
+  assert.deepEqual(world.hub.machines, {});
+});
