@@ -169,11 +169,138 @@ fn clean_and_fresh_start_over() {
     assert_eq!(world.sh("ls *.ignored").stdout, "x.ignored\n");
     assert_eq!(world.run_with(&["--fresh"], &["ls"]).stdout, "file\n");
     world.sh("echo x >x.ignored");
+    // Until then, the run keeps what the project's copies share.
+    crate::world::eventually("it settles", || crate::world::servers(&world).is_empty());
     let out = world.entrepot(&["clean"]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.starts_with("deleted 1 copy of repo on oak"), "{text}");
+    let repo = world.repo().canonicalize().unwrap();
+    let expected = format!("deleted the copy of {} on oak (", repo.display());
+    assert!(text.starts_with(&expected), "{text}");
+    assert_eq!(text.lines().count(), 1, "{text}");
     assert_eq!(world.copies(), 0);
+    // Nor anything that the copies shared.
+    let projects = std::fs::read_dir(world.root().join("projects")).unwrap();
+    assert_eq!(projects.count(), 0);
     assert_eq!(world.sh("ls").stdout, "file\n");
+}
+
+/// What `entrepot clean` says in this worktree.
+fn clean_in(world: &World, dir: &std::path::Path, flags: &[&str]) -> String {
+    let args = [&["clean"], flags].concat();
+    let out = world.entrepot(&args).current_dir(dir).output().unwrap();
+    let result = crate::world::Result::from(out);
+    assert_eq!(result.code, 0, "{}", result.stderr);
+    result.stdout
+}
+
+/// Make a copy for a worktree, with a file that tells which one it is.
+fn build_in(world: &World, dir: &std::path::Path, name: &str) {
+    let script = format!("echo x >{name}.ignored");
+    let status = world.command_in(dir, &script).status().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn clean_keeps_the_copies_of_other_worktrees() {
+    let world = World::new();
+    let (one, two) = (worktree(&world, 1), worktree(&world, 2));
+    build_in(&world, &world.repo(), "main");
+    build_in(&world, &one, "one");
+    build_in(&world, &two, "two");
+    let there = |name: &str| world.in_copies(&format!("{name}.ignored")).len();
+
+    // From a subdirectory, too.
+    std::fs::create_dir(one.join("sub")).unwrap();
+    let text = clean_in(&world, &one.join("sub"), &[]);
+    let expected = format!(
+        "deleted the copy of {} on oak (",
+        one.canonicalize().unwrap().display()
+    );
+    assert!(text.starts_with(&expected), "{text}");
+    let rest = "\n2 copies of other worktrees remain; `--all` deletes them too\n";
+    assert!(text.ends_with(rest), "{text}");
+    assert_eq!((there("main"), there("one"), there("two")), (1, 0, 1));
+
+    // There is none any more, and that is no reason to take another.
+    let text = clean_in(&world, &one, &[]);
+    assert!(text.starts_with("there is no copy of "), "{text}");
+    assert!(text.ends_with(rest), "{text}");
+    assert_eq!(world.copies(), 2);
+
+    clean_in(&world, &two, &[]);
+    let text = clean_in(&world, &one, &[]);
+    let rest = "\n1 copy of other worktrees remains; `--all` deletes it too\n";
+    assert!(text.ends_with(rest), "{text}");
+    // What the copies share is still there for the one that is left.
+    let result = world.sh("ls *.ignored; git log --format=%s");
+    assert_eq!(result.stdout, "main.ignored\ncommit\n", "{}", result.stderr);
+}
+
+#[test]
+fn clean_all_deletes_the_copies_of_every_worktree() {
+    let world = World::new();
+    let one = worktree(&world, 1);
+    build_in(&world, &world.repo(), "main");
+    build_in(&world, &one, "one");
+    let text = clean_in(&world, &one, &["--all"]);
+    assert!(
+        text.starts_with("deleted 2 copies of repo on oak ("),
+        "{text}"
+    );
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert_eq!(world.copies(), 0);
+}
+
+#[test]
+fn clean_without_a_copy_says_so() {
+    let world = World::new();
+    let repo = world.repo().canonicalize().unwrap();
+    let none = format!("there is no copy of {} on oak\n", repo.display());
+    assert_eq!(clean_in(&world, &world.repo(), &[]), none);
+    let text = clean_in(&world, &world.repo(), &["--all"]);
+    assert!(
+        text.starts_with("deleted 0 copies of repo on oak ("),
+        "{text}"
+    );
+}
+
+#[test]
+fn clean_keeps_a_copy_that_a_command_uses() {
+    let world = World::new();
+    let one = worktree(&world, 1);
+    build_in(&world, &one, "one");
+    let script = format!(
+        "echo x >x.ignored; echo ready; {}; cat x.ignored file",
+        world.gate()
+    );
+    let child = world.start_ready(&script);
+
+    let text = clean_in(&world, &world.repo(), &[]);
+    let repo = world.repo().canonicalize().unwrap();
+    let expected = format!(
+        "kept the copy of {} on oak, because it is in use\n\
+         1 copy of other worktrees remains; `--all` deletes it too\n",
+        repo.display()
+    );
+    assert_eq!(text, expected);
+    assert_eq!(world.copies(), 2);
+
+    let text = clean_in(&world, &one, &["--all"]);
+    assert!(
+        text.starts_with("deleted 1 copy of repo on oak ("),
+        "{text}"
+    );
+    assert!(text.ends_with("\nkept 1 copy in use\n"), "{text}");
+    assert_eq!(world.copies(), 1);
+
+    world.open_gate();
+    let result = crate::world::finish(child);
+    assert_eq!(
+        (result.code, &*result.stdout),
+        (0, "x\none\n"),
+        "{}",
+        result.stderr
+    );
 }
 
 #[test]

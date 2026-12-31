@@ -48,6 +48,17 @@ account. Don't use it for code from strangers, such as a reproduction from an is
   there. They aren't sent.
 - If old build output is the suspect, `--fresh` starts from an empty copy. It is slow.
 
+## Tidying up
+
+You don't have to: the worker deletes copies that are unused or take too much space.
+`entrepot clean` deletes this worktree's copy, for example when you are done with the
+worktree. **Don't add `--all` unless the user asks for it.** It deletes the copies of all
+the project's worktrees, also those that others work in, and their next build starts from
+nothing.
+
+Both keep a copy that is in use and still end with 0, so read what they say before you
+report that a copy is gone.
+
 ## Waiting
 
 Runs in one worktree take turns, and each worker runs only a few commands at once.

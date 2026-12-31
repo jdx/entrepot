@@ -146,13 +146,24 @@ struct Hold {
     not_started: Option<u8>,
 }
 
-/// Delete this project's copies on the worker
+/// Delete this worktree's copy on the worker
+///
+/// This worktree's build output goes with it. Copies of the project's other
+/// worktrees stay, unless `--all` is given, and the next run here may take over
+/// one that is idle. For a run with an empty copy, use `entrepot run --fresh`.
+///
+/// A copy that is in use is never deleted. The output says when one was kept.
 ///
 /// Copies are deleted by themselves when they haven't been used for a while or
 /// take too much space, so this is rarely needed.
 #[derive(Debug, Args)]
 #[usage(verbatim_doc_comment)]
 struct Clean {
+    /// Delete the copies of all the project's worktrees. Others may still need
+    /// theirs: their next build starts from nothing
+    #[usage(long)]
+    all: bool,
+
     /// Worker to clean, as named in the configuration or for `ssh`
     #[usage(short, long, env = "ENTREPOT_WORKER")]
     worker: Option<String>,
@@ -313,7 +324,7 @@ fn dispatch(command: Commands) -> Result<i32> {
             )
         }
         Commands::Clean(clean) => {
-            entrepot_client::clean(&config::worker(clean.worker.as_deref())?)?;
+            entrepot_client::clean(&config::worker(clean.worker.as_deref())?, clean.all)?;
             Ok(0)
         }
         Commands::Health(health) => match health.command {

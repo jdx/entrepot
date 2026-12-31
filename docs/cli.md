@@ -85,14 +85,21 @@ Examples:
 
 ## `entrepot clean`
 
-- **Usage:** `entrepot clean [-w --worker <WORKER>]`
+- **Usage:** `entrepot clean [--all] [-w --worker <WORKER>]`
 
-Delete this project's copies on the worker
+Delete this worktree's copy on the worker
+
+This worktree's build output goes with it. Copies of the project's other
+worktrees stay, unless `--all` is given, and the next run here may take over
+one that is idle. For a run with an empty copy, use `entrepot run --fresh`.
+
+A copy that is in use is never deleted. The output says when one was kept.
 
 Copies are deleted by themselves when they haven't been used for a while or
 take too much space, so this is rarely needed.
 
 ### Flags
+- **`--all`** — Delete the copies of all the project's worktrees. Others may still need theirs: their next build starts from nothing
 - **`-w --worker <WORKER>`** — Worker to clean, as named in the configuration or for `ssh`
 
   **Environment Variable:** `ENTREPOT_WORKER`
