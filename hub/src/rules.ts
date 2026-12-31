@@ -377,13 +377,10 @@ export function look(
     });
     if (silent.length < machines.length) {
       const back = news.over.filter(({ machine, check }) => check === SILENCE && machines.includes(machine));
-      const still = silent.filter((name) => {
-        const machine = hub.machines.get(name);
-        // After the hub was down, nobody knows yet.
-        if (!machine || age(machine) < SILENT) return false;
-        // Others elsewhere have nothing to do with it, unless a mail named them all.
-        return place || machine.problems.get(SILENCE)?.everywhere;
-      });
+      // Others elsewhere have nothing to do with it, unless a mail named them all.
+      const still = silent.filter(
+        (name) => place || hub.machines.get(name)?.problems.get(SILENCE)?.everywhere,
+      );
       if (back.some(({ problem }) => place || problem.everywhere)) news.still.push(...still);
       continue;
     }
@@ -456,8 +453,13 @@ function undecided(
     // None of them has reported lately, so they are probably silent soon.
     const going = others.length > 0 && others.every(({ machine }) => age(machine) >= MISSED);
     const returning = states.some(({ silence }) => isOpen(silence) && silence?.fine !== undefined);
+    // The hub was down itself, so it doesn't know yet whether these are back as well.
+    const unknown = states.some(
+      ({ machine, silence }) => isOpen(silence) && silence?.fine === undefined && age(machine) < SILENT,
+    );
     for (const { name, silence } of states) {
       if (!silence) continue;
+      if (silence.ended !== undefined && unknown) waiting.add(name);
       if (isOpen(silence) && going) waiting.add(name);
       // Not for one that comes and goes.
       if (silence.ended !== undefined && returning && now - silence.ended < 2 * FINE) waiting.add(name);

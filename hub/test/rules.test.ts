@@ -494,16 +494,30 @@ test("a machine that comes and goes doesn't hide those that are still silent", (
   assert.match(world.text, /Still silent\n- oak\n- elm\n- ash/);
 });
 
-test("nothing is called still silent right after the hub was down itself", () => {
+/** All were silent, two are back, and the hub is down before it can say so. */
+function backWhileDown(): World {
   const world = home();
   world.silence(10);
-  // The mail that these two are back doesn't go out before the hub is down.
   world.works = false;
   world.only(["oak", "elm"], 10, fine);
   world.works = true;
   world.now += 10 * MINUTE;
-  assert.deepEqual(world.only(["oak", "elm"], 1, fine), ["oak, elm report again"]);
-  assert.doesNotMatch(world.text, /Still silent/);
+  assert.deepEqual(world.only(["oak", "elm"], 3, fine), []);
+  return world;
+}
+
+test("after the hub was down, the mail waits until it knows who is still silent", () => {
+  const world = backWhileDown();
+  assert.deepEqual(world.only(["oak", "elm"], 4, fine), ["oak, elm report again"]);
+  assert.match(world.text, /Still silent\n- ash\n- fir/);
+});
+
+test("after the hub was down, those that come back meanwhile aren't called silent", () => {
+  const world = backWhileDown();
+  const subjects = world.only(world.names, 20, fine);
+  assert.equal(subjects[0], "oak, elm report again");
+  assert.doesNotMatch(world.texts.slice(-subjects.length).join(), /Still silent/);
+  assert.match(world.texts.slice(-subjects.length).join(), /ash reports again[^]*fir reports again/);
 });
 
 test("a machine elsewhere that was silent anyway isn't named", () => {
