@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.0] - 2026-12-31
+
+### Added
+
+- *(health)* check a machine every minute and mail when something is wrong ([#29](https://github.com/jdx/entrepot/pull/29))
+
+### Fixed
+
+- *(ci)* let only the job that needs octroi's token get it ([#26](https://github.com/jdx/entrepot/pull/26))
+
+### Other
+
+- wait for entrepot to be ready in two tests that fail on a slow Mac ([#23](https://github.com/jdx/entrepot/pull/23))
+- *(agents)* make .claude/skills a link to .agents/skills ([#27](https://github.com/jdx/entrepot/pull/27))
+- move octroi to a commit that tries again when revoking fails ([#28](https://github.com/jdx/entrepot/pull/28))
+
 ## [0.1.0] - 2026-12-30
 
 ### Added
