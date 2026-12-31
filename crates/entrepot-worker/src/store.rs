@@ -599,15 +599,20 @@ impl Copy {
     }
 
     pub fn delete_if_idle(&self) -> Result<bool> {
-        let Some(_lock) = self.try_lock()? else {
+        let Some(lock) = self.try_lock()? else {
             return Ok(false);
         };
+        self.delete(&lock)?;
+        Ok(true)
+    }
+
+    /// `_lock` is the copy's own: nothing uses it.
+    pub fn delete(&self, _lock: &Lock) -> Result<()> {
         // Other tools may have made a note of it.
         let _ = fs::write(self.store.deleted_marker(), "");
         self.store
             .discard(&self.dir)
-            .wrap_err_with(|| format!("could not delete {}", self.dir.display()))?;
-        Ok(true)
+            .wrap_err_with(|| format!("could not delete {}", self.dir.display()))
     }
 }
 

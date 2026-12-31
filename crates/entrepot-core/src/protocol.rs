@@ -94,8 +94,12 @@ pub struct RunRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     Run(Box<RunRequest>),
-    /// Delete the project's copies.
-    Clean(Project),
+    /// Delete copies of the project that no run uses.
+    Clean {
+        project: Project,
+        /// Only this worktree's, or those of all worktrees.
+        worktree: Option<String>,
+    },
     /// Say how many runs are going on or waiting.
     Queue,
     /// Keep a slot until the connection closes.
@@ -150,14 +154,23 @@ pub enum FromWorker {
     Failed(String),
     /// Like `Failed`, after `Started`, but the command certainly didn't start.
     NotStarted(String),
-    Cleaned {
-        copies: u32,
-        bytes: u64,
-    },
+    Cleaned(Cleaned),
     Queue(u32),
     /// The slot is taken, and nothing else runs in it.
     Granted,
     Ping,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cleaned {
+    /// How many copies were deleted.
+    pub copies: u32,
+    /// What that freed.
+    pub bytes: u64,
+    /// Copies that should have been deleted, but are in use.
+    pub in_use: u32,
+    /// Copies that belong to other worktrees than the one that was asked for.
+    pub others: u32,
 }
 
 /// How the run began, for `--verbose`.

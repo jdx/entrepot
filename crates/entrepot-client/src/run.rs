@@ -4,8 +4,8 @@ use crate::config::Worker;
 use crate::ssh::{self, Connection, Errors, OnStall};
 use crate::{FAILED, environment, identity};
 use entrepot_core::protocol::{
-    CHUNK, Command, Frame, FromWorker, HEARTBEAT, Listener, Request, RunRequest, Sender, Silence,
-    Stream, ToWorker, receive,
+    CHUNK, Cleaned, Command, Frame, FromWorker, HEARTBEAT, Listener, Request, RunRequest, Sender,
+    Silence, Stream, ToWorker, receive,
 };
 use entrepot_core::size::Size;
 use entrepot_core::{Hash, Kind, RelPath};
@@ -233,7 +233,7 @@ fn attempt_run(
     let code = match session.converse(Some(&snapshot))? {
         Answer::Exit(code) => code,
         Answer::Changed(path) => return Ok(Attempt::Changed(path)),
-        Answer::Cleaned { .. } | Answer::Queue(_) | Answer::Granted => {
+        Answer::Cleaned(_) | Answer::Queue(_) | Answer::Granted => {
             bail!("the worker answered another question")
         }
     };
@@ -256,25 +256,71 @@ fn attempt_run(
     Ok(Attempt::Done(code))
 }
 
-/// Delete this project's copies on the worker.
-pub fn clean(worker: &Worker) -> Result<()> {
+/// Delete this worktree's copy on the worker, or those of all the project's
+/// worktrees.
+pub fn clean(worker: &Worker, all: bool) -> Result<()> {
     let repo = Repo::find(&std::env::current_dir()?)?;
     let project = identity::project(&repo);
     let options = RunOptions::default();
     let session = Session::open(worker, &options, OnStall::Exit, OnStall::Exit)?;
-    session.send(&ToWorker::Request(Request::Clean(project.clone())))?;
-    let Answer::Cleaned { copies, bytes } = session.converse(None)? else {
+    session.send(&ToWorker::Request(Request::Clean {
+        project: project.clone(),
+        worktree: (!all).then(|| identity::worktree(&repo.git_dir)),
+    }))?;
+    let Answer::Cleaned(cleaned) = session.converse(None)? else {
         bail!("the worker answered another question");
     };
-    let done = format!(
-        "deleted {copies} {} of {} on {} ({})\n",
-        if copies == 1 { "copy" } else { "copies" },
-        project.name,
-        worker.name,
-        Size(bytes)
-    );
-    write(Stream::Stdout, done.as_bytes())?;
+    let text = if all {
+        cleaned_all(&cleaned, &project.name, &worker.name)
+    } else {
+        cleaned_one(&cleaned, &repo.root, &worker.name)
+    };
+    write(Stream::Stdout, text.as_bytes())?;
     Ok(())
+}
+
+fn count_copies(n: u32) -> String {
+    format!("{n} {}", if n == 1 { "copy" } else { "copies" })
+}
+
+fn cleaned_all(cleaned: &Cleaned, project: &str, worker: &str) -> String {
+    let mut text = format!(
+        "deleted {} of {project} on {worker} ({})\n",
+        count_copies(cleaned.copies),
+        Size(cleaned.bytes)
+    );
+    if cleaned.in_use > 0 {
+        text += &format!("kept {} in use\n", count_copies(cleaned.in_use));
+    }
+    text
+}
+
+fn cleaned_one(cleaned: &Cleaned, worktree: &Path, worker: &str) -> String {
+    let worktree = worktree.display();
+    let size = Size(cleaned.bytes);
+    let mut text = if cleaned.copies > 0 {
+        format!("deleted the copy of {worktree} on {worker} ({size})\n")
+    } else if cleaned.in_use > 0 {
+        format!("kept the copy of {worktree} on {worker}, because it is in use\n")
+    } else if cleaned.bytes > 0 {
+        format!(
+            "there is no copy of {worktree} on {worker}; deleted what earlier copies of the project shared ({size})\n"
+        )
+    } else {
+        format!("there is no copy of {worktree} on {worker}\n")
+    };
+    if cleaned.others > 0 {
+        let (remain, them) = if cleaned.others == 1 {
+            ("remains", "it")
+        } else {
+            ("remain", "them")
+        };
+        text += &format!(
+            "{} of other worktrees {remain}; `--all` deletes {them} too\n",
+            count_copies(cleaned.others)
+        );
+    }
+    text
 }
 
 /// How many runs are going on or waiting on the worker.
@@ -390,7 +436,7 @@ impl LeftOut {
 enum Answer {
     Exit(i32),
     Changed(String),
-    Cleaned { copies: u32, bytes: u64 },
+    Cleaned(Cleaned),
     Queue(u32),
     Granted,
 }
@@ -725,9 +771,7 @@ impl<'a> Session<'a> {
                     }
                     FromWorker::Granted => return Ok(Answer::Granted),
                     FromWorker::Queue(length) => return Ok(Answer::Queue(length)),
-                    FromWorker::Cleaned { copies, bytes } => {
-                        return Ok(Answer::Cleaned { copies, bytes });
-                    }
+                    FromWorker::Cleaned(cleaned) => return Ok(Answer::Cleaned(cleaned)),
                 },
             }
         }

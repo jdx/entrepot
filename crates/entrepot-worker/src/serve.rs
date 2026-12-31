@@ -10,7 +10,7 @@ use crate::queue::{Ticket, Turn};
 use crate::store::{Copy, Lock, Origin, ProjectDir, Store};
 use crate::{disk, housekeeping, queue};
 use entrepot_core::protocol::{
-    Exit, FromWorker, MAGIC, Project, Request, RunRequest, Started, ToWorker,
+    Cleaned, Exit, FromWorker, MAGIC, Project, Request, RunRequest, Started, ToWorker,
 };
 use entrepot_core::size::Size;
 use entrepot_core::{Hash, Kind, Manifest};
@@ -117,7 +117,9 @@ impl<'a> Server<'a> {
         }
         match next(self.link, self.rx)? {
             Incoming::Message(ToWorker::Request(Request::Run(request))) => self.run(*request),
-            Incoming::Message(ToWorker::Request(Request::Clean(project))) => self.clean(&project),
+            Incoming::Message(ToWorker::Request(Request::Clean { project, worktree })) => {
+                self.clean(&project, worktree.as_deref())
+            }
             Incoming::Message(ToWorker::Request(Request::Queue)) => {
                 let length = queue::length(&self.store)?;
                 Ok(self.link.sender.send(&FromWorker::Queue(length))?)
@@ -158,25 +160,39 @@ impl<'a> Server<'a> {
         Ok(())
     }
 
-    fn clean(&self, project: &Project) -> Result<()> {
+    /// Delete a worktree's copy, or all of the project's. One that is in use
+    /// stays.
+    fn clean(&self, project: &Project, worktree: Option<&str>) -> Result<()> {
         let project = self.store.project(project)?;
+        let asked_for = |copy: &Copy| worktree.is_none() || copy.owner().as_deref() == worktree;
         let mut copies = 0;
         let mut bytes = 0;
         for copy in project.copies() {
-            let size = disk::usage(&copy.dir);
-            if copy.delete_if_idle()? {
+            // Only then its owner stays the same.
+            if let Some(lock) = copy.try_lock()?
+                && asked_for(&copy)
+            {
+                let size = disk::usage(&copy.dir);
+                copy.delete(&lock)?;
                 copies += 1;
                 bytes += size;
             }
         }
-        if let Some(_unused) = Lock::try_exclusive(&project.lock_path())? {
-            bytes += disk::usage(&project.dir);
-            self.store.discard(&project.dir)?;
+        let left = project.copies();
+        let in_use = left.iter().filter(|copy| asked_for(copy)).count();
+        if left.is_empty() {
+            let shared = disk::usage(&project.dir);
+            if project.delete_if_unused()? {
+                bytes += shared;
+            }
         }
         self.store.empty_trash();
-        self.link
-            .sender
-            .send(&FromWorker::Cleaned { copies, bytes })?;
+        self.link.sender.send(&FromWorker::Cleaned(Cleaned {
+            copies,
+            bytes,
+            in_use: u32::try_from(in_use)?,
+            others: u32::try_from(left.len() - in_use)?,
+        }))?;
         let _ = hang_up();
         let _ = housekeeping::run(&self.store, &self.config, &self.own_environment());
         Ok(())
