@@ -8,9 +8,12 @@ export interface Mail {
   text: string;
 }
 
+/** Only silence may have no name. */
+const label = (name: string) => (name === "" ? "" : plain(name, 80) || "(no name)");
+
 /** With names that fit in a mail. */
 function cleaned(news: News): News {
-  const clean = <T extends { check: string }>(item: T) => ({ ...item, check: plain(item.check, 80) });
+  const clean = <T extends { check: string }>(item: T) => ({ ...item, check: label(item.check) });
   return {
     ...news,
     fresh: news.fresh.map(clean),
@@ -18,7 +21,7 @@ function cleaned(news: News): News {
     reminder: news.reminder.map(clean),
     first: news.first.map(({ machine, checks }) => ({
       machine,
-      checks: checks.map((check) => ({ ...check, name: plain(check.name, 80) })),
+      checks: checks.map((check) => ({ ...check, name: label(check.name) })),
     })),
   };
 }

@@ -10,7 +10,7 @@ You need a domain on Cloudflare that [may send mail](https://developers.cloudfla
 
 In a checkout of entrepot, copy `hub/wrangler.example.jsonc` to `hub/wrangler.jsonc`, change what is marked, and run `mise run hub:deploy`. Do that again to add or remove a machine. The file contains no secrets.
 
-`https://<your address>/` answers `works` while the hub looks at the machines every minute and its last mail went out. Let something outside Cloudflare ask it now and then. Right after the first deployment it says `doesn't work` for a minute. It speaks only for the hub, so it can say `works` before any machine has reported.
+`https://<your address>/` answers `works` while the hub looks at the machines every minute and its last mail went out. Let something outside Cloudflare ask it now and then. Its first look comes a minute after the first report or the first time that something asks, and until then it says `doesn't work`. It speaks only for the hub, so it can say `works` before any machine has reported.
 
 ## Set up a machine
 

@@ -185,7 +185,7 @@ function isFine(problem: Problem, now: number): void {
 
 /** Whether the last mail about it, or one that is missing, leaves it open. */
 function untold(problem: Problem): boolean {
-  return problem.told ? !problem.toldOver : problem.due === true;
+  return problem.due === true || (problem.told !== undefined && !problem.toldOver);
 }
 
 export interface News {
@@ -270,10 +270,9 @@ export function look(
   }
 
   // As the mail says it. A problem can get worse before the mail is out.
-  const open = [...news.fresh, ...news.reminder].map((item) => ({
-    ...item,
-    level: item.problem.level,
-  }));
+  const mailed = (item: Item) => ({ ...item, level: item.problem.level });
+  const open = [...news.fresh, ...news.reminder].map(mailed);
+  const over = news.over.map(mailed);
   const sent = (hub: Hub) => {
     if (reminding) hub.reminded = day;
     for (const { machine } of news.first) {
@@ -288,10 +287,10 @@ export function look(
       delete problem.toldOver;
       delete problem.due;
     }
-    for (const { machine, check } of news.over) {
+    for (const { machine, check, level } of over) {
       const problem = hub.machines.get(machine)?.problems.get(check);
       if (!problem) continue;
-      problem.told ??= problem.level;
+      problem.told ??= level;
       problem.toldAt = now;
       problem.toldOver = true;
       delete problem.due;

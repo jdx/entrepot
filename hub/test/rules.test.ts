@@ -243,6 +243,42 @@ test("a mail that doesn't go out is tried again, also when it is over by then", 
   assert.deepEqual(world.minutes(90, fine), []);
 });
 
+test("a failure whose mail didn't go out isn't lost when it is over", () => {
+  const world = running(fine);
+  world.minutes(2, warn);
+  world.minutes(6, fine);
+  world.works = false;
+  assert.deepEqual(world.minutes(3, fail), []);
+  world.minutes(10, fine);
+  world.works = true;
+  assert.deepEqual(world.minutes(1, fine), ["oak: disk / is fine again"]);
+  assert.deepEqual(world.minutes(90, fine), []);
+});
+
+test("a late mail that something is over doesn't hide a new failure", () => {
+  const world = running(fine);
+  world.works = false;
+  world.minutes(2, warn);
+  world.minutes(5, fine);
+  world.now += MINUTE;
+  const report = { at: world.now, up: 1_000_000, version: "1", checks: [fine] };
+  assert.equal(receive(world.hub, "oak", report, world.now), undefined);
+  const over = look(world.hub, world.names, world.now, ZONE);
+  assert.equal(over?.news.over.length, 1);
+  world.minutes(2, fail);
+  // The answer comes now, when the check is failing again.
+  over?.sent(world.hub);
+  world.works = true;
+  assert.deepEqual(world.minutes(1, fail), ["oak: disk / is failing"]);
+});
+
+test("a check without a readable name isn't called silence", () => {
+  const world = running(fine);
+  const blank = check(" \n\t", "fail");
+  assert.deepEqual(world.minutes(2, fine, blank), ["oak: (no name) is failing"]);
+  assert.doesNotMatch(world.text, /silent/);
+});
+
 test("one machine leads to ten mails a day, and the rest comes the next", () => {
   const world = running(fine);
   const bad = Array.from({ length: 12 }, (_, i) => check(`check ${i}`, "fail"));
