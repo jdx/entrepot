@@ -155,6 +155,40 @@ test("a failed mail about a machine that is gone doesn't matter", async () => {
   assert.equal(await without.works(NOW + 60_000), true);
 });
 
+test("a failed mail still shows while the next one waits for other machines", async () => {
+  const machines = new Map([
+    ["oak", "home"],
+    ["elm", "home"],
+  ]);
+  let broken = false;
+  let mails = 0;
+  const hub = new Hub(new Memory(), { ...settings, machines }, async () => {
+    if (broken) throw new Error("no");
+    mails += 1;
+  });
+  let now = NOW;
+  const minutes = async (count: number, ...names: string[]) => {
+    for (let i = 0; i < count; i++) {
+      now += 60_000;
+      for (const name of names) await hub.report(name, body(now).replace("oak", name), now);
+      await hub.look(now);
+    }
+  };
+  await minutes(2, "oak", "elm");
+  await minutes(10);
+  broken = true;
+  await minutes(10, "oak");
+  assert.equal(await hub.works(now), false);
+  broken = false;
+  const before = mails;
+  // The hub was down, so it waits to see whether the other one is back as well.
+  now += 10 * 60_000;
+  await minutes(3, "oak");
+  assert.deepEqual([mails, await hub.works(now)], [before, false]);
+  await minutes(4, "oak");
+  assert.deepEqual([mails, await hub.works(now)], [before + 1, true]);
+});
+
 test("an alarm fails only if there won't be another", async () => {
   const storage = new Memory();
   const hub = new Hub(storage, settings, async () => {});

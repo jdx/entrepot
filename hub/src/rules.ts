@@ -109,7 +109,7 @@ export interface Hub {
   from?: number;
   /** The day of the last reminder. */
   reminded?: string;
-  /** The daily limit holds something back. */
+  /** Something isn't mailed yet: the daily limit was reached, or it waits for other machines. */
   held?: boolean;
 }
 
@@ -343,10 +343,13 @@ export function look(
       const item = { machine: name, check, problem };
       const wait = check === SILENCE && waiting.has(name);
       if (problem.ended !== undefined) {
-        if (untold(problem) && !wait) add(news.over, item);
+        if (!untold(problem)) continue;
+        if (wait) hub.held = true;
+        else add(news.over, item);
       } else if (isNews(problem, now)) {
         problem.due = true;
-        if (!wait) add(news.fresh, item);
+        if (wait) hub.held = true;
+        else add(news.fresh, item);
       } else if (
         reminding &&
         !enough &&
