@@ -38,7 +38,9 @@ export function compose(news: News, timeZone: string): Mail {
     "New",
     news.first.map(({ machine, checks }) => {
       const names = checks.map((check) => check.name).join(", ");
-      return `${machine} reports for the first time. It checks: ${names}`;
+      const bad = checks.filter((check) => check.state !== "ok");
+      const lines = bad.map((check) => `\n  Not fine yet: ${check.name}: ${check.text}`);
+      return `${machine} reports for the first time. It checks: ${names}${lines.join("")}`;
     }),
   );
   for (const machine of news.enough) {

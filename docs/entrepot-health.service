@@ -10,8 +10,9 @@ StartLimitIntervalSec=0
 ExecStart=/usr/local/bin/entrepot health run
 Restart=always
 RestartSec=10
-# An account of its own that exists only while it runs.
-DynamicUser=yes
+# An account of its own. DynamicUser= doesn't work: D-Bus refuses such accounts, and
+# `systemctl` needs it.
+User=entrepot-health
 LoadCredentialEncrypted=entrepot-health-key:/etc/entrepot/health-key.cred
 
 # It has to work when nothing else does.
@@ -34,6 +35,10 @@ ProtectHostname=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 LockPersonality=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+RemoveIPC=yes
+RestrictSUIDSGID=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes

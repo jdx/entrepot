@@ -7,10 +7,13 @@ use entrepot_worker::disk::Space;
 use entrepot_worker::machine;
 use jdx_err::{Context as _, Result, bail, ensure};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Read as _;
-use std::path::Path;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -61,6 +64,7 @@ impl Check {
 
 pub struct Checks {
     config: Config,
+    disks: Disks,
     kills: Result<Kills, String>,
 }
 
@@ -68,6 +72,7 @@ impl Checks {
     pub fn new(config: Config) -> Self {
         Self {
             config,
+            disks: Disks::default(),
             kills: Kills::open().map_err(|e| e.to_string()),
         }
     }
@@ -83,7 +88,11 @@ impl Checks {
         }
         for (path, limits) in &self.config.disk {
             let name = format!("disk {}", path.display());
-            let outcome = attempt(disk(path, limits));
+            let outcome = attempt(
+                self.disks
+                    .space(path)
+                    .and_then(|space| disk(&space, limits)),
+            );
             all.push(Check::new(name, outcome).hint(limits.hint.as_ref()));
         }
         for (name, service) in &self.config.service {
@@ -159,8 +168,46 @@ fn programs(count: usize) -> String {
     }
 }
 
-fn disk(path: &Path, limits: &Disk) -> Result<(State, String)> {
-    let space = Space::of(path)?;
+/// Disks that were asked for their space and haven't answered.
+#[derive(Default)]
+struct Disks(BTreeMap<PathBuf, Receiver<io::Result<Space>>>);
+
+impl Disks {
+    fn space(&mut self, path: &Path) -> Result<Space> {
+        self.ask(path, Duration::from_secs(5), Space::of)
+    }
+
+    /// Nothing can end the question to a network disk that is gone. So a thread
+    /// asks it, only one for each disk, and the other checks go on.
+    fn ask(
+        &mut self,
+        path: &Path,
+        limit: Duration,
+        ask: fn(&Path) -> io::Result<Space>,
+    ) -> Result<Space> {
+        let answer = match self.0.remove(path) {
+            Some(answer) => answer,
+            None => {
+                let (send, answer) = mpsc::channel();
+                let path = path.to_owned();
+                thread::Builder::new().spawn(move || {
+                    let _ = send.send(ask(&path));
+                })?;
+                answer
+            }
+        };
+        match answer.recv_timeout(limit) {
+            Ok(space) => Ok(space?),
+            Err(RecvTimeoutError::Timeout) => {
+                self.0.insert(path.to_owned(), answer);
+                bail!("the disk doesn't answer");
+            }
+            Err(RecvTimeoutError::Disconnected) => bail!("asking the disk failed"),
+        }
+    }
+}
+
+fn disk(space: &Space, limits: &Disk) -> Result<(State, String)> {
     ensure!(space.total > 0, "this isn't a disk");
     let percent = space.percent();
     let state = |percent: u8| {
@@ -236,8 +283,6 @@ fn failed(limits: &FailedServices) -> Result<(State, String)> {
     })
 }
 
-/// Its output is short enough to fit in the pipe, so nothing has to read it
-/// meanwhile.
 fn systemctl(args: &[&str]) -> Result<String> {
     let mut command = Command::new("systemctl");
     command.args(args).arg("--no-pager").env("LC_ALL", "C");
@@ -249,9 +294,12 @@ fn output(command: &mut Command, limit: Duration) -> Result<String> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("can't start {name}"))?;
+    // Read meanwhile, or the program would wait once the pipe is full.
+    let text = read(child.stdout.take().expect("it is piped"));
+    let errors = read(child.stderr.take().expect("it is piped"));
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -262,21 +310,29 @@ fn output(command: &mut Command, limit: Duration) -> Result<String> {
             let _ = child.wait();
             bail!("{name} took longer than {} seconds", limit.as_secs());
         }
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     };
-    ensure!(status.success(), "{name} failed ({status})");
-    let mut text = String::new();
-    child
-        .stdout
-        .take()
-        .expect("it is piped")
-        .read_to_string(&mut text)?;
-    Ok(text)
+    let join = |text: thread::JoinHandle<String>| text.join().unwrap_or_default();
+    if !status.success() {
+        let errors = join(errors);
+        let why = errors.lines().rfind(|line| !line.trim().is_empty());
+        bail!("{name} failed: {}", why.unwrap_or(&status.to_string()));
+    }
+    Ok(join(text))
+}
+
+fn read(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = pipe.read_to_end(&mut text);
+        String::from_utf8_lossy(&text).into_owned()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const GIB: u64 = 1 << 30;
 
@@ -311,7 +367,8 @@ mod tests {
     #[test]
     fn what_cannot_be_checked_is_not_fine() {
         assert_eq!(check_memory(20, Err("no".into())).state, State::Warn);
-        let (state, text) = attempt(disk(Path::new("/does/not/exist"), &limits(85, 92)));
+        let space = Disks::default().space(Path::new("/does/not/exist"));
+        let (state, text) = attempt(space.and_then(|space| disk(&space, &limits(85, 92))));
         assert_eq!(state, State::Warn);
         assert!(text.contains("can't be checked"), "{text}");
     }
@@ -326,9 +383,26 @@ mod tests {
 
     #[test]
     fn a_disk_is_compared_with_its_limits() {
-        let state = |warn, fail| disk(Path::new("/"), &limits(warn, fail)).unwrap().0;
+        let space = Disks::default().space(Path::new("/")).unwrap();
+        let state = |warn, fail| disk(&space, &limits(warn, fail)).unwrap().0;
         assert_eq!(state(0, 0), State::Fail);
         assert_eq!(state(0, 100), State::Warn);
+    }
+
+    #[test]
+    fn a_disk_that_hangs_is_asked_only_once() {
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        fn slow(_: &Path) -> io::Result<Space> {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(300));
+            Space::of(Path::new("/"))
+        }
+        let mut disks = Disks::default();
+        let mut ask = |limit| disks.ask(Path::new("/slow"), Duration::from_millis(limit), slow);
+        assert!(ask(1).unwrap_err().to_string().contains("doesn't answer"));
+        assert!(ask(1).is_err());
+        assert!(ask(20_000).is_ok());
+        assert_eq!(ASKED.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -368,7 +442,15 @@ mod tests {
         let error = output(Command::new("sleep").arg("60"), Duration::from_millis(50));
         assert!(error.is_err());
         assert!(start.elapsed() < Duration::from_secs(20));
-        assert!(output(&mut Command::new("false"), Duration::from_secs(20)).is_err());
+        let mut fails = Command::new("sh");
+        fails.args(["-c", "echo out; echo first >&2; echo why >&2; exit 3"]);
+        let error = output(&mut fails, Duration::from_secs(20)).unwrap_err();
+        assert_eq!(error.to_string(), "sh failed: why");
+        // More than fits in a pipe.
+        let mut long = Command::new("head");
+        long.args(["-c", "300000", "/dev/zero"]);
+        let long = output(&mut long, Duration::from_secs(20)).unwrap();
+        assert_eq!(long.len(), 300_000);
         let hello = output(Command::new("echo").arg("hi"), Duration::from_secs(20));
         assert_eq!(hello.unwrap(), "hi\n");
     }

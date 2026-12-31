@@ -15,7 +15,8 @@ In a checkout of entrepot, copy `hub/wrangler.example.jsonc` to `hub/wrangler.js
 ## Set up a machine
 
 1. Put the program at `/usr/local/bin/entrepot`. The service runs with a high priority to survive, so no other account should be able to change it.
-2. Make a key and store it encrypted. This prints the public half, for `MACHINES` in the hub's settings:
+2. Make an account for the service: `sudo useradd --system --no-create-home --shell /usr/sbin/nologin entrepot-health`
+3. Make a key and store it encrypted. This prints the public half, for `MACHINES` in the hub's settings:
 
    ```sh
    sudo sh -c 'mkdir -p /etc/entrepot && entrepot health new-key |
@@ -23,10 +24,10 @@ In a checkout of entrepot, copy `hub/wrangler.example.jsonc` to `hub/wrangler.js
    ```
 
    systemd uses the machine's TPM if it has one.
-3. Write `/etc/entrepot/health.toml`, and try it with `sudo entrepot health check`.
-4. Copy [entrepot-health.service](entrepot-health.service) to `/etc/systemd/system` and run `sudo systemctl enable --now entrepot-health`.
+4. Write `/etc/entrepot/health.toml`, and try it with `sudo entrepot health check`.
+5. Copy [entrepot-health.service](entrepot-health.service) to `/etc/systemd/system` and run `sudo systemctl enable --now entrepot-health`.
 
-Once the hub has the key, you get a mail that the machine reports for the first time. If you don't, `journalctl -u entrepot-health` says why the hub refuses the reports.
+Once the hub has the key, you get a mail that the machine reports for the first time, with anything that isn't fine. Look at that: the service has fewer rights than `sudo`, so a check can work in step 4 and fail in the service. If you don't, `journalctl -u entrepot-health` says why the hub refuses the reports.
 
 ## What to check
 
@@ -69,6 +70,6 @@ For 5 minutes after a machine started, only silence and killed programs count. T
 
 ## What is sent
 
-The machine's name, how long it has been up, entrepot's version, and for each check its name, its state and one line of text. The text can contain the names of services, the path where a disk is mounted, and your hints. It never contains commands, output, logs or environment variables.
+The machine's name, how long it has been up, entrepot's version, and for each check its name, its state and one line of text. The text can contain the names of services, the path where a disk is mounted, and your hints. If a check can't be carried out, it says why, in the words of `systemctl`. It never contains commands, logs or environment variables.
 
 The machine only sends. It does nothing with the answer except write a refusal to its log, so the hub can't start anything on it. Each report is signed with the machine's key, which is good for nothing else. Whoever takes over a machine can report wrong things about that machine and put text into its mails.

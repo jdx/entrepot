@@ -149,6 +149,28 @@ test("a machine is silent after five minutes, and back after five more", () => {
   assert.deepEqual(world.minutes(1, fine), ["oak reports again"]);
 });
 
+test("time without reports doesn't count as fine", () => {
+  const world = running(fine);
+  world.minutes(2, fail);
+  world.minutes(1, fine);
+  world.silence(4);
+  assert.deepEqual(world.minutes(5, fine), []);
+  assert.deepEqual(world.minutes(1, fine), ["oak: disk / is fine again"]);
+
+  world.silence(5);
+  world.minutes(1, fine);
+  world.silence(4);
+  assert.deepEqual(world.minutes(5, fine), []);
+  assert.deepEqual(world.minutes(1, fine), ["oak reports again"]);
+});
+
+test("the first mail says what isn't fine", () => {
+  const world = new World();
+  world.minutes(1, fine, check("service a", "warn", "this can't be checked"));
+  assert.match(world.text, /Not fine yet: service a: this can't be checked/);
+  assert.doesNotMatch(world.text, /yet: disk/);
+});
+
 test("everything new is in one mail", () => {
   const world = new World();
   world.names = ["oak", "elm"];

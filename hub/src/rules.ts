@@ -20,6 +20,8 @@ const STARTING = 5 * MINUTE;
 const FINE = 5 * MINUTE;
 /** What comes back within this time comes and goes, which is no news. */
 const RETURNS = HOUR;
+/** Reports with more time between them aren't in a row. */
+const GAP = 3 * MINUTE;
 /** Without a look for this long, the hub itself was down. */
 const DOWN = 3 * MINUTE;
 /** A machine's clock may be off by this much. */
@@ -108,6 +110,12 @@ export function receive(hub: Hub, name: string, report: Report, now: number): st
   hub.machines[name] = machine;
 
   const { problems } = machine;
+  // Nobody knows whether it was fine meanwhile.
+  if (known && now - known.seen > GAP) {
+    for (const problem of Object.values(problems)) {
+      if (problem.ended === undefined) delete problem.fine;
+    }
+  }
   const silence = problems[SILENCE];
   if (silence && silence.ended === undefined) isFine(silence, now);
   const streaks: Machine["streaks"] = {};
