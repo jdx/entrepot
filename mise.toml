@@ -31,6 +31,14 @@ run = [
   "cargo-zigbuild zigbuild --release --target aarch64-apple-darwin --package entrepot",
 ]
 
+[tasks."build:linux-arm"]
+description = "Build the program for Linux on ARM"
+# The number is the oldest glibc that it runs with, the one of Ubuntu 24.04.
+run = [
+  "rustup target add aarch64-unknown-linux-gnu",
+  "cargo-zigbuild zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.39 --package entrepot",
+]
+
 [tasks.install]
 description = "Install entrepot with the program for macOS in it"
 depends = ["build:macos"]

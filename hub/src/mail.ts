@@ -1,7 +1,7 @@
 /** Putting the news into words. */
 
 import { plain } from "./report.ts";
-import type { Item, News } from "./rules.ts";
+import type { Item, News, Outage } from "./rules.ts";
 
 export interface Mail {
   subject: string;
@@ -9,7 +9,7 @@ export interface Mail {
 }
 
 /** Only silence may have no name. */
-const label = (name: string) => (name === "" ? "" : plain(name, 80) || "(no name)");
+export const label = (name: string) => (name === "" ? "" : plain(name, 80) || "(no name)");
 
 /** With names that fit in a mail. */
 function cleaned(news: News): News {
@@ -51,8 +51,15 @@ export function compose(raw: News, timeZone: string): Mail {
   const add = (title: string, lines: string[]) => {
     if (lines.length > 0) parts.push([title, ...lines.map((line) => `- ${line}`)].join("\n"));
   };
-  add("Needs you", news.fresh.map(wrong));
+  const outage = ({ place, machines, since }: Outage) => {
+    const cause = place
+      ? "Probably the network or the power there"
+      : "Maybe Cloudflare has a problem";
+    return `${nobody(place)}: ${machines.join(", ")}. ${cause}. Last report: ${time(since)}`;
+  };
+  add("Needs you", [...news.outages.map(outage), ...news.fresh.map(wrong)]);
   add("Over", news.over.map(over));
+  add("Still silent", [...new Set(news.still)]);
   add("Still open", news.reminder.map(wrong));
   add(
     "New",
@@ -69,7 +76,21 @@ export function compose(raw: News, timeZone: string): Mail {
   return { subject: `[entrepot] ${subject(news)}`, text: `${parts.join("\n\n")}\n` };
 }
 
+/** Also the page's words for it. */
+export function nobody(place: string): string {
+  return place ? `No machine answers (${place})` : "No machine answers";
+}
+
 function subject(news: News): string {
+  const [outage, ...more] = news.outages;
+  if (outage) {
+    const others = more.length + news.fresh.length;
+    return `${nobody(outage.place)}${others > 0 ? `, and ${others} more` : ""}`;
+  }
+  const back = news.over.filter(({ check }) => check === "");
+  if (news.fresh.length === 0 && back.length > 1 && back.length === news.over.length) {
+    return `${back.map(({ machine }) => machine).join(", ")} report again`;
+  }
   const name = ({ machine, check, problem }: Item) => {
     if (check === "") return `${machine} is silent`;
     return `${machine}: ${check} ${problem.level === "fail" ? "is failing" : "needs a look"}`;

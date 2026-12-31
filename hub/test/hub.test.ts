@@ -24,7 +24,7 @@ class Memory implements Storage {
 const stored = (storage: Memory) => storage.values.get("hub") as State;
 
 const NOW = Date.UTC(2026, 0, 7, 12);
-const settings = { machines: ["oak"], timeZone: "UTC" };
+const settings = { machines: new Map([["oak", ""]]), timeZone: "UTC" };
 const body = (at: number, format = 1) =>
   JSON.stringify({ format, machine: "oak", version: "1", at, up: 9999, checks: [] });
 
@@ -150,7 +150,7 @@ test("a failed mail about a machine that is gone doesn't matter", async () => {
   await hub.report("oak", body(NOW), NOW);
   await hub.look(NOW);
   assert.equal(await hub.works(NOW), false);
-  const without = new Hub(storage, { ...settings, machines: [] }, fails);
+  const without = new Hub(storage, { ...settings, machines: new Map() }, fails);
   await without.look(NOW + 60_000);
   assert.equal(await without.works(NOW + 60_000), true);
 });
@@ -173,4 +173,13 @@ test("an alarm fails only if there won't be another", async () => {
 test("another format is refused with the reason", async () => {
   const hub = new Hub(new Memory(), settings, async () => {});
   await assert.rejects(hub.report("oak", body(NOW, 2), NOW), /newer than this hub/);
+});
+
+test("the page tells about a mail that didn't go out", async () => {
+  const hub = new Hub(new Memory(), settings, async () => {
+    throw new Error("no");
+  });
+  await hub.report("oak", body(NOW), NOW);
+  await hub.look(NOW);
+  assert.match(await hub.page(NOW, "n"), /The last mail didn&#39;t go out/);
 });

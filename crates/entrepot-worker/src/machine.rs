@@ -15,13 +15,15 @@ unsafe extern "C" {
     safe static vm_kernel_page_size: libc::vm_size_t;
 }
 
+/// Asking for it again would count one more user of it each time.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // only moved to another crate
+static HOST: std::sync::LazyLock<libc::mach_port_t> =
+    // SAFETY: no memory is involved.
+    std::sync::LazyLock::new(|| unsafe { libc::mach_host_self() });
+
 #[cfg(target_os = "macos")]
 pub fn memory() -> Option<Memory> {
-    /// Asking for it again would count one more user of it each time.
-    #[allow(deprecated)] // only moved to another crate
-    static HOST: std::sync::LazyLock<libc::mach_port_t> =
-        // SAFETY: no memory is involved.
-        std::sync::LazyLock::new(|| unsafe { libc::mach_host_self() });
     let total = crate::process::sysctl::<u64>(c"hw.memsize")?;
     // SAFETY: an all-zero value of this plain C struct is valid.
     let mut pages: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
@@ -71,9 +73,101 @@ pub fn memory() -> Option<Memory> {
     })
 }
 
+/// Whether macOS itself says that memory is about to run out. It then ends programs.
+#[cfg(target_os = "macos")]
+pub fn memory_is_critical() -> Option<bool> {
+    // 1 is normal, 2 a warning.
+    let level: i32 = crate::process::sysctl(c"kern.memorystatus_vm_pressure_level")?;
+    Some(level >= 4)
+}
+
+/// How long the processors worked since the machine started, and how long they
+/// could have, in units of the system.
+#[derive(Debug, Clone, Copy)]
+pub struct Work {
+    pub busy: u64,
+    pub all: u64,
+}
+
+impl Work {
+    /// In percent, since an earlier look.
+    pub fn since(&self, before: &Self) -> Option<u8> {
+        // macOS counts with 32 bits and begins again after months.
+        let all = self.all.checked_sub(before.all).filter(|all| *all > 0)?;
+        let busy = self.busy.checked_sub(before.busy)?.min(all);
+        Some((u128::from(busy) * 100 / u128::from(all)) as u8)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn work() -> Option<Work> {
+    let mut ticks = [0u32; libc::CPU_STATE_MAX as usize];
+    let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
+    // SAFETY: `ticks` is writable for `count` numbers.
+    let result = unsafe {
+        libc::host_statistics(
+            *HOST,
+            libc::HOST_CPU_LOAD_INFO,
+            ticks.as_mut_ptr().cast(),
+            &raw mut count,
+        )
+    };
+    if result != libc::KERN_SUCCESS {
+        return None;
+    }
+    let all = ticks.iter().copied().map(u64::from).sum::<u64>();
+    let idle = u64::from(ticks[libc::CPU_STATE_IDLE as usize]);
+    Some(Work {
+        busy: all - idle,
+        all,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn work() -> Option<Work> {
+    parse_work(&std::fs::read_to_string("/proc/stat").ok()?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn parse_work(stat: &str) -> Option<Work> {
+    let line = stat.lines().find_map(|line| line.strip_prefix("cpu "))?;
+    // What comes after the eighth is contained in the first two.
+    let times: Vec<u64> = line
+        .split_whitespace()
+        .take(8)
+        .map(|time| time.parse().ok())
+        .collect::<Option<_>>()?;
+    let all = times.iter().sum::<u64>();
+    // Idle, and waiting for a disk.
+    let idle = times.get(3)? + times.get(4)?;
+    Some(Work {
+        busy: all - idle,
+        all,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_is_known() {
+        let before = work().unwrap();
+        assert!(before.all > 0 && before.busy <= before.all, "{before:?}");
+        let work = |busy, all| Work { busy, all };
+        assert_eq!(work(150, 300).since(&work(100, 200)), Some(50));
+        assert_eq!(work(150, 200).since(&work(100, 200)), None);
+        assert_eq!(work(1, 2).since(&work(100, 200)), None);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn waiting_for_a_disk_is_no_work() {
+        let stat = "cpu  10 20 30 400 50 6 7 8 9 9\ncpu0 1 1 1 1 1 1 1 1 1 1\n";
+        let work = parse_work(stat).unwrap();
+        assert_eq!((work.busy, work.all), (81, 531));
+        assert!(parse_work("cpu  10 20\n").is_none());
+    }
 
     #[test]
     fn memory_is_known() {

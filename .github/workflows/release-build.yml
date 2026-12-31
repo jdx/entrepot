@@ -40,7 +40,7 @@ jobs:
         with:
           min_version: 2026.12.0
           cache: false
-      # The program for Linux contains the one for macOS, to copy it to Macs. Both
+      # The programs for Linux contain the one for macOS, to copy it to Macs. All
       # have to be built from the same sources, so one job builds them.
       - run: mise run build:macos
       - name: Build for Linux
@@ -49,10 +49,13 @@ jobs:
           cargo build --release --locked --package entrepot --target x86_64-unknown-linux-gnu
         env:
           ENTREPOT_MACOS_PROGRAM: ${{ github.workspace }}/target/aarch64-apple-darwin/release/entrepot
+      - run: mise run build:linux-arm
+        env:
+          ENTREPOT_MACOS_PROGRAM: ${{ github.workspace }}/target/aarch64-apple-darwin/release/entrepot
       - name: Pack
         run: |
           mkdir dist
-          for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
             tar -czf "dist/entrepot-$target.tar.gz" -C "target/$target/release" entrepot
           done
       - name: Write the completions and check them

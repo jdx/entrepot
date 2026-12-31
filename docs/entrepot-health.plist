@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- For /Library/LaunchDaemons, as dev.jdx.entrepot-health.plist. docs/health.md says how to set it up. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.jdx.entrepot-health</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/entrepot</string>
+    <string>health</string>
+    <string>run</string>
+  </array>
+  <!-- An account of its own, without a login and without rights. -->
+  <key>UserName</key>
+  <string>_entrepot-health</string>
+  <key>GroupName</key>
+  <string>nobody</string>
+  <!-- Whenever the machine runs, also if nobody has signed in. -->
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <!-- Otherwise macOS may slow it down when the machine is busy. -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <!-- The file has to be there before, and belong to the account. -->
+  <key>StandardErrorPath</key>
+  <string>/var/log/entrepot-health.log</string>
+</dict>
+</plist>

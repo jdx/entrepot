@@ -1,0 +1,167 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { growth, render } from "../src/page.ts";
+import type { Check, Figures, State } from "../src/report.ts";
+import { type Hub, look, receive } from "../src/rules.ts";
+
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+const NOON = Date.UTC(2026, 0, 7, 12);
+const GIB = 2 ** 30;
+
+const check = (name: string, state: State, text = "text"): Check => ({
+  name,
+  state,
+  text,
+  certain: false,
+});
+const fine = check("disk /", "ok");
+const fail = check("disk /", "fail", "95% full");
+const figures: Figures = {
+  system: "linux",
+  threads: 16,
+  cpu: 12,
+  memory: { available: 8 * GIB, total: 32 * GIB },
+  disks: [{ path: "/", free: 100 * GIB, total: 400 * GIB, percent: 75 }],
+};
+
+class World {
+  hub: Hub = { machines: new Map() };
+  now = NOON;
+  machines = new Map([
+    ["oak", "home"],
+    ["elm", "home"],
+    ["ash", "north"],
+  ]);
+  unsent = false;
+
+  minutes(count: number, checks: Record<string, Check[]>): this {
+    for (let i = 0; i < count; i++) {
+      this.now += MINUTE;
+      for (const [name, list] of Object.entries(checks)) {
+        const report = { at: this.now, up: 1e6, version: "1", checks: list, figures };
+        assert.equal(receive(this.hub, name, report, this.now), undefined);
+      }
+      look(this.hub, this.machines, this.now, "UTC")?.sent(this.hub);
+    }
+    return this;
+  }
+
+  get page(): string {
+    const { hub: state, now, machines, unsent } = this;
+    return render({ state, now, machines, unsent, nonce: "nonce", timeZone: "UTC" });
+  }
+
+  get headline(): string {
+    return /<h1>(.*?)<\/h1>/.exec(this.page)?.[1] ?? "";
+  }
+}
+
+const all = { oak: [fine], elm: [fine], ash: [fine] };
+const good = () => new World().minutes(10, all);
+
+test("it is fine only if every machine reported lately", () => {
+  assert.equal(good().headline, "Everything is fine");
+  const world = good();
+  world.now += 2 * MINUTE;
+  assert.notEqual(world.headline, "Everything is fine");
+
+  const late = good().minutes(2, { oak: [fine], elm: [fine] });
+  assert.equal(late.headline, "ash is late");
+  assert.match(late.page, /No mail yet/);
+  late.minutes(3, { oak: [fine], elm: [fine] });
+  assert.equal(late.headline, "ash is silent");
+  assert.match(late.page, /Mailed at 12:15/);
+  assert.match(late.page, /It was fine then/);
+
+  const never = good();
+  never.machines.set("yew", "");
+  assert.equal(never.headline, "yew has never reported");
+  assert.match(never.page, /<p class="careful">Never reported/);
+});
+
+test("a hub that knows nothing doesn't say that all is fine", () => {
+  const world = new World();
+  assert.equal(world.headline, "3 things are wrong");
+  world.machines.clear();
+  assert.equal(world.headline, "No machine yet");
+});
+
+test("a failure shows at once, before its mail", () => {
+  const world = good().minutes(1, { ...all, oak: [fail] });
+  assert.equal(world.headline, "oak, disk /: failing");
+  assert.match(world.page, /New, so there was no mail yet/);
+  world.minutes(1, { ...all, oak: [fail] });
+  assert.match(world.page, /Since 12:12 PM\. Mailed at 12:12 PM/);
+  world.minutes(1, all);
+  assert.equal(world.headline, "oak, disk /: fine again");
+  world.minutes(10, all);
+  assert.equal(world.headline, "Everything is fine");
+  assert.match(world.page, /<h2>Earlier<\/h2>.*oak, disk \/: 95% full/s);
+});
+
+test("a home that is offline is one thing", () => {
+  const world = good().minutes(10, { ash: [fine] });
+  assert.equal(world.headline, "No machine answers (home)");
+  assert.match(world.page, /They stopped together, so it is probably the network/);
+  assert.equal(world.page.match(/<p class="careful">Silent/g)?.length, 2);
+  world.minutes(10, {});
+  assert.equal(world.headline, "No machine answers");
+  assert.match(world.page, /at different times/);
+});
+
+test("what a silent machine reported last doesn't look like the present", () => {
+  const world = good().minutes(3, { ...all, oak: [fail] }).minutes(10, { elm: [fine], ash: [fine] });
+  assert.equal(world.headline, "2 things are wrong on oak");
+  assert.match(world.page, /In its last report\. Since/);
+  assert.match(world.page, /Not fine then: disk \//);
+});
+
+test("a hub that sends no mails says so", () => {
+  const world = good();
+  world.unsent = true;
+  assert.equal(world.headline, "The machines are fine, but the hub isn&#39;t");
+  assert.match(world.page, /The last mail didn&#39;t go out/);
+  world.unsent = false;
+  world.hub.looked = world.now - 5 * MINUTE;
+  assert.match(world.page, /No mails are sent/);
+});
+
+test("nothing in a report becomes a part of the page", () => {
+  const evil = `<script>alert("1")</script>'`;
+  const world = new World();
+  const bad = [check(evil, "fail", evil)];
+  const report = {
+    at: world.now,
+    up: 1e6,
+    version: evil,
+    checks: bad,
+    figures: { ...figures, system: evil, disks: [{ path: evil, free: 1, total: 2, percent: 50 }] },
+  };
+  assert.equal(receive(world.hub, "oak", report, world.now), undefined);
+  world.minutes(2, { oak: bad }).minutes(10, all);
+  assert.match(world.page, /alert\(&#34;1&#34;\)/);
+  world.minutes(2, { oak: bad });
+  assert.equal(world.page.match(/<script/g)?.length, 1);
+});
+
+test("a machine whose entrepot sends no numbers has a row", () => {
+  const world = good();
+  world.now += MINUTE;
+  for (const name of world.machines.keys()) {
+    receive(world.hub, name, { at: world.now, up: 1e6, version: "0.2.0", checks: [fine] }, world.now);
+  }
+  assert.match(world.page, /This version of entrepot sends no numbers/);
+  assert.equal(world.headline, "Everything is fine");
+});
+
+test("how long until a disk is full", () => {
+  const disk = (free: number) => ({ path: "/", free, total: 100, percent: 100 - free });
+  const before = [{ at: NOON - 2 * DAY, used: 60 }];
+  assert.equal(growth(disk(20), before, NOON), ", full in 2 days");
+  assert.equal(growth(disk(10), before, NOON), ", full in 16 hours");
+  assert.equal(growth(disk(40), before, NOON), ", steady");
+  assert.equal(growth(disk(60), before, NOON), ", steady");
+  assert.equal(growth(disk(20), [{ at: NOON - DAY / 2, used: 60 }], NOON), "");
+  assert.equal(growth(disk(20), [], NOON), "");
+});

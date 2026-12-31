@@ -171,7 +171,7 @@ The worker never connects back, and gets no credentials unless one is named with
 
 ## Health checks
 
-`entrepot health` is separate from all of the above: a service that checks its machine once a minute, and a hub on Cloudflare that sends the mails. [health.md](health.md) says how to use it. A run never starts it, asks it or waits for it.
+`entrepot health` is separate from all of the above: a service that checks its machine once a minute, and a hub on Cloudflare that sends the mails and shows a page. [health.md](health.md) says how to use it. A run never starts it, asks it or waits for it.
 
 - **It is a system service, not one of the account that it watches.** When memory runs out, the kernel may kill everything in an account while the machine itself goes on. A service in that account dies with it, and a sign of life from the machine says that all is well. So the service has an account of its own, and one of its checks is whether the services of another account still run.
 - **It is the last to be killed,** and its memory is never moved to the disk. It sends from its own process.
@@ -180,7 +180,12 @@ The worker never connects back, and gets no credentials unless one is named with
 - **What can't be checked is a warning,** and a check that vanishes while it fails is called "no longer checked", not "fine".
 - **Silence is noticed by the hub.** If the hub itself was down, it counts from its return, or it would call every machine silent.
 - **Nothing is marked as mailed before the mail is out.** The hub works out the news from what was mailed and what is the case now. If a mail fails, the next one, a minute later, has the state by then, and also what is over by then. If nobody says for 10 seconds whether a mail went out, the hub waits up to 5 minutes for the answer before it sends another. A mail can come twice if the hub is stopped at the wrong moment.
-- **Reports are signed, not only sent with a password.** The hub knows only public keys, so its settings hold no secrets, and a report can't be changed or sent again. The type of key, P-256, is one that TPMs and Apple's Secure Enclave have too.
+- **Reports are signed, not only sent with a password.** The hub knows only public keys, so its settings hold no secrets, and a report can't be changed or sent again. Whoever takes over a machine can lie about that machine and nothing else. The type of key, P-256, is one that TPMs and Apple's Secure Enclave have too.
+- **Machines at one place are silent for one reason.** When one of them is silent and none of the others has reported for two minutes, its mail waits until all are silent or one reports. So a home without a network leads to one mail, not to one for each machine, and a single silent machine isn't held up by others that still report. Their return waits in the same way, for at most 10 minutes. Silence that is shared by every machine may be Cloudflare's own problem, and the mail says so.
+- **The page never takes the lack of news for good news.** It goes by the machines in the settings, not by those that report, so one that never reported shows. It shows what the newest report says, also what isn't sure enough for a mail. A copy of the page that stays open says how old it is.
+- **Two locks on the page.** Cloudflare Access asks for the login, and the hub compares which application let the request in. Two paths have to be public in Access, and a mistake there must not make the page public.
+- **Numbers are only for the page.** Load, memory and disks are sent as numbers, but what is wrong is decided by the machine, as before.
+- **On macOS it is a daemon,** with an account of its own, because an agent runs only while somebody is signed in. macOS lets no such account read which programs were killed, so there only the lack of memory itself counts.
 - **Each report names its format,** because machines and hub aren't updated together. The hub tells "can't be read" from "silent".
 
 ## Not in stage 1

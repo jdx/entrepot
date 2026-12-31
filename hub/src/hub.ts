@@ -2,11 +2,12 @@
 
 import { compose, type Mail } from "./mail.ts";
 import { FORMAT, parse, Refused } from "./report.ts";
+import { render } from "./page.ts";
 import { type Hub as State, look, receive, unusable } from "./rules.ts";
 
 const EVERY = 60_000;
 /** A look that is this late means that something is broken. */
-const LATE = 5 * EVERY;
+export const LATE = 5 * EVERY;
 
 /** The part of a Durable Object's storage that is used. */
 export interface Storage {
@@ -17,7 +18,8 @@ export interface Storage {
 }
 
 export interface Settings {
-  machines: string[];
+  /** Each machine with its place, or with nothing. */
+  machines: Map<string, string>;
   timeZone: string;
 }
 
@@ -147,6 +149,14 @@ export class Hub {
     const works = looked !== undefined && now - looked < LATE;
     await this.wake(now);
     return works && !(await this.#storage.get<boolean>("unsent"));
+  }
+
+  /** Only looks at what is there, so it needs no turn. */
+  async page(now: number, nonce: string): Promise<string> {
+    await this.wake(now);
+    const state = await this.#load();
+    const unsent = (await this.#storage.get<boolean>("unsent")) ?? false;
+    return render({ state, unsent, now, nonce, ...this.#settings });
   }
 
   async #load(): Promise<State> {

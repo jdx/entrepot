@@ -1,10 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import { handle } from "./handler.ts";
 import { Hub } from "./hub.ts";
-import { Refused } from "./report.ts";
+import { type Machine, Refused } from "./report.ts";
 
 interface Env {
-  MACHINES: Record<string, string>;
+  /** The key alone is enough for a machine without a place. */
+  MACHINES: Record<string, string | Machine>;
+  /** The tag of the Access application that protects the page. */
+  ACCESS_AUD?: string;
   MAIL_FROM: string;
   MAIL_TO: string;
   TIME_ZONE: string;
@@ -12,12 +15,24 @@ interface Env {
   HUB: DurableObjectNamespace<HubObject>;
 }
 
+function machines(env: Env): Record<string, Machine> {
+  return Object.fromEntries(
+    Object.entries(env.MACHINES).map(([name, machine]) => [
+      name,
+      typeof machine === "string" ? { key: machine } : machine,
+    ]),
+  );
+}
+
 export class HubObject extends DurableObject<Env> {
   #hub: Hub;
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
-    const settings = { machines: Object.keys(env.MACHINES), timeZone: env.TIME_ZONE };
+    const places = Object.entries(machines(env)).map(
+      ([name, { place }]) => [name, place ?? ""] as const,
+    );
+    const settings = { machines: new Map(places), timeZone: env.TIME_ZONE };
     this.#hub = new Hub(state.storage, settings, ({ subject, text }) =>
       env.EMAIL.send({
         from: { name: "entrepot", email: env.MAIL_FROM },
@@ -43,11 +58,19 @@ export class HubObject extends DurableObject<Env> {
     return this.#hub.works(Date.now());
   }
 
+  page(nonce: string) {
+    return this.#hub.page(Date.now(), nonce);
+  }
+
   override alarm() {
     return this.#hub.alarm(Date.now());
   }
 }
 
 export default {
-  fetch: (request, env) => handle(request, env.MACHINES, () => env.HUB.getByName("hub")),
+  fetch: (request, env, context) =>
+    handle(request, machines(env), () => env.HUB.getByName("hub"), {
+      wanted: env.ACCESS_AUD,
+      passed: context.access?.aud,
+    }),
 } satisfies ExportedHandler<Env>;

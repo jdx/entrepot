@@ -1,6 +1,6 @@
 //! Sending what the checks found.
 
-use crate::checks::Check;
+use crate::checks::{Check, Figures, Outcome};
 use crate::config::Config;
 use crate::kernel;
 use crate::key::Key;
@@ -32,6 +32,8 @@ struct Report<'a> {
     /// Seconds since the machine started.
     up: u64,
     checks: &'a [Check],
+    /// Only to be shown. The checks say what is wrong.
+    figures: &'a Figures,
 }
 
 pub struct Sender {
@@ -68,8 +70,8 @@ impl Sender {
     }
 
     /// The report and its signature.
-    fn write(&self, checks: &[Check], now: Duration, up: Duration) -> Result<(String, String)> {
-        let mut checks = checks.to_vec();
+    fn write(&self, outcome: &Outcome, now: Duration, up: Duration) -> Result<(String, String)> {
+        let mut checks = outcome.checks.clone();
         let mut longest = LONGEST_TEXT;
         // The names alone always fit, because the configuration limits them.
         let report = loop {
@@ -83,6 +85,7 @@ impl Sender {
                 at: now.as_millis() as u64,
                 up: up.as_secs(),
                 checks: &checks,
+                figures: &outcome.figures,
             })?;
             if report.len() <= LONGEST || longest == 0 {
                 break report;
@@ -93,11 +96,11 @@ impl Sender {
         Ok((report, signature))
     }
 
-    pub fn send(&self, checks: &[Check]) -> Result<()> {
+    pub fn send(&self, outcome: &Outcome) -> Result<()> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("this machine's clock is wrong")?;
-        let (report, signature) = self.write(checks, now, kernel::uptime())?;
+        let (report, signature) = self.write(outcome, now, kernel::uptime())?;
         let mut answer = self
             .agent
             .post(&self.url)
@@ -137,7 +140,7 @@ fn shorten(text: &mut String, longest: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checks::State;
+    use crate::checks::{DiskFigures, MOST_DISKS, MemoryFigures, State};
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
@@ -157,8 +160,21 @@ mod tests {
                 certain: false,
             };
             let checks: Vec<_> = (0..100).map(check).collect();
+            let disk = |n: usize| DiskFigures {
+                path: format!("{n:03}{}", "\"".repeat(192)),
+                free: u64::MAX,
+                total: u64::MAX,
+                percent: 100,
+            };
+            let outcome = Outcome {
+                checks: checks.clone(),
+                figures: Figures {
+                    disks: (0..MOST_DISKS).map(disk).collect(),
+                    ..Figures::default()
+                },
+            };
             let time = Duration::from_secs(1);
-            let (body, _) = sender.write(&checks, time, time).unwrap();
+            let (body, _) = sender.write(&outcome, time, time).unwrap();
             assert!(body.len() <= LONGEST, "{}", body.len());
             let body: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(body["checks"].as_array().unwrap().len(), 100);
@@ -188,12 +204,31 @@ mod tests {
                 "88% full, 60.0 GiB free. Look at “it”",
             ),
         ];
+        let figures = Figures {
+            system: "linux",
+            threads: 32,
+            cpu: Some(41),
+            memory: Some(MemoryFigures {
+                available: 50 << 30,
+                total: 64 << 30,
+            }),
+            disks: vec![DiskFigures {
+                path: "/".to_owned(),
+                free: 60 << 30,
+                total: 500 << 30,
+                percent: 88,
+            }],
+        };
+        let outcome = Outcome {
+            checks: checks.to_vec(),
+            figures,
+        };
         let config = "send_to = \"https://report.example.com\"\nmachine = \"oak\"\n[memory]";
         let time = Duration::from_secs(1_767_787_200);
         let (_, key) = Key::generate().unwrap();
         let public = key.public();
         let sender = Sender::new(&Config::parse(config).unwrap(), key);
-        let (body, signature) = sender.write(&checks, time, time / 1000).unwrap();
+        let (body, signature) = sender.write(&outcome, time, time / 1000).unwrap();
         let new = serde_json::json!({ "key": public, "signature": signature, "body": body });
         if !path.exists() {
             std::fs::write(&path, format!("{new:#}\n")).unwrap();

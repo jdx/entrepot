@@ -4,7 +4,7 @@
  * that couldn't be sent is tried again a minute later, with the state by then.
  */
 
-import type { Check, Report } from "./report.ts";
+import type { Check, Figures, Report } from "./report.ts";
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -24,6 +24,13 @@ const RETURNS = HOUR;
 const GAP = 3 * MINUTE;
 /** Without a look for this long, the hub itself was down. */
 const DOWN = 3 * MINUTE;
+/** Without a report for this long, one is missing. */
+export const MISSED = 2 * MINUTE;
+/** The page tells how fast a disk fills up, from four values a day for a week. */
+const SAMPLE = 6 * HOUR;
+const SAMPLES = 7 * 4;
+/** Warnings that are over, for each machine. */
+const PAST = 10;
 /** A machine's clock may be off by this much. */
 export const CLOCK = 5 * MINUTE;
 /** Reports come once a minute. */
@@ -33,11 +40,11 @@ const REMIND_AT = 9;
 /** A machine that is taken over could make up new checks all the time. */
 const MOST_PROBLEMS = 200;
 
-type Level = "warn" | "fail";
+export type Level = "warn" | "fail";
 const rank = { warn: 1, fail: 2 };
 
 /** The name of the problem that a machine doesn't report. No check has it. */
-const SILENCE = "";
+export const SILENCE = "";
 
 export interface Problem {
   level: Level;
@@ -73,6 +80,20 @@ export interface Machine {
   /** Whether the mail about its first report is out. */
   greeted?: boolean;
   mails?: { day: string; count: number };
+  figures?: Figures;
+  /** How much of each disk was used, by its path. */
+  disks?: Map<string, { at: number; used: number }[]>;
+  /** What is over and can't come back any more. The newest is the last. */
+  past?: Past[];
+}
+
+export interface Past {
+  check: string;
+  level: Level;
+  text: string;
+  since: number;
+  ended: number;
+  unchecked?: boolean;
 }
 
 /**
@@ -111,6 +132,18 @@ export function receive(hub: Hub, name: string, report: Report, now: number): st
     checks: report.checks,
   };
   delete machine.unusable;
+  if (report.figures) machine.figures = report.figures;
+  else delete machine.figures;
+  // Only those in this report, so that they can't add up.
+  machine.disks = new Map(
+    (report.figures?.disks ?? []).map(({ path, free, total }) => {
+      const samples = machine.disks?.get(path) ?? [];
+      const last = samples.at(-1);
+      const news = !last || now - last.at >= SAMPLE;
+      const all = news ? [...samples, { at: now, used: Math.max(total - free, 0) }] : samples;
+      return [path, all.slice(-SAMPLES)];
+    }),
+  );
   hub.machines.set(name, machine);
 
   const { problems } = machine;
@@ -188,7 +221,17 @@ function untold(problem: Problem): boolean {
   return problem.due === true || (problem.told !== undefined && !problem.toldOver);
 }
 
+/** Several machines that went silent together. */
+export interface Outage {
+  /** Empty if it is every machine there is. */
+  place: string;
+  machines: string[];
+  /** The newest report of any of them. */
+  since: number;
+}
+
 export interface News {
+  outages: Outage[];
   fresh: Item[];
   over: Item[];
   /** What was mailed before and is still open. */
@@ -197,6 +240,8 @@ export interface News {
   first: { machine: string; checks: Check[] }[];
   /** Machines that no more mails are sent about today. */
   enough: string[];
+  /** Machines that are silent while others at their place report again. */
+  still: string[];
 }
 
 export interface Item {
@@ -207,30 +252,61 @@ export interface Item {
 }
 
 /**
+ * Machines that can go silent for one reason: those at a place, and all of them.
+ * The largest group comes first. One machine alone is no group.
+ */
+export function groups(
+  names: Iterable<string>,
+  places: Map<string, string>,
+): { place: string; machines: string[] }[] {
+  const all = [...names];
+  const byPlace = new Map<string, string[]>();
+  for (const name of all) {
+    const place = places.get(name);
+    if (place) byPlace.set(place, [...(byPlace.get(place) ?? []), name]);
+  }
+  const found = [...byPlace].map(([place, machines]) => ({ place, machines }));
+  if (!found.some(({ machines }) => machines.length === all.length)) {
+    found.unshift({ place: "", machines: all });
+  }
+  return found.filter(({ machines }) => machines.length > 1);
+}
+
+/**
  * Looks at everything, once a minute. Returns what to mail, if there is
  * anything, and what to do when it is out. That gets the hub as it is by then,
  * since reports may have come meanwhile.
  */
 export function look(
   hub: Hub,
-  names: string[],
+  /** The names of all machines, each with its place or nothing. */
+  places: Map<string, string>,
   now: number,
   timeZone: string,
 ): { news: News; sent: (hub: Hub) => void } | undefined {
   for (const name of [...hub.machines.keys()]) {
-    if (!names.includes(name)) hub.machines.delete(name);
+    if (!places.has(name)) hub.machines.delete(name);
   }
   if (hub.looked === undefined || now - hub.looked > DOWN) hub.from = now;
   hub.looked = now;
 
   const { day, hour, monday } = local(now, timeZone);
   const reminding = hour >= REMIND_AT && hub.reminded !== day;
-  const news: News = { fresh: [], over: [], reminder: [], first: [], enough: [] };
+  const news: News = {
+    outages: [],
+    fresh: [],
+    over: [],
+    reminder: [],
+    first: [],
+    enough: [],
+    still: [],
+  };
   const about = new Set<string>();
   hub.held = false;
 
-  for (const [name, machine] of hub.machines) {
-    if (now - Math.max(machine.seen, hub.from ?? 0) >= SILENT) {
+  const age = (machine: Machine) => now - Math.max(machine.seen, hub.from ?? 0);
+  for (const machine of hub.machines.values()) {
+    if (age(machine) >= SILENT) {
       const recent = machine.unusable && now - machine.unusable.at < SILENT;
       const why = recent ? `it reports, but ${machine.unusable?.why}` : "it doesn't report";
       const silence = isWrong(machine.problems.get(SILENCE), "fail", why, now);
@@ -238,6 +314,11 @@ export function look(
       machine.problems.set(SILENCE, silence);
     }
     forget(machine, now);
+  }
+  const shared = groups(hub.machines.keys(), places);
+  const waiting = undecided(hub, shared, age, now);
+
+  for (const [name, machine] of hub.machines) {
 
     if (machine.mails?.day !== day) machine.mails = { day, count: 0 };
     const enough = machine.mails.count >= MAILS_A_DAY;
@@ -252,11 +333,12 @@ export function look(
     if (!machine.greeted) add(news.first, { machine: name, checks: machine.checks });
     for (const [check, problem] of machine.problems) {
       const item = { machine: name, check, problem };
+      const wait = check === SILENCE && waiting.has(name);
       if (problem.ended !== undefined) {
-        if (untold(problem)) add(news.over, item);
+        if (untold(problem) && !wait) add(news.over, item);
       } else if (isNews(problem, now)) {
         problem.due = true;
-        add(news.fresh, item);
+        if (!wait) add(news.fresh, item);
       } else if (
         reminding &&
         !enough &&
@@ -279,6 +361,22 @@ export function look(
   });
   const open = [...news.fresh, ...news.reminder].map(mailed);
   const over = news.over.map(mailed);
+  for (const { place, machines } of shared) {
+    const silent = machines.filter((name) => isOpen(hub.machines.get(name)?.problems.get(SILENCE)));
+    if (silent.length < machines.length) {
+      const back = news.over.some(({ machine, check }) => check === SILENCE && machines.includes(machine));
+      // Others elsewhere have nothing to do with it.
+      if (back && place) news.still.push(...silent);
+      continue;
+    }
+    const together = news.fresh.filter(
+      ({ machine, check }) => check === SILENCE && machines.includes(machine),
+    );
+    if (together.length < 2) continue;
+    const since = Math.max(...together.map(({ problem }) => problem.since));
+    news.outages.push({ place, machines, since });
+    news.fresh = news.fresh.filter((item) => !together.includes(item));
+  }
   const sent = (hub: Hub) => {
     if (reminding) hub.reminded = day;
     for (const { machine } of news.first) {
@@ -313,6 +411,40 @@ export function look(
   return { news, sent };
 }
 
+/**
+ * Machines whose silence, or whose return, waits for the others in their group, so
+ * that one mail can name them all. They reported at different moments of a minute.
+ */
+function undecided(
+  hub: Hub,
+  shared: { machines: string[] }[],
+  age: (machine: Machine) => number,
+  now: number,
+): Set<string> {
+  const waiting = new Set<string>();
+  for (const { machines } of shared) {
+    const states = machines.flatMap((name) => {
+      const machine = hub.machines.get(name);
+      return machine ? [{ name, machine, silence: machine.problems.get(SILENCE) }] : [];
+    });
+    const others = states.filter(({ silence }) => !isOpen(silence));
+    // None of them has reported lately, so they are probably silent soon.
+    const going = others.length > 0 && others.every(({ machine }) => age(machine) >= MISSED);
+    const returning = states.some(({ silence }) => isOpen(silence) && silence?.fine !== undefined);
+    for (const { name, silence } of states) {
+      if (!silence) continue;
+      if (isOpen(silence) && going) waiting.add(name);
+      // Not for one that comes and goes.
+      if (silence.ended !== undefined && returning && now - silence.ended < 2 * FINE) waiting.add(name);
+    }
+  }
+  return waiting;
+}
+
+function isOpen(problem: Problem | undefined): boolean {
+  return problem !== undefined && problem.ended === undefined;
+}
+
 /** Whether an open problem needs a mail of its own. */
 function isNews(problem: Problem, now: number): boolean {
   if (!problem.told || problem.due) return true;
@@ -329,6 +461,10 @@ function forget(machine: Machine, now: number): void {
   for (const [check, problem] of machine.problems) {
     if (problem.ended !== undefined && now - problem.ended >= RETURNS && !untold(problem)) {
       machine.problems.delete(check);
+      const { level, text, since, ended, unchecked } = problem;
+      const past: Past = { check, level, text, since, ended };
+      if (unchecked) past.unchecked = true;
+      machine.past = [...(machine.past ?? []), past].slice(-PAST);
     }
   }
 }
