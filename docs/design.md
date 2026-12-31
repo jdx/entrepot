@@ -200,6 +200,8 @@ The worker never connects back, and gets no credentials unless one is named with
 - **Two locks on the page.** Cloudflare Access asks for the login, and the hub compares which application let the request in. Two paths have to be public in Access, and a mistake there must not make the page public.
 - **Numbers are only for the page.** Load, memory and disks are sent as numbers, but what is wrong is decided by the machine, as before.
 - **On macOS it is a daemon,** with an account of its own, because an agent runs only while somebody is signed in. macOS lets no such account read which programs were killed, so there only the lack of memory itself counts.
+- **On Windows it is a service with a virtual account,** which Windows makes for one service, without a password. The program talks to Windows's service manager itself, because Windows ends a service that doesn't. `health run` finds out by itself whether Windows started it, so the same command also works in a terminal. A service has no output, so messages go to the event log.
+- **Only `health` exists on Windows.** The rest needs Unix. Those commands aren't in the program there, and their crates are empty.
 - **Each report names its format,** because machines and hub aren't updated together. The hub tells "can't be read" from "silent".
 
 ## Not in stage 1

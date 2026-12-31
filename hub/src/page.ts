@@ -249,7 +249,7 @@ function row(name: string, place: string, machine: Machine | undefined, context:
 <div class="wide"><p class="careful">Never reported</p></div></li>`;
   }
   const { figures } = machine;
-  const systems: Record<string, string> = { linux: "Linux", macos: "macOS" };
+  const systems: Record<string, string> = { linux: "Linux", macos: "macOS", windows: "Windows" };
   const kind = [
     figures && (systems[figures.system] ?? figures.system),
     figures && `${figures.threads} threads`,

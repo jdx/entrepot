@@ -5,11 +5,16 @@
 
 mod checks;
 mod config;
+#[cfg(windows)]
+mod daemon;
+#[cfg(unix)]
 mod kernel;
 mod key;
 #[cfg(any(target_os = "macos", test))]
 mod launchd;
 mod report;
+#[cfg(windows)]
+mod scm;
 
 pub use checks::State;
 
@@ -28,6 +33,14 @@ const AGAIN: Duration = Duration::from_secs(15);
 
 /// Check and report until the process is stopped.
 pub fn run(config: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if daemon::serve(config)? {
+        return Ok(());
+    }
+    report(config)
+}
+
+fn report(config: &Path) -> Result<()> {
     let config = Config::load(config)?;
     let key = Key::load(config.key.as_deref())?;
     stay_in_memory();
@@ -41,8 +54,8 @@ pub fn run(config: &Path) -> Result<()> {
         // Only news, or the log would grow by a line each minute.
         if before.as_ref() != Some(&sent) {
             match &sent {
-                Ok(()) => log(format_args!("reports are accepted")),
-                Err(error) => log(format_args!("the report wasn't accepted: {error}")),
+                Ok(()) => log(false, format_args!("reports are accepted")),
+                Err(error) => log(true, format_args!("the report wasn't accepted: {error}")),
             }
         }
         let wait = if sent.is_ok() {
@@ -80,7 +93,11 @@ pub fn new_key(out: &mut dyn io::Write, public: &mut dyn io::Write) -> Result<()
     Ok(())
 }
 
-fn log(message: fmt::Arguments) {
+fn log(bad: bool, message: fmt::Arguments) {
+    #[cfg(windows)]
+    daemon::event(bad, &message.to_string());
+    #[cfg(unix)]
+    let _ = bad;
     // Nothing can be done about a closed log.
     let _ = writeln!(io::stderr(), "entrepot: {message}");
 }
@@ -93,9 +110,10 @@ fn stay_in_memory() {
         // SAFETY: no memory of ours is involved, it is only kept from moving.
         if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) } != 0 {
             let error = io::Error::last_os_error();
-            log(format_args!(
-                "can't stay in memory, so reports may be late: {error}"
-            ));
+            log(
+                true,
+                format_args!("can't stay in memory, so reports may be late: {error}"),
+            );
         }
     }
 }

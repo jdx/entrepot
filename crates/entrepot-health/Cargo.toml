@@ -17,12 +17,22 @@ base64.workspace = true
 entrepot-core.workspace = true
 entrepot-worker.workspace = true
 jdx-err.workspace = true
-libc.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 ureq.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_EventLog",
+    "Win32_System_Services",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

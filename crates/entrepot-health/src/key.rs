@@ -10,6 +10,12 @@ use std::path::{Path, PathBuf};
 /// The name of the key among those that systemd hands to the service.
 const CREDENTIAL: &str = "entrepot-health-key";
 
+const NO_KEY: &str = if cfg!(target_os = "linux") {
+    "there is no key: name its file with `key`, or let systemd load it"
+} else {
+    "there is no key: name its file with `key`"
+};
+
 pub struct Key {
     pair: EcdsaKeyPair,
     random: SystemRandom,
@@ -31,7 +37,7 @@ impl Key {
             Some(path) => path.to_owned(),
             None => std::env::var_os("CREDENTIALS_DIRECTORY")
                 .map(|dir| PathBuf::from(dir).join(CREDENTIAL))
-                .context("there is no key: name its file with `key`, or let systemd load it")?,
+                .context(NO_KEY)?,
         };
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("can't read the key {}", path.display()))?;

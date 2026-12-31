@@ -1,6 +1,8 @@
 //! An exact snapshot of a Git worktree ([`take`]), and turning a copy on
 //! another machine into it ([`apply`]).
 
+#![cfg(unix)]
+
 pub mod apply;
 pub mod git;
 pub mod objects;

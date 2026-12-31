@@ -1,6 +1,8 @@
 //! Run commands on another machine as if they ran here.
 
+#[cfg(unix)]
 use entrepot_client::config::System;
+#[cfg(unix)]
 use entrepot_client::{
     FAILED, HoldOptions, RunOptions, config, failure_code, say, set_not_started,
 };
@@ -9,6 +11,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(unix)]
 use std::time::Duration;
 use usage_rs::{Args, Cli, Error, Subcommands};
 
@@ -22,8 +25,11 @@ struct Entrepot {
 
 #[derive(Debug, Subcommands)]
 enum Commands {
+    #[cfg(unix)]
     Run(Run),
+    #[cfg(unix)]
     Hold(Hold),
+    #[cfg(unix)]
     Clean(Clean),
     Health(Health),
     /// Generate shell completions
@@ -31,8 +37,10 @@ enum Commands {
     /// Generate a usage spec for the CLI
     #[usage(hide)]
     Usage(Usage),
+    #[cfg(unix)]
     #[usage(hide)]
     Worker(Worker),
+    #[cfg(unix)]
     #[usage(hide)]
     Launch(Launch),
 }
@@ -56,6 +64,7 @@ enum Commands {
 ///     entrepot run --env DATABASE_URL -- cargo test db
 ///     entrepot run --include ui/dist -- cargo build
 ///     entrepot run --needs macos -- cargo test
+#[cfg(unix)]
 #[derive(Debug, Args)]
 #[usage(verbatim_doc_comment)]
 struct Run {
@@ -124,6 +133,7 @@ struct Run {
 ///
 ///     entrepot hold --worker elm -- ssh elm ./measure.sh
 ///     entrepot hold --worker elm --first -- ./check-release.sh
+#[cfg(unix)]
 #[derive(Debug, Args)]
 #[usage(verbatim_doc_comment)]
 struct Hold {
@@ -159,6 +169,7 @@ struct Hold {
 ///
 /// Copies are deleted by themselves when they haven't been used for a while or
 /// take too much space, so this is rarely needed.
+#[cfg(unix)]
 #[derive(Debug, Args)]
 #[usage(verbatim_doc_comment)]
 struct Clean {
@@ -197,7 +208,18 @@ enum HealthCommands {
 #[usage(verbatim_doc_comment)]
 struct HealthCheck {
     /// What to check
-    #[usage(long, value_name = "FILE", default = "/etc/entrepot/health.toml")]
+    #[cfg_attr(
+        unix,
+        usage(long, value_name = "FILE", default = "/etc/entrepot/health.toml")
+    )]
+    #[cfg_attr(
+        windows,
+        usage(
+            long,
+            value_name = "FILE",
+            default = r"C:\ProgramData\entrepot\health.toml"
+        )
+    )]
     config: PathBuf,
 }
 
@@ -205,7 +227,18 @@ struct HealthCheck {
 #[derive(Debug, Args)]
 struct HealthRun {
     /// What to check, and where to report
-    #[usage(long, value_name = "FILE", default = "/etc/entrepot/health.toml")]
+    #[cfg_attr(
+        unix,
+        usage(long, value_name = "FILE", default = "/etc/entrepot/health.toml")
+    )]
+    #[cfg_attr(
+        windows,
+        usage(
+            long,
+            value_name = "FILE",
+            default = r"C:\ProgramData\entrepot\health.toml"
+        )
+    )]
     config: PathBuf,
 }
 
@@ -221,6 +254,7 @@ struct HealthNewKey {}
 struct Usage {}
 
 /// Serve a connection on the worker; started by `entrepot run`
+#[cfg(unix)]
 #[derive(Debug, Args)]
 struct Worker {
     /// entrepot's directory on this machine
@@ -229,6 +263,7 @@ struct Worker {
 }
 
 /// Start a command on the worker, after tools were set up for it
+#[cfg(unix)]
 #[derive(Debug, Args)]
 struct Launch {
     /// File to delete just before the command starts
@@ -236,6 +271,19 @@ struct Launch {
     waiting: Option<PathBuf>,
     #[usage(double_dash = "required", required)]
     command: Vec<OsString>,
+}
+
+#[cfg(windows)]
+const FAILED: i32 = 125;
+
+#[cfg(windows)]
+fn failure_code() -> i32 {
+    FAILED
+}
+
+#[cfg(windows)]
+fn say(line: &str) {
+    eprintln!("{line}");
 }
 
 fn main() -> ExitCode {
@@ -290,6 +338,7 @@ fn parse() -> Result<Entrepot, String> {
 
 fn dispatch(command: Commands) -> Result<i32> {
     match command {
+        #[cfg(unix)]
         Commands::Run(run) => {
             // First, because reading the configuration can fail.
             if let Some(code) = run.not_started {
@@ -313,6 +362,7 @@ fn dispatch(command: Commands) -> Result<i32> {
                 None => entrepot_client::run(&config::worker(worker)?, &options),
             }
         }
+        #[cfg(unix)]
         Commands::Hold(hold) => {
             if let Some(code) = hold.not_started {
                 set_not_started(code)?;
@@ -326,6 +376,7 @@ fn dispatch(command: Commands) -> Result<i32> {
                 },
             )
         }
+        #[cfg(unix)]
         Commands::Clean(clean) => {
             entrepot_client::clean(&config::worker(clean.worker.as_deref())?, clean.all)?;
             Ok(0)
@@ -352,10 +403,12 @@ fn dispatch(command: Commands) -> Result<i32> {
             );
             Ok(0)
         }
+        #[cfg(unix)]
         Commands::Worker(worker) => {
             entrepot_worker::serve(&worker.root)?;
             Ok(0)
         }
+        #[cfg(unix)]
         Commands::Launch(launch) => {
             let waiting = launch.waiting.as_deref();
             Ok(entrepot_worker::launch(waiting, &launch.command))

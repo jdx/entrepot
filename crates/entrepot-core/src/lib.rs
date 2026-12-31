@@ -1,9 +1,12 @@
 //! Types shared by the machine that asks for a run and the machine that does it.
 
+#[cfg(unix)]
 pub mod manifest;
+#[cfg(unix)]
 pub mod protocol;
 pub mod size;
 
+#[cfg(unix)]
 pub use manifest::{Entry, Hash, Kind, Manifest, RelPath};
 
 use std::fs::File;
@@ -48,6 +51,7 @@ mod tests {
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_atomic_does_not_follow_a_link_at_the_temporary_name() {
         let dir = tempfile::tempdir().unwrap();
