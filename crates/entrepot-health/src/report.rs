@@ -37,9 +37,10 @@ pub struct Sender {
 
 impl Sender {
     pub fn new(config: &Config, key: Key) -> Self {
-        // Fails if there is one already, which is as good.
         // The one that rustls recommends can't be linked for macOS on Linux: zig
-        // crashes. What this one lacks protects secrets, and reports hold none.
+        // crashes. This one lacks only protection from future quantum computers,
+        // and reports hold no secrets. It fails if one is set already, which is as
+        // good.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let agent = Agent::config_builder()
