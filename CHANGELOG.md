@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- *(health)* move the hub's status to /health ([#31](https://github.com/jdx/entrepot/pull/31))
+- *(health)* check Macs too, and show all machines on a page ([#32](https://github.com/jdx/entrepot/pull/32))
+
 ## [0.2.0] - 2026-12-31
 
 ### Added
