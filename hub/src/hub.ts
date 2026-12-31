@@ -112,7 +112,11 @@ export class Hub {
     const sending = (async () => this.#send(compose(found.news, this.#settings.timeZone)))();
     sending
       .then(async () => {
-        if (late) await this.#turn(() => this.#sent(found.sent));
+        if (!late) return;
+        await this.#turn(async () => {
+          // Not if a newer mail took its place. What that one said counts.
+          if (this.#pending === now) await this.#sent(found.sent);
+        });
       })
       .catch((error) => {
         if (late) console.error("could not send", String(error));

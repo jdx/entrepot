@@ -111,6 +111,19 @@ test("a mail that gets through late isn't sent twice", async () => {
   assert.equal(await hub.works(NOW + 120_000), true);
 });
 
+test("a late answer about a mail that was replaced changes nothing", async () => {
+  const { storage, hub, answers } = await unanswered();
+  const look = hub.look(NOW + 300_000);
+  await settle();
+  answers[1]?.yes();
+  await look;
+  const before = structuredClone(stored(storage));
+  assert.equal(before.machines.get("oak")?.mails?.count, 1);
+  answers[0]?.yes();
+  await settle();
+  assert.deepEqual(stored(storage), before);
+});
+
 test("a mail that is refused late, or never answered, is sent again", async () => {
   for (const [refuse, at] of [
     [true, NOW + 120_000],
