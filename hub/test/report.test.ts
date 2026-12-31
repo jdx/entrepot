@@ -5,7 +5,8 @@ import { parse, plain } from "../src/report.ts";
 // Made by the real program. A test there checks the same file.
 import example from "./example.json" with { type: "json" };
 
-const machines = { oak: example.key, elm: example.key };
+const machines = { oak: { key: example.key }, elm: { key: example.key } };
+const login = { wanted: "tag", passed: undefined };
 
 async function send(body: string, headers: Record<string, string> = {}) {
   const reports: string[] = [];
@@ -15,6 +16,7 @@ async function send(body: string, headers: Record<string, string> = {}) {
       return undefined;
     },
     works: async () => true,
+    page: async () => "the page",
   };
   const request = new Request("https://report.example.com/report", {
     method: "POST",
@@ -25,7 +27,7 @@ async function send(body: string, headers: Record<string, string> = {}) {
     },
     body,
   });
-  const { status } = await handle(request, machines, () => receiver);
+  const { status } = await handle(request, machines, () => receiver, login);
   return { status, reports };
 }
 
@@ -53,16 +55,83 @@ test("whatever isn't signed by the machine is refused", async () => {
   assert.equal((await send("x".repeat(70_000))).status, 413);
 });
 
-test("anybody can ask whether it works, and `/` is still free", async () => {
+test("anybody can ask whether it works", async () => {
   const ask = async (path: string, works: boolean, method = "GET") => {
-    const receiver: Receiver = { report: async () => undefined, works: async () => works };
+    const receiver: Receiver = {
+      report: async () => undefined,
+      works: async () => works,
+      page: async () => "the page",
+    };
     const request = new Request(`https://report.example.com${path}`, { method });
-    return (await handle(request, machines, () => receiver)).status;
+    return (await handle(request, machines, () => receiver, login)).status;
   };
   assert.equal(await ask("/health", true), 200);
   assert.equal(await ask("/health", false), 503);
   assert.equal(await ask("/health", true, "POST"), 405);
-  assert.equal(await ask("/", true), 404);
+  assert.equal(await ask("/other", true), 404);
+});
+
+test("only somebody who signed in gets the page", async () => {
+  const receiver: Receiver = {
+    report: async () => undefined,
+    works: async () => true,
+    page: async (nonce) => `the page ${nonce}`,
+  };
+  const ask = (wanted?: string, passed?: string, method = "GET") =>
+    handle(new Request("https://report.example.com/", { method }), machines, () => receiver, { wanted, passed });
+  for (const [wanted, passed] of [
+    [undefined, undefined],
+    ["", ""],
+    [undefined, "tag"],
+    ["tag", undefined],
+    ["tag", "other"],
+  ]) {
+    const answer = await ask(wanted, passed);
+    assert.equal(answer.status, 403);
+    assert.doesNotMatch(await answer.text(), /the page \S{8}/);
+  }
+  assert.equal((await ask("tag", "tag", "POST")).status, 405);
+  const answer = await ask("tag", "tag");
+  assert.equal(answer.status, 200);
+  assert.equal(answer.headers.get("Cache-Control"), "no-store");
+  const nonce = (await answer.text()).replace("the page ", "");
+  assert.ok(answer.headers.get("Content-Security-Policy")?.includes(`script-src 'nonce-${nonce}'`));
+  receiver.page = async () => {
+    throw new Error("no");
+  };
+  assert.equal((await ask("tag", "tag")).status, 500);
+});
+
+test("numbers are optional, but not broken ones", () => {
+  const good = JSON.parse(example.body);
+  const of = (figures: unknown) => {
+    const report = parse(JSON.stringify({ ...good, figures }), "oak");
+    assert.ok(typeof report === "object");
+    return report.figures;
+  };
+  const { figures } = good;
+  assert.deepEqual(of(figures), figures);
+  assert.equal(of(undefined), undefined);
+  assert.deepEqual(of({ ...figures, cpu: null, memory: null }), {
+    system: figures.system,
+    threads: figures.threads,
+    disks: figures.disks,
+  });
+  const disk = figures.disks[0];
+  for (const bad of [
+    null,
+    [],
+    "x",
+    { ...figures, cpu: 101 },
+    { ...figures, cpu: "1" },
+    { ...figures, threads: -1 },
+    { ...figures, memory: { available: 1 } },
+    { ...figures, disks: [null] },
+    { ...figures, disks: [{ ...disk, percent: 1000 }] },
+    { ...figures, disks: Array(11).fill(disk) },
+  ]) {
+    assert.throws(() => of(bad), /isn't a report/, JSON.stringify(bad));
+  }
 });
 
 test("a machine can't report for another one", () => {

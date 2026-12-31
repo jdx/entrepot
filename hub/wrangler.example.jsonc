@@ -11,9 +11,17 @@
   "routes": [{ "pattern": "report.example.com", "custom_domain": true }],
   "vars": {
     // Change: each machine with the public key that `entrepot health new-key` printed.
+    // Machines with the same `place` share a network, so if all of them go silent, that
+    // is one line in one mail. Leave `place` out for the others.
     "MACHINES": {
-      "oak": "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      "oak": {
+        "key": "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "place": "home"
+      }
     },
+    // Change: the AUD tag of the Access application that protects the page. Nobody sees
+    // the page without it.
+    "ACCESS_AUD": "",
     // Change: a sender in a domain that may send mail, and your confirmed address.
     "MAIL_FROM": "health@example.com",
     "MAIL_TO": "you@example.com",

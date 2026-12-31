@@ -1,8 +1,8 @@
 # Health checks
 
-`entrepot health` checks a machine once a minute and reports the outcome to a small program on your own Cloudflare account, the hub. The hub mails you when a check fails, and when a machine stops reporting.
+`entrepot health` checks a machine once a minute and reports the outcome to a small program on your own Cloudflare account, the hub. The hub mails you when a check fails, and when a machine stops reporting. It also has a page that shows all machines.
 
-It only works on Linux so far, and there is no page to look at yet. `entrepot run` neither needs nor notices any of it.
+It works on Linux and on Macs with Apple silicon. `entrepot run` neither needs nor notices any of it.
 
 ## Set up the hub
 
@@ -12,7 +12,19 @@ In a checkout of entrepot, copy `hub/wrangler.example.jsonc` to `hub/wrangler.js
 
 `https://<your address>/health` answers `works` while the hub looks at the machines every minute and its last mail went out. Let something outside Cloudflare ask it now and then. Its first look comes a minute after the first report or the first time that something asks, and until then it says `doesn't work`. It speaks only for the hub, so it can say `works` before any machine has reported.
 
-## Set up a machine
+## Set up the page
+
+`https://<your address>/` shows every machine: what is wrong, how old its report is, how busy it is and how full its disks are. It is for you alone, so [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/) asks for a login before the hub is reached. Reports have to get through without one.
+
+1. In Cloudflare One, add a self-hosted application for the whole address, with a policy that lets only you in.
+2. In that application, under Destinations, make the paths `/report` and `/health` public. Reports are protected by their signatures, and `/health` says only whether the hub works.
+3. Copy the application's AUD tag to `ACCESS_AUD` in `hub/wrangler.jsonc`, and deploy.
+
+Do the first two before the first deploy if you can: until the paths are public, no report gets through, and the hub calls every machine silent. The hub checks the login itself as well. Without Access, or with another application's tag, nobody gets the page, but reports and mails go on.
+
+The page says that all is fine only if every machine in the settings reported within the last two minutes, nothing in those reports is wrong, and the hub's own mails go out. It gets itself again every minute. If that fails, it says from when it is.
+
+## Set up a Linux machine
 
 1. Put the program at `/usr/local/bin/entrepot`. The service runs with a high priority to survive, so no other account should be able to change it.
 2. Make an account for the service: `sudo useradd --system --no-create-home --shell /usr/sbin/nologin entrepot-health`
@@ -28,6 +40,33 @@ In a checkout of entrepot, copy `hub/wrangler.example.jsonc` to `hub/wrangler.js
 5. Copy [entrepot-health.service](entrepot-health.service) to `/etc/systemd/system` and run `sudo systemctl enable --now entrepot-health`.
 
 Once the hub has the key, you get a mail that the machine reports for the first time, with anything that isn't fine. Look at that: the service has fewer rights than `sudo`, so a check can work in step 4 and fail in the service. If you don't, `journalctl -u entrepot-health` says why the hub refuses the reports.
+
+## Set up a Mac
+
+The service is a daemon, so it runs from the start of the Mac, whether or not anybody has signed in. If the disk is encrypted with FileVault, that is only after somebody unlocked it.
+
+1. Put the program at `/usr/local/bin/entrepot`, owned by `root`.
+2. Make an account for the service, with a free number from 450 to 499:
+
+   ```sh
+   sudo sysadminctl -addUser _entrepot-health -roleAccount -UID 460
+   ```
+3. Make a key that only this account can read. This prints the public half, for `MACHINES` in the hub's settings:
+
+   ```sh
+   sudo sh -c 'install -d -m 755 /etc/entrepot && umask 077 &&
+     entrepot health new-key > /etc/entrepot/health-key &&
+     chown _entrepot-health /etc/entrepot/health-key'
+   ```
+4. Write `/etc/entrepot/health.toml` with `key = "/etc/entrepot/health-key"`, and try it with `sudo entrepot health check`.
+5. Make the file for the service's log. Without it launchd doesn't start the service, and only `launchctl print` says so, with `EX_CONFIG`:
+
+   ```sh
+   sudo install -o _entrepot-health -m 644 /dev/null /var/log/entrepot-health.log
+   ```
+6. Copy [entrepot-health.plist](entrepot-health.plist) to `/Library/LaunchDaemons/dev.jdx.entrepot-health.plist`, owned by `root`, and run `sudo launchctl bootstrap system /Library/LaunchDaemons/dev.jdx.entrepot-health.plist`.
+
+The log says why the hub refuses reports.
 
 ## What to check
 
@@ -53,6 +92,13 @@ hint = "Start it with systemctl"
 ignore = ["flaky.service"]
 ```
 
+On a Mac:
+
+- `unit` is the label of a daemon, as `sudo launchctl list` shows it. Services of an account that has to sign in can't be checked.
+- `[failed_services]` means daemons whose last run failed, without Apple's own.
+- The disk with your files is `/System/Volumes/Data`, not `/`.
+- `[memory]` also fails while macOS itself calls the lack of memory critical. It can't tell which programs were killed.
+
 Leave out what you don't want. A check that can't be carried out is a warning. All of them together get 30 seconds, and there can be up to 100.
 
 ## When you get a mail
@@ -66,10 +112,20 @@ Leave out what you don't want. A check that can't be carried out is a warning. A
 | It comes back within an hour | Not again, unless it stays for an hour or is worse |
 | It is still open | Each morning at 9. Warnings only on Mondays |
 
+If all machines at one `place` go silent, you get one mail that no machine there answers, and one when they are back. The hub waits a few minutes for the last of them. The same goes for all machines together, which may mean that Cloudflare has a problem.
+
 For 5 minutes after a machine started, only silence and killed programs count. The hub sends at most one mail a minute, with everything that is new, and stops after ten in a day about one machine until the next day.
 
 ## What is sent
 
-The machine's name, how long it has been up, entrepot's version, and for each check its name, its state and one line of text. The text can contain the names of services, the path where a disk is mounted, and your hints. If a check can't be carried out, it says why, in the words of `systemctl`. It never contains commands, logs or environment variables.
+The machine's name, how long it has been up, entrepot's version, and for each check its name, its state and one line of text. For the page it also sends whether it runs Linux or macOS, its number of threads, how busy they are, how much memory it has and how much is available, and the size, free space and path of each disk that it checks. The text can contain the names of services, the path where a disk is mounted, and your hints. If a check can't be carried out, it says why, in the words of `systemctl` or `launchctl`. It never contains commands, logs or environment variables.
 
-The machine only sends. It does nothing with the answer except write a refusal to its log, so the hub can't start anything on it. Each report is signed with the machine's key, which is good for nothing else. Whoever takes over a machine can report wrong things about that machine and put text into its mails.
+The machine only sends. It does nothing with the answer except write a refusal to its log, so the hub can't start anything on it. Each report is signed with the machine's key, which is good for nothing else.
+
+Whoever takes over a machine has its key and can, until you take the key out of the hub's settings:
+
+- say that this machine is fine when it isn't, or the opposite
+- put text into this machine's part of the page and into up to ten mails a day to you. The text is short, never becomes a link, and can't change the rest of the page
+- see from the answers whether the hub takes the reports
+
+They can't report for another machine, see the page or anything else in the hub, send mail to anybody else, or start anything on any machine.

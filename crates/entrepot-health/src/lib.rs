@@ -7,13 +7,15 @@ mod checks;
 mod config;
 mod kernel;
 mod key;
+#[cfg(any(target_os = "macos", test))]
+mod launchd;
 mod report;
 
 pub use checks::State;
 
 use checks::Checks;
 use config::Config;
-use jdx_err::{Result, bail};
+use jdx_err::Result;
 use key::Key;
 use report::Sender;
 use std::fmt;
@@ -26,9 +28,6 @@ const AGAIN: Duration = Duration::from_secs(15);
 
 /// Check and report until the process is stopped.
 pub fn run(config: &Path) -> Result<()> {
-    if !cfg!(target_os = "linux") {
-        bail!("health checks only work on Linux so far");
-    }
     let config = Config::load(config)?;
     let key = Key::load(config.key.as_deref())?;
     stay_in_memory();
@@ -59,7 +58,7 @@ pub fn run(config: &Path) -> Result<()> {
 
 /// Check once and print the outcome. Returns whether all is fine.
 pub fn check(config: &Path) -> Result<bool> {
-    let outcome = Checks::new(Config::load(config)?).all();
+    let outcome = Checks::new(Config::load(config)?).all().checks;
     let mut out = io::stdout().lock();
     for check in &outcome {
         writeln!(

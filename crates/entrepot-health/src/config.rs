@@ -58,6 +58,7 @@ fn fail_at() -> u8 {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Service {
+    /// systemd's name for it, or launchd's label.
     pub unit: String,
     pub hint: Option<String>,
 }

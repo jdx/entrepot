@@ -20,6 +20,8 @@ class World {
   now = NOON;
   up = 1_000_000;
   names = ["oak"];
+  /** Where they are, for those that are somewhere. */
+  places: Record<string, string> = {};
   works = true;
   subjects: string[] = [];
   texts: string[] = [];
@@ -35,6 +37,22 @@ class World {
     });
   }
 
+  get machines() {
+    return new Map(this.names.map((name) => [name, this.places[name] ?? ""]));
+  }
+
+  /** Minutes in which only these report, each at its own second. */
+  only(names: string[], count: number, ...checks: Check[]): string[] {
+    return this.#pass(count, () => {
+      this.up += 60;
+      for (const name of names) {
+        const at = this.now - 5_000 * (this.names.indexOf(name) + 1);
+        const report = { at, up: this.up, version: "1", checks };
+        assert.equal(receive(this.hub, name, report, at), undefined);
+      }
+    });
+  }
+
   silence(count: number): string[] {
     return this.#pass(count, () => {});
   }
@@ -46,7 +64,7 @@ class World {
       each();
       // As it is after being stored.
       this.hub = structuredClone(this.hub);
-      const found = look(this.hub, this.names, this.now, ZONE);
+      const found = look(this.hub, this.machines, this.now, ZONE);
       if (!found) continue;
       const mail = compose(found.news, ZONE);
       if (!this.works) continue;
@@ -175,8 +193,9 @@ test("everything new is in one mail", () => {
   const world = new World();
   world.names = ["oak", "elm"];
   world.minutes(2, fine);
-  assert.deepEqual(world.silence(6), ["oak is silent, and 1 more"]);
-  assert.match(world.text, /elm is silent/);
+  assert.deepEqual(world.silence(6), ["No machine answers"]);
+  assert.match(world.text, /oak, elm\. Maybe Cloudflare has a problem/);
+  assert.deepEqual(world.minutes(6, fine), ["oak, elm report again"]);
 });
 
 test("a wrong clock explains the silence", () => {
@@ -263,7 +282,7 @@ test("a late mail that something is over doesn't hide a new failure", () => {
   world.now += MINUTE;
   const report = { at: world.now, up: 1_000_000, version: "1", checks: [fine] };
   assert.equal(receive(world.hub, "oak", report, world.now), undefined);
-  const over = look(world.hub, world.names, world.now, ZONE);
+  const over = look(world.hub, world.machines, world.now, ZONE);
   assert.equal(over?.news.over.length, 1);
   world.minutes(2, fail);
   // The answer comes now, when the check is failing again.
@@ -293,7 +312,7 @@ test("a late mail about one time doesn't stand for the next", () => {
   world.now += MINUTE;
   const report = { at: world.now, up: 1_000_000, version: "1", checks: [fine] };
   assert.equal(receive(world.hub, "oak", report, world.now), undefined);
-  const over = look(world.hub, world.names, world.now, ZONE);
+  const over = look(world.hub, world.machines, world.now, ZONE);
   assert.equal(over?.news.over.length, 1);
   world.minutes(2, fail);
   world.minutes(1, check("memory", "ok"));
@@ -400,6 +419,222 @@ test("a machine that is taken over can't fill the storage", () => {
 test("a machine that is taken out of the settings is forgotten", () => {
   const world = running(fine);
   world.names = [];
-  assert.deepEqual(world.silence(10), []);
+  assert.deepEqual(world.silence(2), []);
   assert.equal(world.hub.machines.size, 0);
+});
+
+/** Four machines, two of them at home and one at each of two other places. */
+function home(): World {
+  const world = new World();
+  world.names = ["oak", "elm", "ash", "fir"];
+  world.places = { oak: "home", elm: "home", ash: "north", fir: "south" };
+  world.only(world.names, 20, fine);
+  return world;
+}
+
+test("a home that is offline gives one mail, and one when it is back", () => {
+  const world = home();
+  const away = ["ash", "fir"];
+  assert.deepEqual(world.only(away, 60, fine), ["No machine answers (home)"]);
+  assert.match(world.text, /oak, elm\. Probably the network or the power there\. Last report: Wed/);
+  assert.doesNotMatch(world.text, /is silent/);
+  assert.deepEqual(world.only(world.names, 60, fine), ["oak, elm report again"]);
+});
+
+test("machines that stop at different seconds, or minutes, still give one mail", () => {
+  const world = home();
+  const before = world.subjects.length;
+  world.only(["elm", "ash", "fir"], 1, fine);
+  world.only(["ash", "fir"], 20, fine);
+  assert.deepEqual(world.subjects.slice(before), ["No machine answers (home)"]);
+  // The first is back three minutes before the second.
+  world.only(["oak", "ash", "fir"], 3, fine);
+  world.only(world.names, 20, fine);
+  assert.deepEqual(world.subjects.slice(before + 1), ["oak, elm report again"]);
+});
+
+test("one silent machine doesn't wait for those that report", () => {
+  const world = home();
+  assert.deepEqual(world.only(["elm", "ash", "fir"], 5, fine), ["oak is silent"]);
+  assert.deepEqual(world.only(["elm", "ash", "fir"], 60, fine), []);
+  // Then the other one goes as well.
+  assert.deepEqual(world.only(["ash", "fir"], 30, fine), ["elm is silent"]);
+});
+
+test("a machine that stays silent is named when the others are back", () => {
+  const world = home();
+  world.only(["ash", "fir"], 20, fine);
+  assert.deepEqual(world.only(["oak", "ash", "fir"], 30, fine), ["oak reports again"]);
+  assert.match(world.text, /Still silent\n- elm/);
+});
+
+test("after everything was silent, the mail names all that still are", () => {
+  const world = home();
+  assert.deepEqual(world.silence(10), ["No machine answers"]);
+  assert.deepEqual(world.only(["oak", "elm"], 30, fine), ["oak, elm report again"]);
+  assert.match(world.text, /Still silent\n- ash\n- fir/);
+});
+
+test("a new machine doesn't hide those that are still silent", () => {
+  const world = home();
+  world.silence(10);
+  world.names.push("yew");
+  world.only(["yew"], 10, fine);
+  assert.deepEqual(world.only(["oak", "elm", "yew"], 30, fine), ["oak, elm report again"]);
+  assert.match(world.text, /Still silent\n- ash\n- fir/);
+});
+
+test("a machine that comes and goes doesn't hide those that are still silent", () => {
+  const world = home();
+  world.silence(10);
+  assert.deepEqual(world.only(["ash"], 10, fine), ["ash reports again"]);
+  assert.match(world.text, /Still silent\n- oak\n- elm\n- fir/);
+  assert.deepEqual(world.silence(2), []);
+  assert.deepEqual(world.only(["fir"], 10, fine), ["fir reports again"]);
+  assert.match(world.text, /Still silent\n- oak\n- elm\n- ash/);
+});
+
+/** All were silent, two are back, and the hub is down before it can say so. */
+function backWhileDown(): World {
+  const world = home();
+  world.silence(10);
+  world.works = false;
+  world.only(["oak", "elm"], 10, fine);
+  world.works = true;
+  world.now += 10 * MINUTE;
+  assert.deepEqual(world.only(["oak", "elm"], 3, fine), []);
+  return world;
+}
+
+test("after the hub was down, the mail waits until it knows who is still silent", () => {
+  const world = backWhileDown();
+  assert.deepEqual(world.only(["oak", "elm"], 4, fine), ["oak, elm report again"]);
+  assert.match(world.text, /Still silent\n- ash\n- fir/);
+});
+
+test("after the hub was down, those that come back meanwhile aren't called silent", () => {
+  const world = backWhileDown();
+  const subjects = world.only(world.names, 20, fine);
+  assert.equal(subjects[0], "oak, elm report again");
+  assert.doesNotMatch(world.texts.slice(-subjects.length).join(), /Still silent/);
+  assert.match(world.texts.slice(-subjects.length).join(), /ash reports again[^]*fir reports again/);
+});
+
+test("a machine elsewhere that was silent anyway isn't named", () => {
+  const world = home();
+  world.only(["oak", "elm", "fir"], 20, fine);
+  world.only(["fir"], 20, fine);
+  assert.deepEqual(world.only(["oak", "elm", "fir"], 30, fine), ["oak, elm report again"]);
+  assert.doesNotMatch(world.text, /Still silent/);
+});
+
+test("a machine that has just come back isn't called silent with the others", () => {
+  const world = home();
+  world.names.push("yew");
+  world.places.yew = "home";
+  world.only(world.names, 20, fine);
+  assert.deepEqual(world.only(["elm", "yew", "ash", "fir"], 10, fine), ["oak is silent"]);
+  world.only(["ash", "fir"], 2, fine);
+  assert.deepEqual(world.only(["oak", "ash", "fir"], 3, fine), ["elm is silent, and 1 more"]);
+  assert.doesNotMatch(world.text, /No machine answers/);
+});
+
+test("a place with one machine is just that machine", () => {
+  const world = home();
+  assert.deepEqual(world.only(["oak", "elm", "fir"], 30, fine), ["ash is silent"]);
+});
+
+test("a machine that never reported doesn't hide that the others are gone", () => {
+  const world = home();
+  world.names.push("yew");
+  world.places.yew = "home";
+  assert.deepEqual(world.only(["ash", "fir"], 30, fine), ["No machine answers (home)"]);
+});
+
+test("the silence of a home hides nothing else", () => {
+  const world = home();
+  assert.deepEqual(world.only(["ash", "fir"], 5, fail), ["ash: disk / is failing, and 1 more", "No machine answers (home)"]);
+});
+
+test("what is over is kept for the page, but not without end", () => {
+  const world = running(fine);
+  for (let i = 0; i < 12; i++) {
+    world.minutes(2, fail);
+    world.minutes(70, fine);
+    // Otherwise the limit for a day is reached.
+    delete world.hub.machines.get("oak")?.mails;
+  }
+  const past = world.hub.machines.get("oak")?.past ?? [];
+  assert.equal(past.length, 10);
+  assert.deepEqual([past[0]?.check, past[0]?.level], ["disk /", "fail"]);
+  assert.equal((past[0]?.ended ?? 0) - (past[0]?.since ?? 0), MINUTE);
+});
+
+test("the newest is kept if much is over at once", () => {
+  const all = (first: State, others: State) =>
+    Array.from({ length: 11 }, (_, i) => check(`check ${i}`, i === 0 ? first : others));
+  const world = running(...all("ok", "ok"));
+  world.minutes(2, ...all("fail", "fail"));
+  world.minutes(9, ...all("fail", "ok"));
+  world.minutes(7, ...all("ok", "ok"));
+  // The hub is down until all of them are old.
+  world.now += 2 * HOUR;
+  world.minutes(1, ...all("ok", "ok"));
+  const past = world.hub.machines.get("oak")?.past ?? [];
+  assert.equal(past.length, 10);
+  assert.equal(past.at(-1)?.check, "check 0");
+});
+
+test("a new failure doesn't push out what is over", () => {
+  const world = running(fine);
+  world.minutes(2, fail);
+  world.minutes(5, fine);
+  const ended = () => world.hub.machines.get("oak")?.problems.get("disk /")?.ended;
+  while (ended() === undefined) world.minutes(1, fine);
+  world.minutes(Math.ceil((HOUR - (world.now - (ended() ?? 0))) / MINUTE) - 1, fine);
+  assert.equal(world.hub.machines.get("oak")?.past, undefined);
+  world.minutes(1, check("disk /", "fail", "99% full", true));
+  const machine = world.hub.machines.get("oak");
+  assert.deepEqual(machine?.past?.map(({ text }) => text), ["95% full"]);
+  assert.equal(machine?.problems.get("disk /")?.text, "99% full");
+});
+
+test("a disk that can't be read for a while keeps its past, for a week", () => {
+  const world = running(fine);
+  const receiveDisks = (...paths: string[]) => {
+    const disks = paths.map((path) => ({ path, free: 1, total: 2, percent: 50 }));
+    const report = { at: world.now, up: 1e6, version: "1", checks: [fine], figures: { system: "linux", threads: 1, disks } };
+    assert.equal(receive(world.hub, "oak", report, world.now), undefined);
+    return [...(world.hub.machines.get("oak")?.disks?.keys() ?? [])];
+  };
+  world.now += MINUTE;
+  assert.deepEqual(receiveDisks("/", "/data"), ["/", "/data"]);
+  world.now += MINUTE;
+  assert.deepEqual(receiveDisks("/"), ["/", "/data"]);
+  world.now += MINUTE;
+  assert.equal(receiveDisks(...Array.from({ length: 10 }, (_, i) => `/${i}`)).length, 10);
+  world.now += 8 * 24 * HOUR;
+  assert.deepEqual(receiveDisks("/"), ["/"]);
+});
+
+test("how full a disk was is kept four times a day, for a week", () => {
+  const world = new World();
+  const figures = (path: string) => ({
+    system: "linux",
+    threads: 8,
+    disks: [{ path, free: 40, total: 100, percent: 60 }],
+  });
+  const report = (path: string) => {
+    world.now += MINUTE;
+    const value = { at: world.now, up: 1, version: "1", checks: [], figures: figures(path) };
+    assert.equal(receive(world.hub, "oak", value, world.now), undefined);
+  };
+  for (let i = 0; i < 721; i++) report("/");
+  const disks = () => world.hub.machines.get("oak")?.disks;
+  assert.deepEqual(disks()?.get("/")?.map(({ used }) => used), [60, 60, 60]);
+  for (let i = 0; i < 12_000; i++) report("/");
+  assert.equal(disks()?.get("/")?.length, 28);
+  // A new one doesn't end the past of the first.
+  report("/other");
+  assert.deepEqual([...(disks()?.keys() ?? [])], ["/other", "/"]);
 });
