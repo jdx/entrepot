@@ -489,7 +489,8 @@ function forget(machine: Machine, now: number): void {
       const { level, text, since, ended, unchecked } = problem;
       const past: Past = { check, level, text, since, ended };
       if (unchecked) past.unchecked = true;
-      machine.past = [...(machine.past ?? []), past].slice(-PAST);
+      // Several can be due at once, and not in the order in which they ended.
+      machine.past = [...(machine.past ?? []), past].sort((a, b) => a.ended - b.ended).slice(-PAST);
     }
   }
 }

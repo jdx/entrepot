@@ -556,6 +556,21 @@ test("what is over is kept for the page, but not without end", () => {
   assert.equal((past[0]?.ended ?? 0) - (past[0]?.since ?? 0), MINUTE);
 });
 
+test("the newest is kept if much is over at once", () => {
+  const all = (first: State, others: State) =>
+    Array.from({ length: 11 }, (_, i) => check(`check ${i}`, i === 0 ? first : others));
+  const world = running(...all("ok", "ok"));
+  world.minutes(2, ...all("fail", "fail"));
+  world.minutes(9, ...all("fail", "ok"));
+  world.minutes(7, ...all("ok", "ok"));
+  // The hub is down until all of them are old.
+  world.now += 2 * HOUR;
+  world.minutes(1, ...all("ok", "ok"));
+  const past = world.hub.machines.get("oak")?.past ?? [];
+  assert.equal(past.length, 10);
+  assert.equal(past.at(-1)?.check, "check 0");
+});
+
 test("a new failure doesn't push out what is over", () => {
   const world = running(fine);
   world.minutes(2, fail);
