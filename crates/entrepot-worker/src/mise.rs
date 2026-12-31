@@ -4,6 +4,7 @@
 //! mise/<version>/       one that was fetched
 //!     bin/mise          its time says when a run last used it
 //!     data/             what mise keeps for itself, except for tools
+//!     run               the run that fetched it
 //! mise/<run>.tmp/       one that is being fetched
 //! ```
 //!
@@ -86,6 +87,13 @@ impl Fetched {
         self.dir.join("bin/mise")
     }
 
+    /// Differs from that of the same version when it was fetched at another time,
+    /// since that one had other data.
+    pub fn id(&self) -> String {
+        let run = fs::read_to_string(self.dir.join("run")).unwrap_or_default();
+        format!("{} {run}", self.version)
+    }
+
     /// What has to be set for everything that uses it, so that a `mise` inside
     /// the command is this one too.
     ///
@@ -119,6 +127,15 @@ impl Fetched {
             ("PATH".into(), path),
         ]
     }
+}
+
+/// Whether a variable that was sent with a run says how to reach the network.
+/// Fetching needs those too. It gets nothing else of the run, because all
+/// projects use the result. What it fetches is checked, whoever it comes from.
+pub fn is_for_network(name: &OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_uppercase();
+    let names = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+    names.contains(&&*name) || name == "SSL_CERT_FILE" || name == "SSL_CERT_DIR"
 }
 
 pub fn dir(store: &Store) -> PathBuf {
@@ -278,6 +295,7 @@ fn fetch(
             && let Some(version) = version_of(link, job, &mise)?
             && version >= *required
         {
+            fs::write(partial.join("run"), job.id)?;
             // Everything has to be on the disk before the name says so.
             File::open(&mise)?.sync_all()?;
             let fetched = Fetched::new(store, version);

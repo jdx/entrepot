@@ -23,6 +23,7 @@ case $1 in
 self-update)
   case $self in *"$(cat "$HOME/offline" 2>/dev/null || echo nowhere)"*) echo "mise: no network" >&2; exit 1 ;; esac
   echo half >"$here/partial"
+  echo "$https_proxy ${OTHER-unset}" >"$HOME/network"
   while [ -e "$HOME/slow" ]; do echo >"$HOME/fetching"; sleep 0.05; done
   wanted=${4:-$(tail -1 "$HOME/released")}
   grep -qx "$wanted" "$HOME/released" || { echo "mise: $wanted not found" >&2; exit 1; }
@@ -171,6 +172,28 @@ fn a_newer_one_is_fetched_once_and_does_everything() {
     world.write("worker/version", "2026.12.11");
     let result = world.sh("mise --version");
     assert!(result.stdout.starts_with("2026.12.11"), "{}", result.stdout);
+}
+
+#[test]
+fn one_that_was_deleted_and_fetched_again_gets_its_wrappers_back() {
+    let world = world(OLD, &quoted(NEW));
+    for count in 1..=2 {
+        assert_eq!(world.sh("true").code, 0);
+        eventually("it settles", || servers(&world).is_empty());
+        // Installing makes them.
+        assert_eq!(callers(&world, "install").len(), count);
+        fs::remove_dir_all(world.root().join("mise")).unwrap();
+    }
+}
+
+#[test]
+fn fetching_gets_the_proxy_of_the_run_and_nothing_else() {
+    let world = world(OLD, &quoted(NEW));
+    let flags = ["--env", "https_proxy=http://oak:1", "--env", "OTHER=1"];
+    let result = world.run_with(&flags, &["true"]);
+    assert_eq!(result.code, 0, "{}", result.stderr);
+    let network = fs::read_to_string(world.dir.path().join("worker/network")).unwrap();
+    assert_eq!(network, "http://oak:1 unset\n");
 }
 
 #[test]

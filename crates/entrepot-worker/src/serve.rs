@@ -520,7 +520,7 @@ impl<'a> Server<'a> {
                             job.env.extend(env);
                             // Each has its own wrappers for commands, which it
                             // makes when it installs tools.
-                            mark += &format!(" {}", newer.version);
+                            mark += &format!(" {}", newer.id());
                             newer.program()
                         }
                         Err(e) if e.is::<Stop>() => return Err(e),
@@ -702,11 +702,15 @@ impl<'a> Server<'a> {
         env
     }
 
-    /// One that is new enough for the project. It is for other projects too, so
-    /// fetching it has nothing to do with what this run set.
+    /// One that is new enough for the project.
     fn newer_mise(&self, job: &Job<'_>, own: &Path, needs: &TooOld) -> Result<Fetched> {
         let mut env = self.own_environment();
         env.push(("TMPDIR".into(), job::temp_dir(job.id).into()));
+        let network = job
+            .env
+            .iter()
+            .filter(|(name, _)| mise::is_for_network(name));
+        env.extend(network.cloned());
         let mut fetching = Job {
             id: job.id,
             argv: vec![],
