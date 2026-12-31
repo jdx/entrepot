@@ -1,6 +1,10 @@
 /** Reading what a machine sent, and checking that it is from that machine. */
 
-export const MAX_BODY_BYTES = 16 * 1024;
+/** `report.rs` shortens the texts until a report fits. */
+export const MAX_BODY_BYTES = 64 * 1024;
+/** `config.rs` has these two as well. */
+const MOST_CHECKS = 100;
+const LONGEST_NAME = 200;
 export const FORMAT = 1;
 
 /** Comes before the report in what is signed. The same is in `report.rs`. */
@@ -94,13 +98,14 @@ export function parse(body: string, machine: string): Report | number {
   if (value.machine !== machine || !Number.isSafeInteger(at) || !Number.isSafeInteger(up)) {
     throw bad;
   }
-  if (typeof version !== "string" || !Array.isArray(checks) || checks.length > 100) throw bad;
+  if (typeof version !== "string" || !Array.isArray(checks) || checks.length > MOST_CHECKS) throw bad;
   const names = new Set<string>();
   for (const check of checks as Partial<Check>[]) {
     if (
       typeof check !== "object" ||
       check === null ||
       typeof check.name !== "string" ||
+      check.name.length > LONGEST_NAME ||
       typeof check.text !== "string" ||
       typeof check.certain !== "boolean" ||
       !["ok", "warn", "fail"].includes(check.state ?? "") ||
@@ -115,7 +120,8 @@ export function parse(body: string, machine: string): Report | number {
     up: up as number,
     version: plain(version, 40),
     checks: (checks as Check[]).map(({ name, state, text, certain }) => ({
-      name: plain(name, 80),
+      // As it is, or two could become the same. Mails clean it.
+      name,
       state,
       text: plain(text, 400),
       certain,

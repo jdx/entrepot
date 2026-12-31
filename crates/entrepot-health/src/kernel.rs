@@ -19,7 +19,7 @@ enum Reason {
 
 #[derive(Debug)]
 struct Kill {
-    /// Since the machine started.
+    /// Since the machine started, by the clock of `log_time`.
     at: Duration,
     reason: Reason,
 }
@@ -36,6 +36,8 @@ pub struct Kills {
     kills: VecDeque<Kill>,
     /// How many of them no accepted report contained.
     new: usize,
+    /// The log was read to its end once, so what comes now has just happened.
+    caught_up: bool,
 }
 
 impl Kills {
@@ -48,11 +50,12 @@ impl Kills {
             log,
             kills: VecDeque::new(),
             new: 0,
+            caught_up: false,
         })
     }
 
     pub fn count(&mut self) -> io::Result<Count> {
-        let now = since_start()?;
+        let now = log_time()?;
         // The kernel returns one record at a time, and none is longer.
         let mut record = [0; 8192];
         loop {
@@ -66,15 +69,23 @@ impl Kills {
                 Err(e) => return Err(e),
             }
         }
+        self.caught_up = true;
         Ok(self.recent(now))
     }
 
     fn add(&mut self, record: &str, now: Duration) {
-        // Those from before this process started are found again each time.
-        if let Some(kill) = parse(record).filter(|kill| kill.at + RECENT > now) {
-            self.kills.push_back(kill);
-            self.new += 1;
+        let Some(mut kill) = parse(record) else {
+            return;
+        };
+        if self.caught_up {
+            // The time in the log can be minutes off after months.
+            kill.at = now;
+        } else if kill.at + RECENT <= now {
+            // Those from before this process started are found again each time.
+            return;
         }
+        self.kills.push_back(kill);
+        self.new += 1;
     }
 
     fn recent(&mut self, now: Duration) -> Count {
@@ -118,13 +129,19 @@ fn parse(record: &str) -> Option<Kill> {
     Some(Kill { at, reason })
 }
 
-fn since_start() -> io::Result<Duration> {
+/// The clock closest to the one in the kernel's log. Neither is corrected by the
+/// time from the network, which adds up to minutes in a year.
+fn log_time() -> io::Result<Duration> {
+    since_start(libc::CLOCK_MONOTONIC_RAW)
+}
+
+fn since_start(clock: libc::clockid_t) -> io::Result<Duration> {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `time` is writable for the call.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut time) } != 0 {
+    if unsafe { libc::clock_gettime(clock, &raw mut time) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
@@ -132,7 +149,7 @@ fn since_start() -> io::Result<Duration> {
 
 /// How long this machine has been up, without the time that it slept.
 pub fn uptime() -> Duration {
-    since_start().unwrap_or_default()
+    since_start(libc::CLOCK_MONOTONIC).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -147,6 +164,7 @@ mod tests {
             log: File::open("/dev/null").unwrap(),
             kills: VecDeque::new(),
             new: 0,
+            caught_up: false,
         }
     }
 
@@ -179,6 +197,17 @@ mod tests {
         kills.reported();
         assert_eq!(kills.recent(at(1100)), both);
         assert_eq!(kills.recent(at(1200)), Count::default());
+    }
+
+    #[test]
+    fn a_new_kill_counts_whatever_time_the_log_gives() {
+        let mut kills = kills();
+        kills.count().unwrap();
+        kills.add(MACHINE, at(5000));
+        assert_eq!(kills.recent(at(5000)).machine, 1);
+        kills.reported();
+        assert_eq!(kills.recent(at(5599)).machine, 1);
+        assert_eq!(kills.recent(at(5600)).machine, 0);
     }
 
     #[test]

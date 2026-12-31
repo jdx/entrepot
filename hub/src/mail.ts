@@ -1,5 +1,6 @@
 /** Putting the news into words. */
 
+import { plain } from "./report.ts";
 import type { Item, News } from "./rules.ts";
 
 export interface Mail {
@@ -7,7 +8,23 @@ export interface Mail {
   text: string;
 }
 
-export function compose(news: News, timeZone: string): Mail {
+/** With names that fit in a mail. */
+function cleaned(news: News): News {
+  const clean = <T extends { check: string }>(item: T) => ({ ...item, check: plain(item.check, 80) });
+  return {
+    ...news,
+    fresh: news.fresh.map(clean),
+    over: news.over.map(clean),
+    reminder: news.reminder.map(clean),
+    first: news.first.map(({ machine, checks }) => ({
+      machine,
+      checks: checks.map((check) => ({ ...check, name: plain(check.name, 80) })),
+    })),
+  };
+}
+
+export function compose(raw: News, timeZone: string): Mail {
+  const news = cleaned(raw);
   const time = (at: number) =>
     new Intl.DateTimeFormat("en-US", {
       timeZone,

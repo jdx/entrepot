@@ -16,7 +16,7 @@ function check(name: string, state: State, text = "text", certain = false): Chec
 
 /** Machines that report each minute, and a hub that looks right after. */
 class World {
-  hub: Hub = { machines: {} };
+  hub: Hub = { machines: new Map() };
   now = NOON;
   up = 1_000_000;
   names = ["oak"];
@@ -50,7 +50,7 @@ class World {
       if (!found) continue;
       const mail = compose(found.news, ZONE);
       if (!this.works) continue;
-      found.sent();
+      found.sent(this.hub);
       this.subjects.push(mail.subject.replace("[entrepot] ", ""));
       this.texts.push(mail.text);
     }
@@ -248,10 +248,76 @@ test("one machine leads to ten mails a day, and the rest comes the next", () => 
   const bad = Array.from({ length: 12 }, (_, i) => check(`check ${i}`, "fail"));
   let count = 0;
   for (let i = 1; i <= bad.length; i++) count += world.minutes(2, ...bad.slice(0, i)).length;
-  assert.equal(count, 10);
+  // The first was about its first report.
+  assert.equal(count, 9);
+  assert.equal(world.hub.held, true);
   assert.match(world.text, /last mail about oak today/);
   world.now = NOON + 13 * HOUR;
-  assert.deepEqual(world.minutes(1, ...bad), ["oak: check 10 is failing, and 1 more"]);
+  assert.deepEqual(world.minutes(1, ...bad), ["oak: check 9 is failing, and 2 more"]);
+  assert.equal(world.hub.held, false);
+});
+
+test("a reminder counts, and doesn't come after the last mail of a day", () => {
+  const mails = (count: number) => {
+    const world = running(fine);
+    world.minutes(2, fail);
+    world.now = Date.UTC(2026, 0, 8, 13, 57);
+    world.minutes(1, fail);
+    const oak = world.hub.machines.get("oak");
+    assert.ok(oak);
+    oak.mails = { day: "2026-01-08", count };
+    return [world.minutes(10, fail), world.hub.machines.get("oak")?.mails?.count];
+  };
+  assert.deepEqual(mails(9), [["still open: oak: disk / is failing"], 10]);
+  assert.deepEqual(mails(10), [[], 10]);
+});
+
+test("reports with a gap between them aren't in a row", () => {
+  const world = running(fine);
+  world.minutes(1, fail);
+  world.silence(3);
+  assert.deepEqual(world.minutes(1, fail), []);
+  assert.deepEqual(world.minutes(1, fail), ["oak: disk / is failing"]);
+});
+
+test("the hour of a return begins with the return", () => {
+  const world = running(fine);
+  world.minutes(2, warn);
+  world.minutes(58, fine);
+  assert.deepEqual(world.minutes(60, warn), []);
+  assert.deepEqual(world.minutes(5, warn), ["oak: disk / needs a look"]);
+});
+
+test("one machine's checks can't reach another machine", () => {
+  const world = new World();
+  world.names = ["elm", "oak"];
+  const odd = ["__proto__", "constructor", "toString"].map((name) => check(name, "ok"));
+  const report = (name: string, ...checks: Check[]) => {
+    const value = { at: world.now, up: 1_000_000, version: "1", checks };
+    assert.equal(receive(world.hub, name, value, world.now), undefined);
+  };
+  const minutes = (count: number, ...oak: Check[]) => {
+    const before = world.subjects.length;
+    for (let i = 0; i < count; i++) {
+      report("elm", ...odd);
+      report("oak", ...oak);
+      world.silence(1);
+    }
+    return world.subjects.slice(before);
+  };
+  world.now += MINUTE;
+  minutes(10, fine);
+  assert.equal(Object.hasOwn(Object.prototype, "ended"), false);
+  assert.deepEqual(minutes(2, fail), ["oak: disk / is failing"]);
+});
+
+test("names that look the same stay apart, and are cleaned in mails", () => {
+  const good = check("a b Bcc: c", "ok");
+  const world = running(good);
+  const bad = check("a  b\nBcc: c", "fail");
+  assert.deepEqual(world.minutes(2, bad, good), ["oak: a b Bcc: c is failing"]);
+  assert.match(world.text, /- oak, a b Bcc: c: text/);
+  assert.doesNotMatch(world.text, /\nBcc/);
 });
 
 test("a machine that is taken over can't fill the storage", () => {
@@ -260,12 +326,12 @@ test("a machine that is taken over can't fill the storage", () => {
     const checks = Array.from({ length: 100 }, (_, n) => check(`${i}.${n}`, "fail", "x", true));
     world.minutes(1, ...checks);
   }
-  assert.ok(Object.keys(world.hub.machines.oak?.problems ?? {}).length <= 201);
+  assert.ok((world.hub.machines.get("oak")?.problems.size ?? 999) <= 201);
 });
 
 test("a machine that is taken out of the settings is forgotten", () => {
   const world = running(fine);
   world.names = [];
   assert.deepEqual(world.silence(10), []);
-  assert.deepEqual(world.hub.machines, {});
+  assert.equal(world.hub.machines.size, 0);
 });

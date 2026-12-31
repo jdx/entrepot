@@ -56,7 +56,7 @@ impl Space {
         if all == 0 {
             return 100;
         }
-        (self.used as f64 / all as f64 * 100.0).ceil() as u8
+        (u128::from(self.used) * 100).div_ceil(u128::from(all)) as u8
     }
 
     pub fn below(&self, bytes: u64) -> bool {
@@ -253,6 +253,23 @@ impl Walk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn percentages_round_up_only_what_is_not_whole() {
+        let percent = |used, free| {
+            let (total, files) = (used + free, 1.0);
+            let space = Space {
+                used,
+                free,
+                total,
+                files,
+            };
+            space.percent()
+        };
+        assert_eq!(percent(55 << 30, 45 << 30), 55);
+        assert_eq!(percent((55 << 30) + 1, 45 << 30), 56);
+        assert_eq!((percent(0, 0), percent(1, 0)), (100, 100));
+    }
 
     #[test]
     fn filesystems_are_told_apart() {

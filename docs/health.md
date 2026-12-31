@@ -10,7 +10,7 @@ You need a domain on Cloudflare that [may send mail](https://developers.cloudfla
 
 In a checkout of entrepot, copy `hub/wrangler.example.jsonc` to `hub/wrangler.jsonc`, change what is marked, and run `mise run hub:deploy`. Do that again to add or remove a machine. The file contains no secrets.
 
-`https://<your address>/` answers `works` while the hub looks at the machines every minute and its last mail went out. Let something outside Cloudflare ask it now and then. It says `doesn't work` until the first report came.
+`https://<your address>/` answers `works` while the hub looks at the machines every minute and its last mail went out. Let something outside Cloudflare ask it now and then. Right after the first deployment it says `doesn't work` for a minute. It speaks only for the hub, so it can say `works` before any machine has reported.
 
 ## Set up a machine
 
@@ -40,7 +40,7 @@ machine = "oak"
 [memory]
 warn_below = "8GiB"
 
-[disk."/"]
+[disk."/"]              # where a disk is mounted; any other path is a warning
 warn_at = 85            # percent, as `df` counts; these are the defaults
 fail_at = 92
 hint = "To clean up: tidy" # added to the mail
@@ -53,7 +53,7 @@ hint = "Start it with systemctl"
 ignore = ["flaky.service"]
 ```
 
-Leave out what you don't want. A check that can't be carried out is a warning.
+Leave out what you don't want. A check that can't be carried out is a warning. All of them together get 30 seconds, and there can be up to 100.
 
 ## When you get a mail
 

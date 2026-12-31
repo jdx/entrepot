@@ -50,7 +50,7 @@ test("whatever isn't signed by the machine is refused", async () => {
   assert.deepEqual(await send(example.body, { "Entrepot-Signature": "" }), refused);
   assert.deepEqual(await send(example.body, { "Entrepot-Signature": "?" }), refused);
   assert.deepEqual(await send(example.body, { "Entrepot-Signature": "AAAA" }), refused);
-  assert.equal((await send("x".repeat(20_000))).status, 413);
+  assert.equal((await send("x".repeat(70_000))).status, 413);
 });
 
 test("a machine can't report for another one", () => {
@@ -68,6 +68,7 @@ test("broken reports are refused", () => {
     JSON.stringify({ ...good, checks: [{ name: "a" }] }),
     JSON.stringify({ ...good, checks: [good.checks[0], good.checks[0]] }),
     JSON.stringify({ ...good, checks: [null] }),
+    JSON.stringify({ ...good, checks: [{ ...good.checks[0], name: "x".repeat(201) }] }),
   ];
   for (const body of bad) assert.throws(() => parse(body, "oak"), /isn't a report/, body);
   assert.equal(parse(JSON.stringify({ ...good, format: 2 }), "oak"), 2);

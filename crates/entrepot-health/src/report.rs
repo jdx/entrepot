@@ -16,6 +16,12 @@ const FORMAT: u32 = 1;
 /// nothing else.
 const PURPOSE: &str = "entrepot health report\n";
 
+/// The hub refuses a longer report. `report.ts` has the same.
+const LONGEST: usize = 64 << 10;
+
+/// The hub cuts longer texts.
+const LONGEST_TEXT: usize = 400;
+
 #[derive(Serialize)]
 struct Report<'a> {
     format: u32,
@@ -63,14 +69,26 @@ impl Sender {
 
     /// The report and its signature.
     fn write(&self, checks: &[Check], now: Duration, up: Duration) -> Result<(String, String)> {
-        let report = serde_json::to_string(&Report {
-            format: FORMAT,
-            machine: &self.machine,
-            version: env!("CARGO_PKG_VERSION"),
-            at: now.as_millis() as u64,
-            up: up.as_secs(),
-            checks,
-        })?;
+        let mut checks = checks.to_vec();
+        let mut longest = LONGEST_TEXT;
+        // The names alone always fit, because the configuration limits them.
+        let report = loop {
+            for check in &mut checks {
+                shorten(&mut check.text, longest);
+            }
+            let report = serde_json::to_string(&Report {
+                format: FORMAT,
+                machine: &self.machine,
+                version: env!("CARGO_PKG_VERSION"),
+                at: now.as_millis() as u64,
+                up: up.as_secs(),
+                checks: &checks,
+            })?;
+            if report.len() <= LONGEST || longest == 0 {
+                break report;
+            }
+            longest /= 2;
+        };
         let signature = self.key.sign(format!("{PURPOSE}{report}").as_bytes())?;
         Ok((report, signature))
     }
@@ -107,6 +125,15 @@ impl Sender {
     }
 }
 
+fn shorten(text: &mut String, longest: usize) {
+    if text.chars().count() > longest {
+        *text = text.chars().take(longest.saturating_sub(1)).collect();
+        if longest > 0 {
+            text.push('…');
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,6 +142,32 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
     use std::path::Path;
+
+    #[test]
+    fn the_largest_report_fits() {
+        let config = "send_to = \"https://report.example.com\"\nmachine = \"oak\"\n[memory]";
+        let (_, key) = Key::generate().unwrap();
+        let sender = Sender::new(&Config::parse(config).unwrap(), key);
+        let write = |text: &str| {
+            let check = |n: usize| Check {
+                // Quotes take twice the space.
+                name: format!("{n:03}{}", "\"".repeat(197)),
+                state: State::Fail,
+                text: text.to_owned(),
+                certain: false,
+            };
+            let checks: Vec<_> = (0..100).map(check).collect();
+            let time = Duration::from_secs(1);
+            let (body, _) = sender.write(&checks, time, time).unwrap();
+            assert!(body.len() <= LONGEST, "{}", body.len());
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["checks"].as_array().unwrap().len(), 100);
+            assert_eq!(body["checks"][99]["name"], checks[99].name);
+            body["checks"][99]["text"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(write("short"), "short");
+        assert!(write(&"🌳".repeat(1000)).ends_with('…'));
+    }
 
     /// The hub's tests check the same file. To make it again, delete it, and run
     /// the tests here before those.

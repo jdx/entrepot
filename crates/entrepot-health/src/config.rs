@@ -6,6 +6,10 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// The hub takes no more in one report. `report.ts` has these two as well.
+const MOST_CHECKS: usize = 100;
+const LONGEST_NAME: usize = 200;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -96,15 +100,33 @@ impl Config {
                 path.display()
             );
         }
+        let count = usize::from(config.memory.is_some())
+            + config.disk.len()
+            + config.service.len()
+            + usize::from(config.failed_services.is_some());
+        ensure!(count > 0, "there is nothing to check");
         ensure!(
-            config.memory.is_some()
-                || !config.disk.is_empty()
-                || !config.service.is_empty()
-                || config.failed_services.is_some(),
-            "there is nothing to check"
+            count <= MOST_CHECKS,
+            "there are {count} checks, but the hub takes at most {MOST_CHECKS}"
         );
+        let disks = config.disk.keys().map(|path| disk_name(path));
+        for name in disks.chain(config.service.keys().map(|name| service_name(name))) {
+            ensure!(
+                name.len() <= LONGEST_NAME && !name.contains(char::is_control),
+                "the name {name:?} is longer than {LONGEST_NAME} bytes or has control characters"
+            );
+        }
         Ok(config)
     }
+}
+
+/// What the check is called in reports.
+pub fn disk_name(path: &Path) -> String {
+    format!("disk {}", path.display())
+}
+
+pub fn service_name(name: &str) -> String {
+    format!("service {name}")
 }
 
 #[cfg(test)]
@@ -147,6 +169,14 @@ mod tests {
         assert!(error(&format!("{http}[memory]")).contains("https://"));
         let name = START.replace("oak", "Oak tree");
         assert!(error(&format!("{name}[memory]")).contains("small letters"));
+        let services = |count| {
+            let one = |n| format!("[service.s{n}]\nunit = \"a.service\"\n");
+            format!("{START}{}", (0..count).map(one).collect::<String>())
+        };
+        assert!(Config::parse(&services(100)).is_ok());
+        assert!(error(&services(101)).contains("at most 100"));
+        let long = format!("{START}[disk.\"/{}\"]", "a".repeat(200));
+        assert!(error(&long).contains("longer than 200"));
         let limits = "[disk.\"/\"]\nwarn_at = 95";
         assert!(error(&format!("{START}{limits}")).contains("wrong way round"));
     }

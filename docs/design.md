@@ -179,7 +179,7 @@ The worker never connects back, and gets no credentials unless one is named with
 - **The machine compares, and the hub decides about mails.** Another limit or check needs no change in the hub. The hub needs to know only names and keys.
 - **What can't be checked is a warning,** and a check that vanishes while it fails is called "no longer checked", not "fine".
 - **Silence is noticed by the hub.** If the hub itself was down, it counts from its return, or it would call every machine silent.
-- **Nothing is marked as mailed before the mail is out.** The hub works out the news from what was mailed and what is the case now. If a mail fails, the next one, a minute later, has the state by then, and also what is over by then. A mail can come twice if the hub is stopped at the wrong moment.
+- **Nothing is marked as mailed before the mail is out.** The hub works out the news from what was mailed and what is the case now. If a mail fails, the next one, a minute later, has the state by then, and also what is over by then. If nobody says for 10 seconds whether a mail went out, the hub waits up to 5 minutes for the answer before it sends another. A mail can come twice if the hub is stopped at the wrong moment.
 - **Reports are signed, not only sent with a password.** The hub knows only public keys, so its settings hold no secrets, and a report can't be changed or sent again. The type of key, P-256, is one that TPMs and Apple's Secure Enclave have too.
 - **Each report names its format,** because machines and hub aren't updated together. The hub tells "can't be read" from "silent".
 

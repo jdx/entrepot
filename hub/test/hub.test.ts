@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { Hub, type Storage } from "../src/hub.ts";
 import type { Mail } from "../src/mail.ts";
+import type { Hub as State } from "../src/rules.ts";
 
 class Memory implements Storage {
   values = new Map<string, unknown>();
@@ -19,6 +20,8 @@ class Memory implements Storage {
     this.alarm = at;
   }
 }
+
+const stored = (storage: Memory) => storage.values.get("hub") as State;
 
 const NOW = Date.UTC(2026, 0, 7, 12);
 const settings = { machines: ["oak"], timeZone: "UTC" };
@@ -68,9 +71,90 @@ test("a report that comes while a mail is sent isn't lost", async () => {
   await new Promise((resolve) => setTimeout(resolve, 20));
   done();
   await Promise.all([look, report]);
-  const { machines } = storage.values.get("hub") as { machines: Record<string, unknown> };
-  const oak = machines.oak as { at: number; greeted: boolean };
-  assert.deepEqual([oak.at, oak.greeted], [NOW + 60_000, true]);
+  const oak = stored(storage).machines.get("oak");
+  assert.deepEqual([oak?.at, oak?.greeted], [NOW + 60_000, true]);
+});
+
+/** Lets everything run that waits for nothing. */
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+/** A hub whose first mail got no answer in time. */
+async function unanswered() {
+  const storage = new Memory();
+  const answers: { yes: () => void; no: (error: Error) => void }[] = [];
+  const hub = new Hub(storage, settings, () => new Promise<void>((yes, no) => answers.push({ yes, no })));
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await hub.report("oak", body(NOW), NOW);
+    const look = hub.look(NOW);
+    await settle();
+    mock.timers.tick(10_000);
+    await look;
+  } finally {
+    mock.timers.reset();
+  }
+  assert.equal(await hub.works(NOW), false);
+  await hub.report("oak", body(NOW + 60_000), NOW + 60_000);
+  await hub.look(NOW + 60_000);
+  assert.equal(answers.length, 1, "it waits for the answer");
+  return { storage, hub, answers };
+}
+
+test("a mail that gets through late isn't sent twice", async () => {
+  const { storage, hub, answers } = await unanswered();
+  answers[0]?.yes();
+  await settle();
+  await hub.look(NOW + 120_000);
+  assert.equal(answers.length, 1);
+  const oak = stored(storage).machines.get("oak");
+  assert.deepEqual([oak?.at, oak?.greeted, oak?.mails?.count], [NOW + 60_000, true, 1]);
+  assert.equal(await hub.works(NOW + 120_000), true);
+});
+
+test("a mail that is refused late, or never answered, is sent again", async () => {
+  for (const [refuse, at] of [
+    [true, NOW + 120_000],
+    [false, NOW + 300_000],
+  ] as const) {
+    const { hub, answers } = await unanswered();
+    if (refuse) answers[0]?.no(new Error("no"));
+    await settle();
+    const look = hub.look(at);
+    await settle();
+    assert.equal(answers.length, 2);
+    answers[1]?.yes();
+    await look;
+    assert.equal(await hub.works(at), true);
+  }
+});
+
+test("a failed mail about a machine that is gone doesn't matter", async () => {
+  const storage = new Memory();
+  const fails = async () => {
+    throw new Error("no");
+  };
+  const hub = new Hub(storage, settings, fails);
+  await hub.report("oak", body(NOW), NOW);
+  await hub.look(NOW);
+  assert.equal(await hub.works(NOW), false);
+  const without = new Hub(storage, { ...settings, machines: [] }, fails);
+  await without.look(NOW + 60_000);
+  assert.equal(await without.works(NOW + 60_000), true);
+});
+
+test("an alarm fails only if there won't be another", async () => {
+  const storage = new Memory();
+  const hub = new Hub(storage, settings, async () => {});
+  storage.get = async () => {
+    throw new Error("can't read");
+  };
+  await hub.alarm(NOW);
+  assert.equal(storage.alarm, NOW + 60_000);
+  storage.alarm = null;
+  storage.setAlarm = async () => {
+    throw new Error("can't set");
+  };
+  await assert.rejects(hub.alarm(NOW), /can't set/);
 });
 
 test("another format is refused with the reason", async () => {

@@ -26,6 +26,8 @@ export class Hub {
   #settings: Settings;
   #send: (mail: Mail) => Promise<unknown>;
   #last: Promise<void> = Promise.resolve();
+  /** When a mail was handed over that nobody has confirmed or refused yet. */
+  #pending: number | undefined;
 
   constructor(storage: Storage, settings: Settings, send: (mail: Mail) => Promise<unknown>) {
     this.#storage = storage;
@@ -58,6 +60,17 @@ export class Hub {
     return this.#turn(() => this.#look(now));
   }
 
+  /** The alarm. Fails if there won't be another one, so that Cloudflare tries
+   * again. */
+  async alarm(now: number): Promise<void> {
+    try {
+      await this.look(now);
+    } catch (error) {
+      console.error("could not look", String(error));
+      if ((await this.#storage.getAlarm()) === null) throw error;
+    }
+  }
+
   async #report(machine: string, body: string, now: number): Promise<void> {
     await this.wake(now);
     const report = parse(body, machine);
@@ -81,15 +94,45 @@ export class Hub {
     const found = look(state, this.#settings.machines, now, this.#settings.timeZone);
     // Before the mail, which can take a while and fail.
     await this.#save(state);
-    if (!found) return;
+    if (!found) {
+      // What a failed mail was about can be gone, with its machine.
+      if (!state.held && (await this.#storage.get<boolean>("unsent"))) {
+        await this.#storage.put("unsent", false);
+      }
+      return;
+    }
+    // The last mail may still get through, and this one would repeat it.
+    if (this.#pending !== undefined && now - this.#pending < LATE) return;
+
+    let late = false;
+    this.#pending = now;
+    const over = () => {
+      if (this.#pending === now) this.#pending = undefined;
+    };
+    const sending = (async () => this.#send(compose(found.news, this.#settings.timeZone)))();
+    sending
+      .then(async () => {
+        if (late) await this.#turn(() => this.#sent(found.sent));
+      })
+      .catch((error) => {
+        if (late) console.error("could not send", String(error));
+      })
+      .finally(over);
     try {
-      await inTime(this.#send(compose(found.news, this.#settings.timeZone)));
+      await inTime(sending);
     } catch (error) {
+      late = true;
       console.error("could not send", String(error));
       await this.#storage.put("unsent", true);
       return;
     }
-    found.sent();
+    over();
+    await this.#sent(found.sent);
+  }
+
+  async #sent(sent: (state: State) => void): Promise<void> {
+    const state = await this.#load();
+    sent(state);
     await this.#save(state);
     await this.#storage.put("unsent", false);
   }
@@ -103,7 +146,7 @@ export class Hub {
   }
 
   async #load(): Promise<State> {
-    return (await this.#storage.get<State>("hub")) ?? { machines: {} };
+    return (await this.#storage.get<State>("hub")) ?? { machines: new Map() };
   }
 
   #save(state: State): Promise<void> {

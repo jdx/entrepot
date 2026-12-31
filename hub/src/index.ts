@@ -43,13 +43,8 @@ export class HubObject extends DurableObject<Env> {
     return this.#hub.works(Date.now());
   }
 
-  override async alarm() {
-    try {
-      await this.#hub.look(Date.now());
-    } catch (error) {
-      // The next look is planned already.
-      console.error("could not look", String(error));
-    }
+  override alarm() {
+    return this.#hub.alarm(Date.now());
   }
 }
 

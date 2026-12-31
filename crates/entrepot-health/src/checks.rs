@@ -1,6 +1,6 @@
 //! The checks themselves. One that can't be carried out is a warning, never fine.
 
-use crate::config::{Config, Disk, FailedServices, Memory, Service};
+use crate::config::{self, Config, Disk, FailedServices, Memory, Service};
 use crate::kernel::{Count, Kills};
 use entrepot_core::size::Size;
 use entrepot_worker::disk::Space;
@@ -8,13 +8,20 @@ use entrepot_worker::machine;
 use jdx_err::{Context as _, Result, bail, ensure};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
+use std::fs;
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// For all checks together, so that a report comes each minute even if nothing
+/// answers.
+const ALL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,7 +41,7 @@ impl fmt::Display for State {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Check {
     pub name: String,
     pub state: State,
@@ -78,6 +85,7 @@ impl Checks {
     }
 
     pub fn all(&mut self) -> Vec<Check> {
+        let end = Instant::now() + ALL;
         let mut all = Vec::new();
         if let Some(limits) = &self.config.memory {
             let kills = match &mut self.kills {
@@ -87,21 +95,21 @@ impl Checks {
             all.push(memory(limits, machine::memory(), kills));
         }
         for (path, limits) in &self.config.disk {
-            let name = format!("disk {}", path.display());
+            let name = config::disk_name(path);
             let outcome = attempt(
                 self.disks
-                    .space(path)
+                    .space(path, end)
                     .and_then(|space| disk(&space, limits)),
             );
             all.push(Check::new(name, outcome).hint(limits.hint.as_ref()));
         }
         for (name, service) in &self.config.service {
-            let outcome = attempt(running(service));
-            let name = format!("service {name}");
+            let outcome = attempt(running(service, end));
+            let name = config::service_name(name);
             all.push(Check::new(name, outcome).hint(service.hint.as_ref()));
         }
         if let Some(limits) = &self.config.failed_services {
-            all.push(Check::new("failed services", attempt(failed(limits))));
+            all.push(Check::new("failed services", attempt(failed(limits, end))));
         }
         all
     }
@@ -114,31 +122,31 @@ impl Checks {
     }
 }
 
+/// How long one of the checks may take.
+fn left(end: Instant, limit: Duration) -> Result<Duration> {
+    let left = end.saturating_duration_since(Instant::now());
+    ensure!(!left.is_zero(), "the checks before it took too long");
+    Ok(left.min(limit))
+}
+
 fn attempt(outcome: Result<(State, String)>) -> (State, String) {
     outcome.unwrap_or_else(|e| (State::Warn, format!("this can't be checked: {e:#}")))
 }
 
 fn memory(limits: &Memory, memory: Option<machine::Memory>, kills: Result<Count, String>) -> Check {
     let name = "memory";
-    let Some(memory) = memory else {
-        return Check::new(name, (State::Warn, "this can't be checked".to_owned()));
-    };
-    let available = format!(
-        "{} of {} are available",
-        Size(memory.available),
-        Size(memory.total)
-    );
-    let count = match kills {
-        Ok(count) => count,
-        Err(error) => {
-            let text = format!("the kernel's log can't be read: {error}. {available}");
-            return Check::new(name, (State::Warn, text));
-        }
-    };
-    if count.machine > 0 {
+    let available = memory.as_ref().map(|memory| {
+        let (available, total) = (Size(memory.available), Size(memory.total));
+        format!("{available} of {total} are available")
+    });
+    // Before anything that can't be checked, which would hide it.
+    if let Ok(count) = &kills
+        && count.machine > 0
+    {
         let killed = programs(count.machine);
+        let now = available.map_or(String::new(), |available| format!(" Now {available}."));
         let text = format!(
-            "no memory was left, and the kernel killed {killed}. Now {available}. \
+            "no memory was left, and the kernel killed {killed}.{now} \
              `journalctl -k -g oom-kill` shows which"
         );
         return Check {
@@ -146,6 +154,16 @@ fn memory(limits: &Memory, memory: Option<machine::Memory>, kills: Result<Count,
             ..Check::new(name, (State::Fail, text))
         };
     }
+    let (Some(memory), Some(available)) = (memory, available) else {
+        return Check::new(name, (State::Warn, "this can't be checked".to_owned()));
+    };
+    let count = match kills {
+        Ok(count) => count,
+        Err(error) => {
+            let text = format!("the kernel's log can't be read: {error}. {available}");
+            return Check::new(name, (State::Warn, text));
+        }
+    };
     let low = |limit: Size| memory.available < limit.0;
     if limits.warn_below.is_some_and(low) {
         return Check::new(name, (State::Warn, format!("only {available}")));
@@ -179,8 +197,13 @@ fn small_thread() -> thread::Builder {
 struct Disks(BTreeMap<PathBuf, Receiver<io::Result<Space>>>);
 
 impl Disks {
-    fn space(&mut self, path: &Path) -> Result<Space> {
-        self.ask(path, Duration::from_secs(5), Space::of)
+    fn space(&mut self, path: &Path, end: Instant) -> Result<Space> {
+        // Without its disk, a directory is part of another one.
+        if cfg!(target_os = "linux") {
+            let mounts = fs::read("/proc/self/mountinfo").context("can't list the disks")?;
+            ensure!(mounted(&mounts, path), "no disk is mounted there");
+        }
+        self.ask(path, left(end, Duration::from_secs(5))?, Space::of)
     }
 
     /// Nothing can end the question to a network disk that is gone. So a thread
@@ -213,6 +236,65 @@ impl Disks {
     }
 }
 
+/// Whether a disk is mounted at exactly this path. Reads only the kernel's list,
+/// because the disk itself may not answer.
+fn mounted(list: &[u8], path: &Path) -> bool {
+    struct Mount<'a> {
+        id: &'a [u8],
+        parent: &'a [u8],
+        device: &'a [u8],
+        /// The directory of the disk that is shown.
+        root: PathBuf,
+        at: PathBuf,
+    }
+    let mounts: Vec<_> = list
+        .split(|b| *b == b'\n')
+        .filter_map(|line| {
+            let mut fields = line.split(|b| *b == b' ');
+            Some(Mount {
+                id: fields.next()?,
+                parent: fields.next()?,
+                device: fields.next()?,
+                root: unescape(fields.next()?),
+                at: unescape(fields.next()?),
+            })
+        })
+        .collect();
+    // systemd's `ProtectHome=read-only` puts `/home` over itself to protect it.
+    // That is no disk of its own.
+    let itself = |mount: &Mount| {
+        mounts.iter().any(|parent| {
+            parent.id == mount.parent
+                && parent.device == mount.device
+                && mount
+                    .at
+                    .strip_prefix(&parent.at)
+                    .is_ok_and(|rest| parent.root.join(rest) == mount.root)
+        })
+    };
+    mounts
+        .iter()
+        .any(|mount| mount.at == path && !itself(mount))
+}
+
+/// The kernel writes spaces and the like as `\040`.
+fn unescape(field: &[u8]) -> PathBuf {
+    let mut bytes = Vec::with_capacity(field.len());
+    let mut rest = field;
+    while let Some((&first, others)) = rest.split_first() {
+        let code = others.get(..3).filter(|_| first == b'\\');
+        let code = code.and_then(|code| std::str::from_utf8(code).ok());
+        if let Some(byte) = code.and_then(|code| u8::from_str_radix(code, 8).ok()) {
+            bytes.push(byte);
+            rest = &others[3..];
+        } else {
+            bytes.push(first);
+            rest = others;
+        }
+    }
+    OsString::from_vec(bytes).into()
+}
+
 fn disk(space: &Space, limits: &Disk) -> Result<(State, String)> {
     ensure!(space.total > 0, "this isn't a disk");
     let percent = space.percent();
@@ -234,14 +316,10 @@ fn disk(space: &Space, limits: &Disk) -> Result<(State, String)> {
     Ok((state(percent), format!("{percent}% full, {free} free")))
 }
 
-fn running(service: &Service) -> Result<(State, String)> {
+fn running(service: &Service, end: Instant) -> Result<(State, String)> {
     let unit = &service.unit;
-    let shown = systemctl(&[
-        "show",
-        "--property=LoadState,ActiveState,Result",
-        "--",
-        unit,
-    ])?;
+    let property = "--property=LoadState,ActiveState,Result";
+    let shown = systemctl(&["show", property, "--", unit], end)?;
     Ok(judge(unit, &shown))
 }
 
@@ -263,14 +341,12 @@ fn judge(unit: &str, shown: &str) -> (State, String) {
     }
 }
 
-fn failed(limits: &FailedServices) -> Result<(State, String)> {
-    let list = systemctl(&[
-        "list-units",
-        "--state=failed",
-        "--plain",
-        "--no-legend",
-        "--full",
-    ])?;
+fn failed(limits: &FailedServices, end: Instant) -> Result<(State, String)> {
+    let form = ["--plain", "--no-legend", "--full"];
+    let list = systemctl(
+        &[&["list-units", "--state=failed"], &form[..]].concat(),
+        end,
+    )?;
     let names: Vec<_> = list
         .lines()
         .filter_map(|line| line.split_whitespace().next())
@@ -289,10 +365,10 @@ fn failed(limits: &FailedServices) -> Result<(State, String)> {
     })
 }
 
-fn systemctl(args: &[&str]) -> Result<String> {
+fn systemctl(args: &[&str], end: Instant) -> Result<String> {
     let mut command = Command::new("systemctl");
     command.args(args).arg("--no-pager").env("LC_ALL", "C");
-    output(&mut command, Duration::from_secs(10))
+    output(&mut command, left(end, Duration::from_secs(10))?)
 }
 
 fn output(command: &mut Command, limit: Duration) -> Result<String> {
@@ -379,9 +455,48 @@ mod tests {
     }
 
     #[test]
+    fn a_kill_is_reported_without_the_numbers() {
+        let failed = memory(&Memory::default(), None, count(2, 0));
+        assert_eq!(failed.state, State::Fail);
+        assert!(failed.certain && failed.text.contains("killed 2 programs. `journalctl"));
+        let unknown = memory(&Memory::default(), None, count(0, 0));
+        assert_eq!(unknown.state, State::Warn);
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(20)
+    }
+
+    #[test]
+    fn all_checks_together_have_a_limit() {
+        let second = Duration::from_secs(1);
+        assert_eq!(left(soon(), second).unwrap(), second);
+        assert!(left(soon(), second * 60).unwrap() <= second * 20);
+        let service = Service {
+            unit: "a.service".to_owned(),
+            hint: None,
+        };
+        let late = running(&service, Instant::now()).unwrap_err();
+        assert!(late.to_string().contains("took too long"));
+    }
+
+    #[test]
+    fn a_directory_without_its_disk_is_no_disk() {
+        let list = b"20 1 8:1 / / rw - ext4 /dev/a rw\n\
+            21 20 8:2 / /data\\040two rw - ext4 /dev/b rw\n\
+            22 20 8:1 /home /home ro - ext4 /dev/a rw\n\
+            23 20 8:1 /@srv /srv rw - btrfs /dev/a rw\n";
+        let mounted = |path: &str| mounted(list, Path::new(path));
+        assert!(mounted("/") && mounted("/data two") && mounted("/data two/"));
+        assert!(!mounted("/data") && !mounted("/mnt"));
+        // Only made read-only, and another part of the same disk.
+        assert!(!mounted("/home") && mounted("/srv"));
+    }
+
+    #[test]
     fn what_cannot_be_checked_is_not_fine() {
         assert_eq!(check_memory(20, Err("no".into())).state, State::Warn);
-        let space = Disks::default().space(Path::new("/does/not/exist"));
+        let space = Disks::default().space(Path::new("/does/not/exist"), soon());
         let (state, text) = attempt(space.and_then(|space| disk(&space, &limits(85, 92))));
         assert_eq!(state, State::Warn);
         assert!(text.contains("can't be checked"), "{text}");
@@ -397,7 +512,7 @@ mod tests {
 
     #[test]
     fn a_disk_is_compared_with_its_limits() {
-        let space = Disks::default().space(Path::new("/")).unwrap();
+        let space = Disks::default().space(Path::new("/"), soon()).unwrap();
         let state = |warn, fail| disk(&space, &limits(warn, fail)).unwrap().0;
         assert_eq!(state(0, 0), State::Fail);
         assert_eq!(state(0, 100), State::Warn);
