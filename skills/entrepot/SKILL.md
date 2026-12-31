@@ -38,6 +38,10 @@ account. Don't use it for code from strangers, such as a reproduction from an is
 - Never report a failure of entrepot as a passed or failed test. Read the message, fix the
   cause or try again, or run the command locally if that is safe to repeat.
 - If a program is missing, the project has to declare it, for example in `mise.toml`.
+- If the worker's mise is older than the project's `min_version`, entrepot fetches a newer
+  one for its own runs and says so. Don't lower `min_version` or update mise on the worker
+  for that. Only if fetching fails does the run end with 125, before the command starts. Try
+  again, and if that doesn't help, tell the user which worker needs a newer mise.
 - Files that Git ignores aren't sent. entrepot names some of them, but not all: it leaves out
   `node_modules`, Cargo's `target` and caches, and shortens a long list. With `--quiet` it
   names none. If a command misses a file, check with `git check-ignore PATH` and add

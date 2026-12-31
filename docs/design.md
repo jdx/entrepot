@@ -57,6 +57,7 @@ Everything is in one directory, `~/.cache/entrepot` unless configured otherwise:
 bin/                  entrepot itself, one file for each build of it
 locks/  queue/        who uses what, and who is next
 trash/                what is being deleted
+mise/<version>/       a newer mise than the worker's own, for projects that need one
 notes/ disk ...       what the next run should be told, and how full the disk was
 projects/<project>/
   git/                Git objects, shared by the project's copies
@@ -72,13 +73,23 @@ Commands get a temporary directory of their own, `/tmp/entrepot-<id>`, which is 
 
 ## Which worker
 
-Without options, it is the one in the configuration. `--needs macos` takes one of those that the configuration says run macOS. A worktree stays on the one it used before, because its build output is there. A new one goes to the machine where the fewest runs have a slot or wait for one. A run that still waits for another one in its own worktree doesn't count, since it can't use a slot yet. If a machine can't be reached or doesn't get ready, entrepot says so and takes another one, where the worktree then stays. Once a machine is ready, the run stays there, because the command may have started.
+Without options, it is the one in the configuration. `--needs macos` takes one of those that the configuration says run macOS. A worktree stays on the one it used before, because its build output is there. A new one goes to the machine where the fewest runs have a slot or wait for one. A run that still waits for another one in its own worktree doesn't count, since it can't use a slot yet. If a machine can't be reached or doesn't get ready, entrepot says so and takes another one, where the worktree then stays. The same happens if the project needs a newer mise than the machine has and entrepot can't fetch it. Otherwise the run stays on a machine that is ready, because the command may have started.
 
 ## The environment
 
 A command gets the worker account's basic variables, such as `HOME` and `PATH`, plus those from here that are known to be options: `RUSTFLAGS`, `RUST_*`, `CARGO_TARGET_*_RUSTFLAGS`, `CARGO_PROFILE_*`, `CI`, `LANG` and similar. Leaving `RUSTFLAGS="-D warnings"` behind silently would be a wrong pass; sending everything would send credentials. Others are sent with `--env`.
 
 If the project has a [mise](https://mise.jdx.dev) configuration and the worker has mise, tools are installed beforehand and the command runs under `mise exec`. Installing is a separate step, so that a failed download isn't reported as a failed command. `mise exec` itself can fail too, for example because the tools were deleted since. entrepot then installs them again and tries once more. If mise still doesn't get as far as the command, entrepot says that the command wasn't started.
+
+**If the worker's mise is older than the project's `min_version`, entrepot fetches a newer one** into its own directory and uses that for the run. Projects often raise `min_version` within hours of a release of mise, before the machines are updated, and mise may belong to `root` there. The machine's own mise is never changed.
+
+- **mise says whether it is too old.** entrepot reads `min_version` from the project's configuration files, and only if one of them asks for more than the worker has does it ask mise. Not every file has to count: `mise.ci.toml` doesn't without `MISE_ENV=ci`. A soft minimum is a recommendation, so nothing is fetched for it. Without a `min_version`, this costs nothing, and otherwise one call of `mise --version`.
+- **mise also checks what is fetched.** A copy of the worker's mise runs `mise self-update` to the version that the project names, so it is as authentic as any update of mise. Naming the version makes mise take a release that is less than a day old, which it skips otherwise. If that number was never released, the newest one that mise takes by itself will do, if it is new enough. A script in the place of mise isn't copied, since it would update the mise that it starts.
+- **It is used for everything:** to trust the configuration, to install the tools and to run the command. It also comes first in the command's `PATH`, so a task that calls `mise` gets it too.
+- **It has its own data directory** and shares only the tools and plugins with the account. mise points the account's shims and command wrappers to whichever mise ran last, so they would break when this one is deleted.
+- **One run fetches it, and others wait for that.** It gets its final name only when it is complete and has said its version, so nothing that was interrupted is ever used. Later runs use the newest that is there.
+
+If it can't be fetched, the command isn't started, and the message has both versions.
 
 Only tools that the project declares are installed. When a command ends with 127, entrepot adds that the project has to declare the missing program. Installing it on the worker by hand would help until the next machine.
 
@@ -121,7 +132,7 @@ The command's exit code is passed through. If a signal ended it, the code is 128
 
 A command can end with 125 too. entrepot then says so in the last line: `entrepot: the command itself ended with exit code 125`.
 
-**A caller may want to run the command itself when entrepot can't.** It must not do that after 125, since the command may have started, or even finished. With `--not-started 75`, entrepot ends with 75 instead when the command certainly didn't start: the worker couldn't be reached, the connection was lost before everything was sent, the worker said that it gave up earlier, or mise failed before it got to the command. If the connection is lost later than that, only the worker knows, so it stays 125.
+**A caller may want to run the command itself when entrepot can't.** It must not do that after 125, since the command may have started, or even finished. With `--not-started 75`, entrepot ends with 75 instead when the command certainly didn't start: the worker couldn't be reached, the connection was lost before everything was sent, the worker said that it gave up earlier, the project needs a newer mise that can't be fetched, or mise failed before it got to the command. If the connection is lost later than that, only the worker knows, so it stays 125.
 
 A program that doesn't exist on the worker gives 127, and one that can't be executed 126.
 
@@ -137,6 +148,7 @@ A disk that fills up slowly is worse than a failed run: it stops everything else
 | Git objects of a project | as long as the project has a copy | entrepot |
 | Files that were sent | a day, or less if space is needed | entrepot |
 | Builds of entrepot | three days after their last use | entrepot |
+| Versions of mise that entrepot fetched | three days after their last use | entrepot |
 | Temporary files of a run | until the run ends | entrepot |
 | Tools and build caches outside entrepot's directory | yes, all projects share them | the tool that they belong to |
 

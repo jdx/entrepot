@@ -1,7 +1,7 @@
 //! Which of several machines gets a run.
 
 use crate::config::{System, Worker};
-use crate::run::{cache_dir, queue_length, run_or, say};
+use crate::run::{Unsuitable, cache_dir, queue_length, run_or, say};
 use crate::ssh::{OnStall, Unreachable};
 use crate::{RunOptions, identity};
 use entrepot_core::{Hash, write_atomic};
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 ///
 /// A worktree stays on the machine that it used before, because its build output
 /// is there. A new one goes where the fewest runs are. When a machine can't be
-/// reached, another one takes over.
+/// reached or lacks something, another one takes over.
 pub fn run_on_any(workers: Vec<Worker>, system: System, options: &RunOptions) -> Result<i32> {
     let repo = Repo::find(&std::env::current_dir().wrap_err("could not find this directory")?)?;
     let worktree = identity::worktree(&repo.git_dir);
@@ -31,7 +31,7 @@ pub fn run_on_any(workers: Vec<Worker>, system: System, options: &RunOptions) ->
         };
         match run_or(&worker, options, on_stall) {
             // Not started, so another one can do it.
-            Err(e) if e.is::<Unreachable>() && !left.is_empty() => {
+            Err(e) if (e.is::<Unreachable>() || e.is::<Unsuitable>()) && !left.is_empty() => {
                 say(&format!("entrepot: {e}\nentrepot: trying another worker"));
             }
             result => return result,

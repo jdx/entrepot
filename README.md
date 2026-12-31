@@ -51,6 +51,7 @@ Only run code that you trust: commands are **not** isolated from the worker's ac
 - **Ignored files aren't sent.** entrepot names them. Send one with `--include <path>`.
 - **Few environment variables are sent,** such as `RUSTFLAGS` and `RUST_LOG`. Send others with `--env NAME`.
 - **Exit code 125** and `entrepot: error:` mean that entrepot failed. Any other code is the command's own.
+- **Tools come from the project's [mise](https://mise.jdx.dev) configuration** if the worker has mise. If its mise is older than the project's `min_version`, entrepot fetches a newer one for its own runs and leaves the worker's as it is.
 - **Files aren't brought back.** Run commands that change files, such as `cargo fmt`, locally.
 
 `entrepot run --help` lists the options. The [design](docs/design.md) explains how it works and what it does when something goes wrong.

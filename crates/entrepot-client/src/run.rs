@@ -68,6 +68,18 @@ pub fn failure_code() -> i32 {
     }
 }
 
+/// A worker can't run the command, which didn't start. Another one may.
+#[derive(Debug)]
+pub struct Unsuitable(String);
+
+impl std::fmt::Display for Unsuitable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for Unsuitable {}
+
 /// How often to start over when files change while they are being sent.
 const ATTEMPTS: u32 = 5;
 
@@ -768,6 +780,11 @@ impl<'a> Session<'a> {
                     FromWorker::NotStarted(message) => {
                         MAY_HAVE_STARTED.store(false, Ordering::SeqCst);
                         bail!("on worker `{}`: {message}", self.worker.name)
+                    }
+                    FromWorker::Unsuitable(message) => {
+                        MAY_HAVE_STARTED.store(false, Ordering::SeqCst);
+                        let message = format!("on worker `{}`: {message}", self.worker.name);
+                        return Err(Unsuitable(message).into());
                     }
                     FromWorker::Granted => return Ok(Answer::Granted),
                     FromWorker::Queue(length) => return Ok(Answer::Queue(length)),

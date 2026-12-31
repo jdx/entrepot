@@ -9,6 +9,7 @@ mod housekeeping;
 mod job;
 mod link;
 pub mod machine;
+mod mise;
 mod process;
 mod queue;
 mod serve;
