@@ -24,6 +24,9 @@ The command's output and exit code are passed through. Exit code 125 and a
 message starting with `entrepot: error:` mean that entrepot failed and the
 command has no result.
 
+If the project needs a newer mise than the worker has, entrepot fetches one
+for its own runs. If that fails, the command isn't started.
+
 Examples:
 
     entrepot run -- cargo test

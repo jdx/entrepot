@@ -154,6 +154,9 @@ pub enum FromWorker {
     Failed(String),
     /// Like `Failed`, after `Started`, but the command certainly didn't start.
     NotStarted(String),
+    /// Like `Failed`, before `Started`, and because of what this machine lacks.
+    /// Another one may be able to run the command.
+    Unsuitable(String),
     Cleaned(Cleaned),
     Queue(u32),
     /// The slot is taken, and nothing else runs in it.

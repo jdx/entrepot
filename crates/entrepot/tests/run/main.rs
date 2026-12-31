@@ -6,6 +6,7 @@ mod hold;
 mod leaks;
 mod lifetime;
 mod needs;
+mod newer_mise;
 mod not_started;
 mod output;
 mod sshd;

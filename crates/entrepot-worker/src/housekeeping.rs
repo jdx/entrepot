@@ -4,6 +4,7 @@
 use crate::config::{Config, Shared};
 use crate::disk::{self, Space};
 use crate::job;
+use crate::mise;
 use crate::process;
 use crate::queue::{self, Ticket};
 use crate::store::{Lock, ProjectDir, Store, by_usefulness, modified};
@@ -61,6 +62,7 @@ pub fn run(store: &Store, config: &Config, env: &[(OsString, OsString)]) -> Resu
             let _ = fs::remove_file(binary);
         }
     }
+    let _ = mise::tidy(store);
 
     let quiet = quiet_since(store)?;
     let recorded = shrink(store, config)?;
@@ -159,8 +161,8 @@ fn shrink(store: &Store, config: &Config) -> Result<u64> {
         }
     }
     store.empty_trash();
-    // It counts, but the limit is not for it: there is always one in use.
-    Ok(total + disk::usage(&store.root.join("bin")))
+    // They count, but the limit is not for them: they are in use, or go soon.
+    Ok(total + disk::usage(&store.root.join("bin")) + disk::usage(&mise::dir(store)))
 }
 
 /// What is known about a shared directory is in files of this name.

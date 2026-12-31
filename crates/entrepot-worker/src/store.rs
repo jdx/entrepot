@@ -10,6 +10,7 @@
 //! deleted*              there are deleted copies that other tools don't know of
 //! shared-<name>.dir     the size of a directory that belongs to another tool, and
 //!                       its settings then
+//! mise/                 newer versions of mise than the worker's own
 //! projects/<project>/
 //!     git/              Git objects, shared by the project's copies
 //!     blobs/            file contents that were sent

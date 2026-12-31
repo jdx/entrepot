@@ -5,6 +5,7 @@ use crate::disk::Space;
 use crate::growth::{self, Growth};
 use crate::job::{self, Job, Outcome};
 use crate::link::{DataReader, Incoming, Link, Stop, next};
+use crate::mise::{self, Fetched, TooOld};
 use crate::process;
 use crate::queue::{Ticket, Turn};
 use crate::store::{Copy, Lock, Origin, ProjectDir, Store};
@@ -506,8 +507,31 @@ impl<'a> Server<'a> {
         let waiting = copy.dir.join("waiting");
         let tools = mise_config(&request.manifest, &request.command.cwd)
             .and_then(|config| Some((config, find_program(&job.env, "mise")?)));
-        if let Some((config, mise)) = &tools {
-            self.install_tools(&mut job, copy, mise, *config)?;
+        let tools = match tools {
+            None => None,
+            Some((config, own)) => {
+                let files: Vec<_> = config.files.iter().map(|f| tree.tree().join(f)).collect();
+                let mut mark = config.hash.hex();
+                let mise = match mise::too_old(self.link, &mut job, &own, &files)? {
+                    None => own,
+                    Some(needs) => match self.newer_mise(&job, &own, &needs) {
+                        Ok(newer) => {
+                            let env = newer.environment(&job.env);
+                            job.env.extend(env);
+                            // Each has its own wrappers for commands, which it
+                            // makes when it installs tools.
+                            mark += &format!(" {}", newer.id());
+                            newer.program()
+                        }
+                        Err(e) if e.is::<Stop>() => return Err(e),
+                        Err(e) => return Ok(FromWorker::Unsuitable(cannot_update(&needs, &e))),
+                    },
+                };
+                Some((mark, mise))
+            }
+        };
+        if let Some((mark, mise)) = &tools {
+            self.install_tools(&mut job, copy, mise, mark)?;
             job.argv = with_mise(mise, &waiting, &argv)?;
             copy.write("waiting", "")?;
         } else {
@@ -522,7 +546,7 @@ impl<'a> Server<'a> {
             full => Ok(full),
         };
         let mut outcome = job.run(self.link, &mut guard);
-        if let Some((config, mise)) = &tools {
+        if let Some((mark, mise)) = &tools {
             // Only one side can delete the file. If it was the launcher, the
             // command may have started. If not, the launcher won't start it.
             let claim = || match fs::remove_file(&waiting) {
@@ -553,7 +577,7 @@ impl<'a> Server<'a> {
                     .status("mise could not start the command, trying again");
                 let prepared = (|| {
                     copy.write("tools", "")?;
-                    self.install_tools(&mut job, copy, mise, *config)?;
+                    self.install_tools(&mut job, copy, mise, mark)?;
                     job.argv = with_mise(mise, &waiting, &argv)?;
                     copy.write("waiting", "")?;
                     Ok(())
@@ -678,16 +702,35 @@ impl<'a> Server<'a> {
         env
     }
 
+    /// One that is new enough for the project.
+    fn newer_mise(&self, job: &Job<'_>, own: &Path, needs: &TooOld) -> Result<Fetched> {
+        let mut env = self.own_environment();
+        env.push(("TMPDIR".into(), job::temp_dir(job.id).into()));
+        let network = job
+            .env
+            .iter()
+            .filter(|(name, _)| mise::is_for_network(name));
+        env.extend(network.cloned());
+        let mut fetching = Job {
+            id: job.id,
+            argv: vec![],
+            cwd: Path::new("/"),
+            env,
+            umask: 0o022,
+            open_files: job.open_files,
+            nice: job.nice,
+        };
+        mise::get(&self.store, self.link, &mut fetching, own, needs)
+    }
+
     /// Install the project's tools beforehand, so that a failure to do so isn't
-    /// taken for a failure of the command.
-    fn install_tools(
-        &self,
-        job: &mut Job<'_>,
-        copy: &Copy,
-        mise: &Path,
-        config: Hash,
-    ) -> Result<()> {
-        if copy.read("tools").is_some_and(|hash| hash == config.hex()) {
+    /// taken for a failure of the command. `mark` stands for the configuration and
+    /// the mise that they are installed for.
+    fn install_tools(&self, job: &mut Job<'_>, copy: &Copy, mise: &Path, mark: &str) -> Result<()> {
+        if copy
+            .read("tools")
+            .is_some_and(|installed| installed == mark)
+        {
             return Ok(());
         }
         self.link.status("installing the project's tools with mise");
@@ -702,9 +745,18 @@ impl<'a> Server<'a> {
                 output.trim_end()
             );
         }
-        copy.write("tools", &config.hex())?;
+        copy.write("tools", mark)?;
         Ok(())
     }
+}
+
+fn cannot_update(needs: &TooOld, error: &jdx_err::Report) -> String {
+    format!(
+        "the project needs mise {}, but the worker has {}, and entrepot could not fetch a newer one, so the command was not started. Try again, or update mise on the worker. {}",
+        needs.required,
+        needs.own,
+        explain(error)
+    )
 }
 
 /// The command line that runs `argv` with the project's tools. [`job::launch`]
@@ -751,24 +803,32 @@ fn is_mise_dir(dir: &Path) -> bool {
         .any(|d| dir.file_name() == Some(OsStr::new(d)))
 }
 
-/// A hash of the mise configuration that applies in `cwd`; none without one.
-fn mise_config(manifest: &Manifest, cwd: &Option<entrepot_core::RelPath>) -> Option<Hash> {
+/// The mise configuration of a project.
+struct MiseConfig {
+    hash: Hash,
+    /// Relative to the worktree.
+    files: Vec<PathBuf>,
+}
+
+/// The mise configuration that applies in `cwd`; none without one.
+fn mise_config(manifest: &Manifest, cwd: &Option<entrepot_core::RelPath>) -> Option<MiseConfig> {
     let mut search = MiseSearch {
         manifest,
         cwd: cwd.as_ref().map_or(Path::new(""), |c| c.as_path()),
         hasher: blake3::Hasher::new(),
-        found: false,
+        files: vec![],
     };
     search.dir(Path::new(""), Path::new(""), 0);
     let hash = Hash(*search.hasher.finalize().as_bytes());
-    search.found.then_some(hash)
+    let files = search.files;
+    (!files.is_empty()).then_some(MiseConfig { hash, files })
 }
 
 struct MiseSearch<'a> {
     manifest: &'a Manifest,
     cwd: &'a Path,
     hasher: blake3::Hasher,
-    found: bool,
+    files: Vec<PathBuf>,
 }
 
 impl MiseSearch<'_> {
@@ -803,7 +863,7 @@ impl MiseSearch<'_> {
 
     fn file(&mut self, path: &Path, content: &[u8]) {
         if is_mise_config(path, self.cwd) {
-            self.found = true;
+            self.files.push(path.to_owned());
             for part in [path.as_os_str().as_bytes(), content] {
                 self.hasher.update(&(part.len() as u64).to_le_bytes());
                 self.hasher.update(part);
@@ -964,7 +1024,7 @@ mod tests {
                     target: target.as_bytes().to_vec(),
                 },
             }));
-            mise_config(&Manifest::new(entries).unwrap(), &None)
+            mise_config(&Manifest::new(entries).unwrap(), &None).map(|config| config.hash)
         };
         assert_eq!(hash(&[], b"a"), None);
         for links in [
