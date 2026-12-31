@@ -168,6 +168,12 @@ fn programs(count: usize) -> String {
     }
 }
 
+/// There may be hardly any memory. The usual functions for threads end the
+/// program if they can't start one, and take 2 MiB for each.
+fn small_thread() -> thread::Builder {
+    thread::Builder::new().stack_size(128 << 10)
+}
+
 /// Disks that were asked for their space and haven't answered.
 #[derive(Default)]
 struct Disks(BTreeMap<PathBuf, Receiver<io::Result<Space>>>);
@@ -190,7 +196,7 @@ impl Disks {
             None => {
                 let (send, answer) = mpsc::channel();
                 let path = path.to_owned();
-                thread::Builder::new().spawn(move || {
+                small_thread().spawn(move || {
                     let _ = send.send(ask(&path));
                 })?;
                 answer
@@ -300,6 +306,14 @@ fn output(command: &mut Command, limit: Duration) -> Result<String> {
     // Read meanwhile, or the program would wait once the pipe is full.
     let text = read(child.stdout.take().expect("it is piped"));
     let errors = read(child.stderr.take().expect("it is piped"));
+    let (text, errors) = match (text, errors) {
+        (Ok(text), Ok(errors)) => (text, errors),
+        (Err(error), _) | (_, Err(error)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.into());
+        }
+    };
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -321,8 +335,8 @@ fn output(command: &mut Command, limit: Duration) -> Result<String> {
     Ok(join(text))
 }
 
-fn read(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
-    thread::spawn(move || {
+fn read(mut pipe: impl Read + Send + 'static) -> io::Result<thread::JoinHandle<String>> {
+    small_thread().spawn(move || {
         let mut text = Vec::new();
         let _ = pipe.read_to_end(&mut text);
         String::from_utf8_lossy(&text).into_owned()
