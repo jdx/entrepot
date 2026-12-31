@@ -13,7 +13,8 @@ export async function handle(
   hub: () => Receiver,
 ): Promise<Response> {
   const { pathname } = new URL(request.url);
-  if (pathname === "/") {
+  // `/` is kept for a page that needs a login. These two have to work without.
+  if (pathname === "/health") {
     if (request.method !== "GET") return answer(405, "use GET");
     // No more than this, because anybody can ask.
     return (await hub().works()) ? answer(200, "works") : answer(503, "doesn't work");

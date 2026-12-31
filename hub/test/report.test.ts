@@ -53,6 +53,18 @@ test("whatever isn't signed by the machine is refused", async () => {
   assert.equal((await send("x".repeat(70_000))).status, 413);
 });
 
+test("anybody can ask whether it works, and `/` is still free", async () => {
+  const ask = async (path: string, works: boolean, method = "GET") => {
+    const receiver: Receiver = { report: async () => undefined, works: async () => works };
+    const request = new Request(`https://report.example.com${path}`, { method });
+    return (await handle(request, machines, () => receiver)).status;
+  };
+  assert.equal(await ask("/health", true), 200);
+  assert.equal(await ask("/health", false), 503);
+  assert.equal(await ask("/health", true, "POST"), 405);
+  assert.equal(await ask("/", true), 404);
+});
+
 test("a machine can't report for another one", () => {
   assert.throws(() => parse(example.body, "elm"), /isn't a report/);
 });
