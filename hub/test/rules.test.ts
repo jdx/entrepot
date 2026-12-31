@@ -272,6 +272,38 @@ test("a late mail that something is over doesn't hide a new failure", () => {
   assert.deepEqual(world.minutes(1, fail), ["oak: disk / is failing"]);
 });
 
+test("a mail that is still due goes out when the problem is back", () => {
+  const world = running(fine);
+  world.minutes(2, warn);
+  world.minutes(6, fine);
+  world.works = false;
+  world.minutes(2, fail);
+  world.minutes(70, fine);
+  world.minutes(2, warn);
+  world.works = true;
+  assert.deepEqual(world.minutes(1, warn), ["oak: disk / needs a look"]);
+  assert.deepEqual(world.minutes(30, warn), []);
+});
+
+test("a late mail about one time doesn't stand for the next", () => {
+  const world = running(fine);
+  world.works = false;
+  world.minutes(2, warn);
+  world.minutes(5, fine);
+  world.now += MINUTE;
+  const report = { at: world.now, up: 1_000_000, version: "1", checks: [fine] };
+  assert.equal(receive(world.hub, "oak", report, world.now), undefined);
+  const over = look(world.hub, world.names, world.now, ZONE);
+  assert.equal(over?.news.over.length, 1);
+  world.minutes(2, fail);
+  world.minutes(1, check("memory", "ok"));
+  over?.sent(world.hub);
+  world.works = true;
+  const memory = check("memory", "ok");
+  assert.deepEqual(world.minutes(1, memory), ["oak: disk / is no longer checked"]);
+  assert.deepEqual(world.minutes(90, memory), []);
+});
+
 test("a check without a readable name isn't called silence", () => {
   const world = running(fine);
   const blank = check(" \n\t", "fail");

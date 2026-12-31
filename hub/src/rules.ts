@@ -269,8 +269,14 @@ export function look(
     if (about.has(name) && machine.mails.count + 1 === MAILS_A_DAY) news.enough.push(name);
   }
 
-  // As the mail says it. A problem can get worse before the mail is out.
-  const mailed = (item: Item) => ({ ...item, level: item.problem.level });
+  // As the mail says it. A problem can get worse before the mail is out, or be
+  // over and come back. Then what is due is about the next time.
+  const mailed = ({ machine, check, problem: { level, since } }: Item) => ({
+    machine,
+    check,
+    level,
+    since,
+  });
   const open = [...news.fresh, ...news.reminder].map(mailed);
   const over = news.over.map(mailed);
   const sent = (hub: Hub) => {
@@ -279,21 +285,21 @@ export function look(
       const known = hub.machines.get(machine);
       if (known) known.greeted = true;
     }
-    for (const { machine, check, level } of open) {
+    for (const { machine, check, level, since } of open) {
       const problem = hub.machines.get(machine)?.problems.get(check);
       if (!problem) continue;
       problem.told = worse(level, problem.told);
       problem.toldAt = now;
       delete problem.toldOver;
-      delete problem.due;
+      if (problem.since === since) delete problem.due;
     }
-    for (const { machine, check, level } of over) {
+    for (const { machine, check, level, since } of over) {
       const problem = hub.machines.get(machine)?.problems.get(check);
       if (!problem) continue;
       problem.told ??= level;
       problem.toldAt = now;
       problem.toldOver = true;
-      delete problem.due;
+      if (problem.since === since) delete problem.due;
     }
     for (const name of about) {
       const mails = hub.machines.get(name)?.mails;
@@ -309,7 +315,7 @@ export function look(
 
 /** Whether an open problem needs a mail of its own. */
 function isNews(problem: Problem, now: number): boolean {
-  if (!problem.told) return true;
+  if (!problem.told || problem.due) return true;
   if (rank[problem.level] > rank[problem.told]) return true;
   return problem.toldOver === true && now - problem.since >= RETURNS;
 }
