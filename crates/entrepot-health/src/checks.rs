@@ -234,19 +234,17 @@ fn memory(
             ..Check::new(name, (State::Fail, text))
         };
     }
+    if critical == Some(true) {
+        let only = available.map_or(String::new(), |available| format!(". Only {available}"));
+        let text = format!("macOS says that memory is running out{only}");
+        return Check::new(name, (State::Fail, text));
+    }
     let (Some(memory), Some(available)) = (memory, available) else {
         return Check::new(name, (State::Warn, "this can't be checked".to_owned()));
     };
-    match critical {
-        Some(false) => {}
-        Some(true) => {
-            let text = format!("macOS says that memory is running out. Only {available}");
-            return Check::new(name, (State::Fail, text));
-        }
-        None => {
-            let text = format!("macOS doesn't say whether memory is running out. {available}");
-            return Check::new(name, (State::Warn, text));
-        }
+    if critical.is_none() {
+        let text = format!("macOS doesn't say whether memory is running out. {available}");
+        return Check::new(name, (State::Warn, text));
     }
     let count = match kills {
         Ok(count) => count,
@@ -612,6 +610,8 @@ mod tests {
         assert_eq!(check(Some(true)).state, State::Fail);
         assert_eq!(check(Some(false)).state, State::Ok);
         assert_eq!(check(None).state, State::Warn);
+        let unread = memory(&Memory::default(), None, count(0, 0), Some(true));
+        assert_eq!(unread.state, State::Fail);
     }
 
     #[test]

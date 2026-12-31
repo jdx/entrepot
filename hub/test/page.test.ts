@@ -139,6 +139,12 @@ test("nothing in a report becomes a part of the page", () => {
     figures: { ...figures, system: evil, disks: [{ path: evil, free: 1, total: 2, percent: 50 }] },
   };
   assert.equal(receive(world.hub, "oak", report, world.now), undefined);
+  // Versions are only shown if they differ.
+  assert.equal(receive(world.hub, "elm", { ...report, version: "1", checks: [fine], figures }, world.now), undefined);
+  const hostile = world.page;
+  assert.equal(hostile.match(/<script/g)?.length, 1);
+  // Its version, its system, its disk, and its check with the text.
+  assert.ok((hostile.match(/alert\(&#34;1&#34;\)/g)?.length ?? 0) >= 5);
   world.minutes(2, { oak: bad }).minutes(10, all);
   assert.match(world.page, /alert\(&#34;1&#34;\)/);
   world.minutes(2, { oak: bad });

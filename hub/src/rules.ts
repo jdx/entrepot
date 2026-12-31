@@ -4,7 +4,7 @@
  * that couldn't be sent is tried again a minute later, with the state by then.
  */
 
-import type { Check, Figures, Report } from "./report.ts";
+import { type Check, type Figures, MOST_DISKS, type Report } from "./report.ts";
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -134,17 +134,23 @@ export function receive(hub: Hub, name: string, report: Report, now: number): st
   delete machine.unusable;
   if (report.figures) machine.figures = report.figures;
   else delete machine.figures;
-  // Only those in this report, so that they can't add up.
-  machine.disks = new Map(
-    (report.figures?.disks ?? []).map(({ path, free, total }) => {
-      const samples = machine.disks?.get(path) ?? [];
-      const last = samples.at(-1);
-      const news = !last || now - last.at >= SAMPLE;
-      const all = news ? [...samples, { at: now, used: Math.max(total - free, 0) }] : samples;
-      return [path, all.slice(-SAMPLES)];
-    }),
-  );
+  const disks: NonNullable<Machine["disks"]> = new Map();
+  for (const { path, free, total } of report.figures?.disks ?? []) {
+    const samples = machine.disks?.get(path) ?? [];
+    const last = samples.at(-1);
+    const news = !last || now - last.at >= SAMPLE;
+    const all = news ? [...samples, { at: now, used: Math.max(total - free, 0) }] : samples;
+    disks.set(path, all.slice(-SAMPLES));
+  }
+  // A disk that can't be read for a while keeps its past, but they can't add up.
+  for (const [path, samples] of machine.disks ?? []) {
+    const recent = now - (samples.at(-1)?.at ?? 0) < SAMPLES * SAMPLE;
+    if (recent && !disks.has(path) && disks.size < MOST_DISKS) disks.set(path, samples);
+  }
+  machine.disks = disks;
   hub.machines.set(name, machine);
+  // Before a new problem takes the place of one that is over.
+  forget(machine, now);
 
   const { problems } = machine;
   // Nobody knows how it was meanwhile.
@@ -306,6 +312,7 @@ export function look(
 
   const age = (machine: Machine) => now - Math.max(machine.seen, hub.from ?? 0);
   for (const machine of hub.machines.values()) {
+    forget(machine, now);
     if (age(machine) >= SILENT) {
       const recent = machine.unusable && now - machine.unusable.at < SILENT;
       const why = recent ? `it reports, but ${machine.unusable?.why}` : "it doesn't report";
@@ -313,7 +320,6 @@ export function look(
       silence.since = Math.min(silence.since, machine.seen);
       machine.problems.set(SILENCE, silence);
     }
-    forget(machine, now);
   }
   const shared = groups(hub.machines.keys(), places);
   const waiting = undecided(hub, shared, age, now);
@@ -362,11 +368,15 @@ export function look(
   const open = [...news.fresh, ...news.reminder].map(mailed);
   const over = news.over.map(mailed);
   for (const { place, machines } of shared) {
-    const silent = machines.filter((name) => isOpen(hub.machines.get(name)?.problems.get(SILENCE)));
+    // One that has just started to report again is still called silent for a while.
+    const silent = machines.filter((name) => {
+      const machine = hub.machines.get(name);
+      return machine && isOpen(machine.problems.get(SILENCE)) && now - machine.seen >= SILENT;
+    });
     if (silent.length < machines.length) {
       const back = news.over.some(({ machine, check }) => check === SILENCE && machines.includes(machine));
-      // Others elsewhere have nothing to do with it.
-      if (back && place) news.still.push(...silent);
+      // Others elsewhere have nothing to do with it, unless all were silent at once.
+      if (back && (place || allWereSilent(hub, machines))) news.still.push(...silent);
       continue;
     }
     const together = news.fresh.filter(
@@ -439,6 +449,19 @@ function undecided(
     }
   }
   return waiting;
+}
+
+/** Whether all of them were silent at one time, going by what isn't forgotten yet. */
+function allWereSilent(hub: Hub, machines: string[]): boolean {
+  let last = 0;
+  let first = Infinity;
+  for (const name of machines) {
+    const silence = hub.machines.get(name)?.problems.get(SILENCE);
+    if (!silence) return false;
+    last = Math.max(last, silence.since);
+    first = Math.min(first, silence.ended ?? Infinity);
+  }
+  return first - last >= SILENT;
 }
 
 function isOpen(problem: Problem | undefined): boolean {

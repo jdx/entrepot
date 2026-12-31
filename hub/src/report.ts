@@ -6,7 +6,7 @@ export const MAX_BODY_BYTES = 64 * 1024;
 const MOST_CHECKS = 100;
 const LONGEST_NAME = 200;
 /** `checks.rs` has it as well. */
-const MOST_DISKS = 10;
+export const MOST_DISKS = 10;
 export const FORMAT = 1;
 
 /** Comes before the report in what is signed. The same is in `report.rs`. */

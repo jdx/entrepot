@@ -54,7 +54,7 @@ The service is a daemon, so it runs from the start of the Mac, whether or not an
 3. Make a key that only this account can read. This prints the public half, for `MACHINES` in the hub's settings:
 
    ```sh
-   sudo sh -c 'mkdir -p /etc/entrepot && umask 077 &&
+   sudo sh -c 'install -d -m 755 /etc/entrepot && umask 077 &&
      entrepot health new-key > /etc/entrepot/health-key &&
      chown _entrepot-health /etc/entrepot/health-key'
    ```
