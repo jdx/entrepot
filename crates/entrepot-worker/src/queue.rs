@@ -1,9 +1,10 @@
 //! Who runs next. Each run has a ticket: a file that its process keeps locked,
 //! so the ticket of a process that died is recognised and cleaned up.
 
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::disk::Space;
 use crate::job;
+use crate::machine;
 use crate::store::{Lock, Store};
 use entrepot_core::size::Size;
 use jdx_err::Result;
@@ -87,7 +88,7 @@ impl Ticket {
         if let Some(reason) = self.has_to_wait(config, &others) {
             return Ok(Turn::Wait(reason));
         }
-        if let Some(free) = config::memory().map(|memory| memory.available)
+        if let Some(free) = machine::memory().map(|memory| memory.available)
             && free < config.min_free_memory
         {
             return Ok(Turn::Wait(format!(

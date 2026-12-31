@@ -98,6 +98,7 @@ mod tests {
         let mut warning = None;
         for (i, other) in others.iter().enumerate() {
             let space = Space {
+                used: 0,
                 free: free * GIB,
                 total: (free + other + 7) * GIB,
                 files: 1.0,

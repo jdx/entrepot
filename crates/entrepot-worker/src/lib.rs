@@ -3,11 +3,12 @@
 //! the kernel releases however a process ends.
 
 pub mod config;
-mod disk;
+pub mod disk;
 mod growth;
 mod housekeeping;
 mod job;
 mod link;
+pub mod machine;
 mod process;
 mod queue;
 mod serve;

@@ -17,16 +17,18 @@ entrepot runs commands on another machine against an exact snapshot of a worktre
 | `entrepot` | The command line |
 | `entrepot-client` | One run, from the machine where the command was typed |
 | `entrepot-worker` | One connection on the worker: copies, queue, processes, disk limits |
+| `entrepot-health` | The service that checks its machine and reports. The hub, in `hub/`, is a Cloudflare Worker in TypeScript that gets the reports and sends mail |
 | `entrepot-snapshot` | Taking a snapshot, and turning a copy into it |
 | `entrepot-core` | The protocol and types that the others share |
 
-Both ends are always the same build, because the client copies itself to the worker. So the protocol can change freely. Files that stay on the worker between versions can't: change `STATE_VERSION` when the recorded state changes.
+Both ends are always the same build, because the client copies itself to the worker. So the protocol can change freely. Health reports are the exception: change `FORMAT` in `report.rs` when the hub couldn't read them any more, and keep the hub able to read the one before. Files that stay on the worker between versions can't: change `STATE_VERSION` when the recorded state changes.
 
 ## Commands
 
 ```sh
 mise run build
-mise run test       # everything
+mise run test       # everything in Rust
+mise run hub:test   # the hub, without Cloudflare
 mise run lint       # hk check --all
 mise run lint-fix
 mise run render     # after changing the command line

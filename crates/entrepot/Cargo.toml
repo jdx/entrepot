@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 entrepot-client.workspace = true
+entrepot-health.workspace = true
 entrepot-worker.workspace = true
 jdx-err = { workspace = true, features = ["cli"] }
 usage-rs.workspace = true

@@ -66,7 +66,7 @@ projects/<project>/
 
 A program for Linux can contain the one for macOS, and copies that to a Mac. Both ends have to be the same build, so each program contains a hash of the sources it was built from, and the build fails if the two differ. On a Mac, the copied program has the hash of the Linux program in its name, not its own.
 
-There is no daemon and nothing to install. One process serves one connection. Processes coordinate through file locks, which the kernel releases however a process ends.
+`entrepot run` needs no daemon and nothing to install. One process serves one connection. Processes coordinate through file locks, which the kernel releases however a process ends.
 
 Commands get a temporary directory of their own, `/tmp/entrepot-<id>`, which is deleted afterwards. On macOS it is `e-<id>` in the account's own temporary directory, with a file `e-<id>.processes` beside it. It isn't in `/private/tmp`, because sandboxes often let every program use that, so a test of one could give another result than it does without entrepot. The name is short because the path of a Unix socket has to be.
 
@@ -150,7 +150,7 @@ A disk that fills up slowly is worse than a failed run: it stops everything else
 
 **Directories of other tools** can be named under `[shared]` with a limit. entrepot measures them once a day, and when their settings change. When one is over its limit, entrepot runs the command given for it, such as `mise prune --yes`, and says so before the next run if that didn't help. It never deletes anything inside them itself. After deleting copies it runs `mise prune --configs`, since mise keeps a note of each configuration that it was told to trust.
 
-**What entrepot doesn't know** still fills the disk. So it notes after runs how much is used beyond its own files, which needs no search. It does that only when no other run is going on, since nobody can say how much of the growth is that run's. If that has been growing and the disk would be full within two days, it says so before the next run, with the speed. Since there is no daemon, it notices only on machines where it is used.
+**What entrepot doesn't know** still fills the disk. So it notes after runs how much is used beyond its own files, which needs no search. It does that only when no other run is going on, since nobody can say how much of the growth is that run's. If that has been growing and the disk would be full within two days, it says so before the next run, with the speed. Since runs have no daemon, it notices only on machines where it is used.
 
 ## Safety
 
@@ -168,6 +168,20 @@ The worker never connects back, and gets no credentials unless one is named with
 - Toolchains aren't compared. If the machines have different versions of Rust and the project doesn't pin one, results can differ.
 - A submodule's files are there, but not its own Git repository.
 - Empty directories that Git doesn't know about aren't sent.
+
+## Health checks
+
+`entrepot health` is separate from all of the above: a service that checks its machine once a minute, and a hub on Cloudflare that sends the mails. [health.md](health.md) says how to use it. A run never starts it, asks it or waits for it.
+
+- **It is a system service, not one of the account that it watches.** When memory runs out, the kernel may kill everything in an account while the machine itself goes on. A service in that account dies with it, and a sign of life from the machine says that all is well. So the service has an account of its own, and one of its checks is whether the services of another account still run.
+- **It is the last to be killed,** and its memory is never moved to the disk. It sends from its own process.
+- **A killed program is a failure even if memory is free again,** which it is right afterwards. Only the kernel's log tells a machine without memory from a service that reached a limit of its own. The kernel's counter mixes them. Reading that log is the only special right that the service has. A kill counts for ten minutes, and until a report about it was accepted.
+- **The machine compares, and the hub decides about mails.** Another limit or check needs no change in the hub. The hub needs to know only names and keys.
+- **What can't be checked is a warning,** and a check that vanishes while it fails is called "no longer checked", not "fine".
+- **Silence is noticed by the hub.** If the hub itself was down, it counts from its return, or it would call every machine silent.
+- **Nothing is marked as mailed before the mail is out.** The hub works out the news from what was mailed and what is the case now. If a mail fails, the next one, a minute later, has the state by then, and also what is over by then. If nobody says for 10 seconds whether a mail went out, the hub waits up to 5 minutes for the answer before it sends another. A mail can come twice if the hub is stopped at the wrong moment.
+- **Reports are signed, not only sent with a password.** The hub knows only public keys, so its settings hold no secrets, and a report can't be changed or sent again. The type of key, P-256, is one that TPMs and Apple's Secure Enclave have too.
+- **Each report names its format,** because machines and hub aren't updated together. The hub tells "can't be read" from "silent".
 
 ## Not in stage 1
 
