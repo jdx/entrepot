@@ -131,6 +131,7 @@ details.checks[open] > summary::after { content: " ▾"; }
 .plot rect.gap { fill: transparent; }
 .key { margin-top: .65rem; min-height: 1.45em; }
 .key.live { color: var(--ink); }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 @media (max-width: 48rem) {
   .activity { grid-template-columns: minmax(0, 1fr) 4rem 6.5rem; gap: .35rem; }
   .plot { grid-column: 1 / -1; }
@@ -156,7 +157,15 @@ details.checks[open] > summary::after { content: " ▾"; }
 export const SCRIPT = `
 "use strict";
 const OLD = 150_000;
-let got = Date.now(), asked = got, busy = false, wanted = false, metric = "cpu";
+let got = Date.now(), asked = got, busy = false, wanted = false, restoring = false, liveTimer = 0, metric = "cpu";
+
+function announce(text) {
+  const live = document.querySelector("[data-live]");
+  if (!live) return;
+  clearTimeout(liveTimer);
+  live.textContent = "";
+  if (text) liveTimer = setTimeout(() => { live.textContent = text; }, 0);
+}
 
 function setIcon(href) {
   const icon = document.querySelector('link[rel="icon"]');
@@ -173,7 +182,7 @@ function showMetric(next, root = document) {
   }
 }
 
-function showBar(rect, keepFocusIndex = false) {
+function showBar(rect, keepFocusIndex = false, speak = false) {
   const panel = rect.closest("[data-panel]");
   const readout = panel?.querySelector("[data-readout]");
   const svg = rect.closest("svg");
@@ -184,8 +193,10 @@ function showBar(rect, keepFocusIndex = false) {
   if (keepFocusIndex) {
     svg.dataset.focusIndex = String([...svg.querySelectorAll("rect")].indexOf(rect));
   }
-  readout.textContent = (svg.dataset.machine ? svg.dataset.machine + " · " : "") + tip;
+  const message = (svg.dataset.machine ? svg.dataset.machine + " · " : "") + tip;
+  readout.textContent = message;
   readout.classList.add("live");
+  if (speak) announce(message);
 }
 
 function resetReadout(panel) {
@@ -255,14 +266,23 @@ function restoreFocus(main, saved) {
     target = links.find((el) => el.textContent === saved.text) ?? links[0] ?? null;
   }
   if (!target) return;
-  target.focus({ preventScroll: true });
   if (saved.kind === "chart" && saved.index >= 0) {
-    const bar = target.querySelectorAll("rect")[saved.index];
-    if (bar) showBar(bar, true);
+    target.dataset.focusIndex = String(saved.index);
+  }
+  restoring = true;
+  try {
+    target.focus({ preventScroll: true });
+    if (saved.kind === "chart" && saved.index >= 0) {
+      const bar = target.querySelectorAll("rect")[saved.index];
+      if (bar) showBar(bar, true);
+    }
+  } finally {
+    restoring = false;
   }
 }
 
 function refreshFailed() {
+  announce("Refresh failed");
   const button = document.querySelector(".refresh");
   if (!button) return;
   button.textContent = "Refresh failed";
@@ -383,7 +403,7 @@ document.addEventListener("focusin", (event) => {
   const rects = [...svg.querySelectorAll("rect")];
   const saved = focusIndex(svg);
   const initial = (saved >= 0 ? rects[saved] : null) ?? rects.findLast((r) => !r.classList.contains("gap")) ?? rects.at(-1);
-  if (initial) showBar(initial, true);
+  if (initial) showBar(initial, true, !restoring);
 });
 
 document.addEventListener("focusout", (event) => {
@@ -417,7 +437,7 @@ document.addEventListener("keydown", (event) => {
           : event.key === "ArrowLeft"
             ? current < 0 ? rects.length - 1 : Math.max(0, current - 1)
             : current < 0 ? 0 : Math.min(rects.length - 1, current + 1);
-    showBar(rects[index], true);
+    showBar(rects[index], true, true);
     return;
   }
   if (event.repeat || event.key !== "r" || event.metaKey || event.ctrlKey || event.altKey) return;

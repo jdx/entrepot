@@ -227,6 +227,7 @@ test("the page shows fleet summary, memory history, uptime, reboots, disk delta,
   assert.match(healthy, /role="group" tabindex="0" aria-label="oak Memory by quarter hour"/);
   assert.match(healthy, /75% Memory ·/);
   assert.match(healthy, /<details class="checks" data-machine="oak">/);
+  assert.match(healthy, /<p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-live><\/p>/);
   assert.match(healthy, /<ul class="check-list"><li><b>disk \/<\/b><span class="meta">ok<\/span><span class="meta">text<\/span><\/li><\/ul>/);
 
   // Reboot detection: uptime drops on elm -> highlights recent restart.

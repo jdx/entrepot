@@ -125,6 +125,7 @@ ${earlier(view, words)}`;
 <div class="top"><div class="brand">${new Html(LOGO_SVG)}<b>entrepot</b></div><span>At ${words.time(now)}</span><a class="refresh meta" href="/" title="Refresh now (r)">Refresh</a></div>
 ${main}
 </main>
+<p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-live></p>
 <script nonce="${nonce}">${new Html(SCRIPT)}</script>
 </body>
 </html>
