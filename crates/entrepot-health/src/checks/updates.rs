@@ -71,7 +71,10 @@ fn probe(limit: Duration) -> Result<usize> {
 fn mac(text: &str, errors: &str) -> Result<usize> {
     let count = text
         .lines()
-        .filter(|line| line.trim_start().starts_with("* Label: "))
+        .filter(|line| {
+            let line = line.trim_start();
+            line.starts_with("* Label: ") || line.starts_with("- Label: ")
+        })
         .count();
     jdx_err::ensure!(
         count > 0
@@ -129,6 +132,11 @@ mod tests {
         assert_eq!(
             mac("Software Update Tool", "No new software available.\n").unwrap(),
             0
+        );
+        assert_eq!(mac("- Label: optional", "").unwrap(), 1);
+        assert_eq!(
+            mac("* Label: recommended\n  - Label: optional", "").unwrap(),
+            2
         );
         assert!(mac("Software Update Tool", "scan failed").is_err());
     }

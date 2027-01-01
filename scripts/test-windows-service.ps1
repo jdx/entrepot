@@ -34,7 +34,7 @@ New-EventLog -LogName Application -Source $name
 New-Item -ItemType Directory $dir | Out-Null
 icacls $dir /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "NT SERVICE\${name}:(OI)(CI)RX"; Native
 Start-Process $exe 'health new-key' -NoNewWindow -Wait -RedirectStandardOutput "$dir\health-key" -RedirectStandardError "$dir\health-key.pub"
-$config = "send_to = 'http://localhost:18999'`nmachine = 'oak'`nkey = '$dir\health-key'`n[memory]`n[disk.'C:\']`n[service.log]`nunit = 'EventLog'`n[failed_services]`n"
+$config = "send_to = 'http://localhost:18999'`nmachine = 'oak'`nkey = '$dir\health-key'`n[memory]`n[disk.'C:\']`n[service.log]`nunit = 'EventLog'`n[failed_services]`n[updates]`n"
 [IO.File]::WriteAllText("$dir\health.toml", $config)
 
 $listener = New-Object Net.HttpListener
@@ -44,7 +44,7 @@ try {
     Start-Service $name
     $report = Receive $listener
     Check 'it reports as Windows' ($report.figures.system -eq 'windows')
-    Check 'all checks are there' (($report.checks.name -join ', ') -ceq 'memory, disk C:\, service log, failed services')
+    Check 'all checks are there' (($report.checks.name -join ', ') -ceq 'memory, disk C:\, service log, failed services, OS updates')
     Check 'its account can check everything' (-not ($report.checks | Where-Object { $_.text -like "*can't be checked*" -or $_.text -like "*doesn't say*" }))
     $first = Get-Id
     Stop-Process -Id $first -Force
