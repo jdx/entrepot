@@ -41,6 +41,36 @@ fn refresh(
     }
 }
 
+// Never include the header value or the underlying request in diagnostics.
+fn credential(name: &str, value: &str) -> Result<ureq::http::HeaderValue> {
+    ensure!(
+        value.bytes().all(|b| b.is_ascii_graphic()) && !value.is_empty(),
+        "invalid credential in {name}"
+    );
+    let mut header = ureq::http::HeaderValue::from_str(value)
+        .map_err(|_| jdx_err::err!("invalid credential in {name}"))?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn request_error(error: ureq::Error) -> jdx_err::Report {
+    use ureq::Error;
+    match error {
+        Error::Io(_)
+        | Error::Timeout(_)
+        | Error::Protocol(_)
+        | Error::HostNotFound
+        | Error::ConnectionFailed => {
+            Temporary("could not complete the fleet request".into()).into()
+        }
+        Error::Http(_) | Error::BadUri(_) => {
+            jdx_err::err!("invalid fleet request. Check the host and Access credentials")
+        }
+        Error::BodyExceedsLimit(_) => jdx_err::err!("fleet report exceeds 8 MiB"),
+        _ => jdx_err::err!("fleet request failed. Check the hub and HTTPS configuration"),
+    }
+}
+
 fn fetch() -> Result<Value> {
     let home = std::env::home_dir().context("no home directory")?;
     let path = std::env::var_os("XDG_CONFIG_HOME")
@@ -71,21 +101,25 @@ fn fetch() -> Result<Value> {
     let req = agent.get(format!("https://{host}/api/fleet"));
     let var = |name| std::env::var(name).ok().filter(|s| !s.is_empty());
     let req = if let Some(jwt) = var("ENTREPOT_FLEET_JWT") {
-        req.header("cf-access-token", jwt)
+        req.header("cf-access-token", credential("ENTREPOT_FLEET_JWT", &jwt)?)
     } else if let (Some(id), Some(secret)) = (
         var("ENTREPOT_FLEET_CLIENT_ID"),
         var("ENTREPOT_FLEET_CLIENT_SECRET"),
     ) {
-        req.header("CF-Access-Client-Id", id)
-            .header("CF-Access-Client-Secret", secret)
+        req.header(
+            "CF-Access-Client-Id",
+            credential("ENTREPOT_FLEET_CLIENT_ID", &id)?,
+        )
+        .header(
+            "CF-Access-Client-Secret",
+            credential("ENTREPOT_FLEET_CLIENT_SECRET", &secret)?,
+        )
     } else {
         bail!(
             "sign in with ENTREPOT_FLEET_JWT or set ENTREPOT_FLEET_CLIENT_ID and ENTREPOT_FLEET_CLIENT_SECRET"
         );
     };
-    let mut reply = req
-        .call()
-        .map_err(|_| Temporary("could not reach the fleet hub over HTTPS".into()))?;
+    let mut reply = req.call().map_err(request_error)?;
     let status = reply.status();
     if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
         return Err(Temporary(format!("fleet hub returned {status}")).into());
@@ -100,7 +134,7 @@ fn fetch() -> Result<Value> {
             .with_config()
             .limit(8 * 1024 * 1024)
             .read_to_string()
-            .map_err(|_| Temporary("could not read the fleet response".into()))?,
+            .map_err(request_error)?,
     )
     .context("expected a fleet report. Check the Access login")?;
     ensure!(
@@ -321,6 +355,29 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn malformed_credentials_stop_watch_without_printing_secrets() {
+        for key in [
+            "ENTREPOT_FLEET_JWT",
+            "ENTREPOT_FLEET_CLIENT_ID",
+            "ENTREPOT_FLEET_CLIENT_SECRET",
+        ] {
+            let error = refresh(
+                true,
+                || {
+                    credential(key, "sensitive-value\n")?;
+                    Ok(Value::Null)
+                },
+                |_| panic!("retried invalid credentials"),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(key));
+            assert!(!format!("{error:?}").contains("sensitive-value"));
+        }
+        assert!(request_error(ureq::Error::ConnectionFailed).is::<Temporary>());
+        assert!(!request_error(ureq::Error::BodyExceedsLimit(1)).is::<Temporary>());
+        assert!(!request_error(ureq::Error::BadUri(String::new())).is::<Temporary>());
+    }
     #[test]
     fn only_watch_retries_temporary_failures() {
         let mut replies = [
