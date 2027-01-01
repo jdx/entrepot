@@ -640,14 +640,35 @@ fn mount_status(list: &[u8], path: &Path) -> Option<MountStatus> {
                     .is_ok_and(|rest| parent.root.join(rest) == mount.root)
         })
     };
+    let visible = |mount: &Mount| {
+        if mounts
+            .iter()
+            .any(|other| other.parent == mount.id && other.at == mount.at)
+        {
+            return false;
+        }
+        let mut cur = mount;
+        for _ in 0..mounts.len() {
+            let Some(parent) = mounts.iter().find(|m| m.id == cur.parent) else {
+                return true;
+            };
+            if parent.id == cur.id {
+                return true;
+            }
+            if mounts.iter().any(|other| {
+                other.parent == parent.id && other.at == parent.at && other.id != cur.id
+            }) {
+                return false;
+            }
+            cur = parent;
+        }
+        false
+    };
     let at_path: Vec<&Mount> = mounts.iter().filter(|mount| mount.at == path).collect();
     // Resolve the visible mount via mount ID / parent ID relationships rather
-    // than list position, since `mount --move` preserves an earlier list slot.
-    let mut current = at_path
-        .iter()
-        .rev()
-        .copied()
-        .find(|mount| !at_path.iter().any(|other| other.parent == mount.id))?;
+    // than list position, since `mount --move` preserves an earlier list slot
+    // and an overmounted ancestor hides its descendants.
+    let mut current = at_path.iter().rev().copied().find(|mount| visible(mount))?;
     for _ in 0..mounts.len() {
         if !itself(current) {
             return Some(MountStatus {
@@ -982,7 +1003,11 @@ mod tests {
             25 26 8:4 / /moved ro - ext4 /dev/d ro\n\
             26 20 8:5 / /moved rw - ext4 /dev/e rw\n\
             28 20 8:7 / /binddisk rw - ext4 /dev/g rw\n\
-            29 28 8:7 / /binddisk ro - ext4 /dev/g rw\n";
+            29 28 8:7 / /binddisk ro - ext4 /dev/g rw\n\
+            30 32 8:8 / /over/logs rw - ext4 /dev/h rw\n\
+            31 20 8:9 / /over rw - ext4 /dev/i rw\n\
+            32 31 8:10 / /over rw - ext4 /dev/j rw\n\
+            33 31 8:11 / /over/logs ro - ext4 /dev/k ro\n";
         let status = |path: &str| mount_status(list, Path::new(path));
         // ProtectSystem=strict makes per-mount VFS options `ro`, while the superblock stays `rw`.
         assert_eq!(status("/"), Some(MountStatus { read_only: false }));
@@ -1000,6 +1025,8 @@ mod tests {
         assert_eq!(status("/moved"), Some(MountStatus { read_only: true }));
         // Self-bind over a real disk resolves down to the underlying disk mount.
         assert_eq!(status("/binddisk"), Some(MountStatus { read_only: false }));
+        // Visible /over/logs (30, parent 32) wins over hidden /over/logs (33, under overmounted 31).
+        assert_eq!(status("/over/logs"), Some(MountStatus { read_only: false }));
     }
 
     #[test]
