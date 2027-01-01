@@ -234,8 +234,18 @@ mod tests {
 
     #[test]
     fn work_is_known() {
-        let before = work().unwrap();
-        assert!(before.all > 0 && before.busy <= before.all, "{before:?}");
+        // SAFETY: no memory is involved.
+        #[cfg(windows)]
+        if unsafe { windows_sys::Win32::System::Threading::GetActiveProcessorGroupCount() } > 1 {
+            assert!(work().is_none());
+            return;
+        }
+        let work = work().unwrap();
+        assert!(work.all > 0 && work.busy <= work.all, "{work:?}");
+    }
+
+    #[test]
+    fn work_is_compared_with_an_earlier_look() {
         let work = |busy, all| Work { busy, all };
         assert_eq!(work(150, 300).since(&work(100, 200)), Some(50));
         assert_eq!(work(150, 200).since(&work(100, 200)), None);
