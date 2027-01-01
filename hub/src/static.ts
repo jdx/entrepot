@@ -157,14 +157,22 @@ details.checks[open] > summary::after { content: " ▾"; }
 export const SCRIPT = `
 "use strict";
 const OLD = 150_000;
-let got = Date.now(), asked = got, busy = false, wanted = false, restoring = false, liveTimer = 0, metric = "cpu";
+let got = Date.now(), asked = got, busy = false, wanted = false, restoring = false, liveTimer = 0, chartTimer = 0, lastSpokenBar = null, metric = "cpu";
 
-function announce(text, delay = 0) {
+function announce(text) {
   const live = document.querySelector("[data-live]");
   if (!live) return;
+  clearTimeout(chartTimer);
   clearTimeout(liveTimer);
   live.textContent = "";
-  if (text) liveTimer = setTimeout(() => { live.textContent = text; }, delay);
+  if (text) liveTimer = setTimeout(() => { live.textContent = text; }, 0);
+}
+
+function announceChart(text) {
+  clearTimeout(chartTimer);
+  chartTimer = setTimeout(() => {
+    if (document.activeElement?.closest?.(".plot svg")) announce(text);
+  }, 120);
 }
 
 function setIcon(href) {
@@ -196,7 +204,10 @@ function showBar(rect, keepFocusIndex = false, speak = false) {
   const message = (svg.dataset.machine ? svg.dataset.machine + " · " : "") + tip;
   readout.textContent = message;
   readout.classList.add("live");
-  if (speak) announce(message, 120);
+  if (speak) {
+    lastSpokenBar = rect;
+    announceChart(message);
+  }
 }
 
 function resetReadout(panel) {
@@ -386,7 +397,7 @@ document.addEventListener("click", (event) => {
   const rect = target?.closest(".plot rect");
   if (rect) {
     const focused = rect.closest("svg") === document.activeElement;
-    showBar(rect, focused, focused);
+    showBar(rect, focused, focused && rect !== lastSpokenBar);
   }
 });
 
@@ -420,6 +431,8 @@ document.addEventListener("focusin", (event) => {
 document.addEventListener("focusout", (event) => {
   const svg = element(event.target)?.closest(".plot svg");
   if (svg && !svg.contains(event.relatedTarget)) {
+    clearTimeout(chartTimer);
+    lastSpokenBar = null;
     delete svg.dataset.focusIndex;
     resetReadout(svg.closest("[data-panel]"));
   }
