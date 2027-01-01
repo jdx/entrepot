@@ -3,6 +3,7 @@
  * reported within the last two minutes, and everything in those reports is fine.
  */
 
+import { usage } from "./cpu.ts";
 import { label, nobody } from "./mail.ts";
 import { type Check, type Disk, plain } from "./report.ts";
 import {
@@ -85,6 +86,7 @@ export function render(view: View): string {
       ? html`<h1>No machine yet</h1><p>Add one to <code>MACHINES</code> in the hub's settings.</p>`
       : html`${trouble ? box(trouble) : NOTHING}<h1>${headline(found, trouble !== undefined)}</h1>
 ${found.length > 0 ? html`<section><h2>Needs you</h2><ul>${found.map(need)}</ul></section>` : NOTHING}
+${activity(view, words)}
 <section><h2>Machines</h2><ul>${rows}</ul></section>
 ${earlier(view, words)}`;
 
@@ -107,6 +109,33 @@ ${main}
 </body>
 </html>
 `.text;
+}
+
+function activity({ machines, state, now }: View, words: Words): Html {
+  const rows = [...machines.keys()].map((name) => {
+    const machine = state.machines.get(name);
+    const { bars, mean, coverage, first } = usage(machine?.cpuHistory, now);
+    const late = machine && now - machine.seen >= MISSED;
+    const cpu = machine?.figures?.cpu;
+    const threads = machine?.figures?.threads;
+    const current = late ? "Stale" : cpu === undefined ? "—" : `${cpu}%`;
+    const chart = mean === undefined ? html`<span class="meta">No samples</span>` :
+      html`<svg viewBox="0 0 384 100" preserveAspectRatio="none" aria-hidden="true">${bars.map(({ start, mean, n }, i) => {
+        if (mean === undefined) return NOTHING;
+        // Leave a mark for a measured zero, distinct from a gap.
+        const height = Math.max(4, mean);
+        return html`<rect x="${4 * i}" y="${100 - height}" width="3.5" height="${height}"><title>${words.bare(first + start * MINUTE)} · ${mean}% CPU · ${n}/15 min</title></rect>`;
+      })}</svg>`;
+    return html`<li class="activity"><div><b>${name}</b><span class="meta">${threads ? `${threads} threads` : ""}</span></div>
+<strong class="${late ? "careful" : ""}">${current}</strong>
+<div>${mean === undefined ? "—" : `${mean}%`}<span class="meta">${mean === undefined ? "" : coverage ? `${coverage}% seen` : "<1% seen"}</span></div>
+<div class="plot">${chart}</div></li>`;
+  });
+  return html`<section><h2>CPU activity · last 24 hours</h2>
+<div class="activity meta"><span>Machine</span><span>Now</span><span>24h avg</span>
+<div class="axis"><span>24h ago</span><span>12h ago</span><span>Now</span></div></div>
+<ul>${rows}</ul>
+<p class="meta key">Each bar shows 15 minutes of CPU use (0–100%), newest on the right. Averages skip missing minutes. Gaps mean no data.</p></section>`;
 }
 
 function headline(found: Need[], trouble: boolean): string {
@@ -272,12 +301,14 @@ function row(name: string, place: string, machine: Machine | undefined, context:
   return html`<li class="machine">${head}${figures ? meters(machine, now) : html`<p class="meta wide">This version of entrepot sends no numbers.</p>`}${checks}</li>`;
 }
 
-function meters({ figures, checks, disks }: Machine, now: number): Html {
+function meters({ figures, checks, disks, seen }: Machine, now: number): Html {
   if (!figures) return NOTHING;
   const warns = (name: string) => checks.some((check) => check.name === name && check.state !== "ok");
-  const { cpu, memory } = figures;
+  const { memory } = figures;
+  const stale = now - seen >= MISSED;
+  const cpu = stale ? undefined : figures.cpu;
   const used = memory && memory.total > 0 ? 100 - (memory.available / memory.total) * 100 : undefined;
-  return html`${meter("CPU", cpu, cpu === undefined ? "not known" : `${cpu}%`, false)}
+  return html`${meter("CPU", cpu, stale ? "stale" : cpu === undefined ? "not known" : `${cpu}%`, false)}
 ${meter("Memory", used, used === undefined ? "not known" : `${Math.round(used)}% of ${size(memory?.total ?? 0)}`, warns("memory"))}
 <div class="wide">${figures.disks.map((disk) => {
     const filling = growth(disk, disks?.get(disk.path) ?? [], now);

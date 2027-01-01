@@ -40,6 +40,19 @@ code { font-family: ui-monospace, monospace; font-size: .9em; }
 .use .meta { display: flex; justify-content: space-between; gap: .5rem; }
 .bar { display: block; width: 100%; height: .5rem; border-radius: 2px; background: var(--line); margin-top: .25rem; fill: var(--act); }
 .bar.warn { fill: var(--doubt); }
+.activity { display: grid; grid-template-columns: 13rem 5rem 7rem minmax(0, 1fr); gap: 1rem; align-items: center; padding: .55rem 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.activity .meta { display: block; }
+.axis { display: flex; justify-content: space-between; }
+.plot { background: linear-gradient(var(--line), var(--line)) center / 100% 1px no-repeat, light-dark(#eaf0f5, #1c242c); }
+.plot svg, .plot span { display: block; width: 100%; height: 2.75rem; fill: var(--act); }
+.plot span { text-align: center; line-height: 2.75rem; background: var(--page); }
+.plot rect:hover { fill: var(--ink); }
+.key { margin-top: .65rem; }
+@media (max-width: 48rem) {
+  .activity { grid-template-columns: minmax(0, 1fr) 4rem 5rem; gap: .35rem; }
+  .plot { grid-column: 1 / -1; }
+  .activity .axis { display: none; }
+}
 .old section { opacity: .55; }
 @media (min-width: 60rem) {
   .machine { grid-template-columns: 13rem 1fr 1fr 1.5fr; gap: .35rem 2.5rem; align-items: start; }
