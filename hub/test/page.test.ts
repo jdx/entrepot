@@ -187,6 +187,9 @@ test("CPU history keeps idle minutes and skips missing ones, even after silence"
   report(20);
   world.now += 30 * MINUTE;
   report(100);
+  assert.match(world.page, /role="group" aria-label="oak CPU by quarter hour"/);
+  assert.equal(world.page.match(/role="img"/g)?.length, 96);
+  assert.equal(world.page.match(/· No samples/g)?.length, 94);
   assert.match(world.page, /10% CPU · 2\/15 min/);
   assert.match(world.page, /100% CPU · 1\/15 min/);
   assert.match(world.page, /40%<span class="meta">&#60;1% seen/);
@@ -197,6 +200,8 @@ test("CPU history keeps idle minutes and skips missing ones, even after silence"
   world.now += 3 * MINUTE;
   assert.match(world.page, /100% CPU ·/);
   report();
+  world.now += 2 * MINUTE;
+  assert.match(world.page, /<span>CPU<\/span><span>not known<\/span>/);
   assert.doesNotMatch(world.page, />Stale</);
   assert.match(world.page, /100% CPU ·/);
   world.now += DAY;

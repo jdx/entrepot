@@ -115,16 +115,19 @@ function activity({ machines, state, now }: View, words: Words): Html {
   const rows = [...machines.keys()].map((name) => {
     const machine = state.machines.get(name);
     const { bars, mean, coverage, first } = usage(machine?.cpuHistory, now);
-    const late = machine && now - machine.seen >= MISSED;
+    const late = machine?.figures?.cpu !== undefined && now - machine.seen >= MISSED;
     const cpu = machine?.figures?.cpu;
     const threads = machine?.figures?.threads;
     const current = late ? "Stale" : cpu === undefined ? "—" : `${cpu}%`;
     const chart = mean === undefined ? html`<span class="meta">No samples</span>` :
-      html`<svg viewBox="0 0 384 100" preserveAspectRatio="none" aria-hidden="true">${bars.map(({ start, mean, n }, i) => {
-        if (mean === undefined) return NOTHING;
+      html`<svg viewBox="0 0 384 100" preserveAspectRatio="none" role="group" aria-label="${name} CPU by quarter hour">${bars.map(({ start, mean, n }, i) => {
+        const time = words.bare(first + start * MINUTE);
+        if (mean === undefined) {
+          return html`<rect role="img" class="gap" x="${4 * i}" width="4" height="100"><title>${time} · No samples</title></rect>`;
+        }
         // Leave a mark for a measured zero, distinct from a gap.
         const height = Math.max(4, mean);
-        return html`<rect x="${4 * i}" y="${100 - height}" width="3.5" height="${height}"><title>${words.bare(first + start * MINUTE)} · ${mean}% CPU · ${n}/15 min</title></rect>`;
+        return html`<rect role="img" x="${4 * i}" y="${100 - height}" width="3.5" height="${height}"><title>${time} · ${mean}% CPU · ${n}/15 min</title></rect>`;
       })}</svg>`;
     return html`<li class="activity"><div><b>${name}</b><span class="meta">${threads ? `${threads} threads` : ""}</span></div>
 <strong class="${late ? "careful" : ""}">${current}</strong>
@@ -305,7 +308,7 @@ function meters({ figures, checks, disks, seen }: Machine, now: number): Html {
   if (!figures) return NOTHING;
   const warns = (name: string) => checks.some((check) => check.name === name && check.state !== "ok");
   const { memory } = figures;
-  const stale = now - seen >= MISSED;
+  const stale = figures.cpu !== undefined && now - seen >= MISSED;
   const cpu = stale ? undefined : figures.cpu;
   const used = memory && memory.total > 0 ? 100 - (memory.available / memory.total) * 100 : undefined;
   return html`${meter("CPU", cpu, stale ? "stale" : cpu === undefined ? "not known" : `${cpu}%`, false)}

@@ -47,6 +47,7 @@ code { font-family: ui-monospace, monospace; font-size: .9em; }
 .plot svg, .plot span { display: block; width: 100%; height: 2.75rem; fill: var(--act); }
 .plot span { text-align: center; line-height: 2.75rem; background: var(--page); }
 .plot rect:hover { fill: var(--ink); }
+.plot rect.gap { fill: transparent; }
 .key { margin-top: .65rem; }
 @media (max-width: 48rem) {
   .activity { grid-template-columns: minmax(0, 1fr) 4rem 5rem; gap: .35rem; }
