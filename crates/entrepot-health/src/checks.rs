@@ -1,22 +1,25 @@
 //! The checks themselves. One that can't be carried out is a warning, never fine.
 
 use crate::config::{self, Config, Disk, FailedServices, Memory, Service};
-use crate::kernel::{Count, Kills};
+#[cfg(unix)]
+use crate::kernel::Kills;
 #[cfg(target_os = "macos")]
 use crate::launchd;
+#[cfg(windows)]
+use crate::scm;
 use entrepot_core::size::Size;
-use entrepot_worker::disk::Space;
 use entrepot_worker::machine::{self, Work};
-use jdx_err::{Context as _, Result, bail, ensure};
+use entrepot_worker::space::Space;
+#[cfg(unix)]
+use jdx_err::Context as _;
+use jdx_err::{Result, bail, ensure};
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fmt;
-use std::fs;
-use std::io::{self, Read};
-use std::os::unix::ffi::OsStringExt as _;
+use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -25,6 +28,8 @@ use std::time::{Duration, Instant};
 /// For all checks together, so that a report comes each minute even if nothing
 /// answers.
 const ALL: Duration = Duration::from_secs(30);
+
+const SYSTEM: &str = if cfg!(windows) { "Windows" } else { "macOS" };
 
 /// Of which the numbers are sent. All are checked. `report.ts` has it as well.
 pub const MOST_DISKS: usize = 10;
@@ -110,10 +115,20 @@ pub struct DiskFigures {
     pub percent: u8,
 }
 
+/// Programs that the kernel killed because memory ran out.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Count {
+    /// The whole machine had none left.
+    pub machine: usize,
+    /// A service or container reached a limit of its own.
+    pub limit: usize,
+}
+
 pub struct Checks {
     config: Config,
     disks: Disks,
     /// Only Linux says in a log which programs it killed.
+    #[cfg(unix)]
     kills: Option<Result<Kills, String>>,
     work: Option<Work>,
 }
@@ -123,6 +138,7 @@ impl Checks {
         Self {
             config,
             disks: Disks::default(),
+            #[cfg(unix)]
             kills: cfg!(target_os = "linux").then(|| Kills::open().map_err(|e| e.to_string())),
             work: machine::work(),
         }
@@ -147,14 +163,17 @@ impl Checks {
         };
         self.work = work;
         if let Some(limits) = &self.config.memory {
+            #[cfg(windows)]
+            let kills = Ok(Count::default());
+            #[cfg(unix)]
             let kills = match &mut self.kills {
                 Some(Ok(kills)) => kills.count().map_err(|e| e.to_string()),
                 Some(Err(error)) => Err(error.clone()),
                 None => Ok(Count::default()),
             };
-            #[cfg(target_os = "macos")]
+            #[cfg(not(target_os = "linux"))]
             let critical = machine::memory_is_critical();
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             let critical = Some(false);
             all.push(memory(limits, now, kills, critical));
         }
@@ -191,6 +210,7 @@ impl Checks {
 
     /// The last outcome has arrived.
     pub fn reported(&mut self) {
+        #[cfg(unix)]
         if let Some(Ok(kills)) = &mut self.kills {
             kills.reported();
         }
@@ -236,14 +256,14 @@ fn memory(
     }
     if critical == Some(true) {
         let only = available.map_or(String::new(), |available| format!(". Only {available}"));
-        let text = format!("macOS says that memory is running out{only}");
+        let text = format!("{SYSTEM} says that memory is running out{only}");
         return Check::new(name, (State::Fail, text));
     }
     let (Some(memory), Some(available)) = (memory, available) else {
         return Check::new(name, (State::Warn, "this can't be checked".to_owned()));
     };
     if critical.is_none() {
-        let text = format!("macOS doesn't say whether memory is running out. {available}");
+        let text = format!("{SYSTEM} doesn't say whether memory is running out. {available}");
         return Check::new(name, (State::Warn, text));
     }
     let count = match kills {
@@ -288,8 +308,9 @@ struct Disks(BTreeMap<PathBuf, Receiver<io::Result<Space>>>);
 impl Disks {
     fn space(&mut self, path: &Path, end: Instant) -> Result<Space> {
         // Without its disk, a directory is part of another one.
-        if cfg!(target_os = "linux") {
-            let mounts = fs::read("/proc/self/mountinfo").context("can't list the disks")?;
+        #[cfg(target_os = "linux")]
+        {
+            let mounts = std::fs::read("/proc/self/mountinfo").context("can't list the disks")?;
             ensure!(mounted(&mounts, path), "no disk is mounted there");
         }
         self.ask(path, left(end, Duration::from_secs(5))?, measure)
@@ -325,7 +346,7 @@ impl Disks {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn measure(path: &Path) -> io::Result<Space> {
     Space::of(path)
 }
@@ -350,8 +371,32 @@ fn measure(path: &Path) -> io::Result<Space> {
     Space::of(path)
 }
 
+/// Without its disk, a directory is part of another one.
+#[cfg(windows)]
+fn measure(path: &Path) -> io::Result<Space> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+    let name = machine::wide(path.as_os_str());
+    // It is never longer than the path, apart from a `\` or a drive.
+    let mut at = vec![0u16; name.len() + 300];
+    // SAFETY: `name` ends in NUL and `at` is writable for the length that is given.
+    if unsafe { GetVolumePathNameW(name.as_ptr(), at.as_mut_ptr(), at.len() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    at.truncate(at.iter().position(|unit| *unit == 0).unwrap_or(at.len()));
+    let same = |text: &str| {
+        text.replace('/', r"\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    if same(&String::from_utf16_lossy(&at)) != same(&path.to_string_lossy()) {
+        return Err(io::Error::other("no disk is mounted there"));
+    }
+    Space::of(path)
+}
+
 /// Whether a disk is mounted at exactly this path. Reads only the kernel's list,
 /// because the disk itself may not answer.
+#[cfg(any(target_os = "linux", all(unix, test)))]
 fn mounted(list: &[u8], path: &Path) -> bool {
     struct Mount<'a> {
         id: &'a [u8],
@@ -392,7 +437,9 @@ fn mounted(list: &[u8], path: &Path) -> bool {
 }
 
 /// The kernel writes spaces and the like as `\040`.
+#[cfg(any(target_os = "linux", all(unix, test)))]
 fn unescape(field: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt as _;
     let mut bytes = Vec::with_capacity(field.len());
     let mut rest = field;
     while let Some((&first, others)) = rest.split_first() {
@@ -406,7 +453,7 @@ fn unescape(field: &[u8]) -> PathBuf {
             rest = others;
         }
     }
-    OsString::from_vec(bytes).into()
+    std::ffi::OsString::from_vec(bytes).into()
 }
 
 fn disk(space: &Space, limits: &Disk) -> Result<(State, String)> {
@@ -450,7 +497,22 @@ fn launchctl(end: Instant) -> Result<String> {
     output(&mut command, left(end, Duration::from_secs(10))?)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn running(service: &Service, end: Instant) -> Result<(State, String)> {
+    // Windows answers at once.
+    left(end, Duration::ZERO)?;
+    scm::check(&service.unit)
+}
+
+#[cfg(windows)]
+fn failed(limits: &FailedServices, end: Instant) -> Result<(State, String)> {
+    left(end, Duration::ZERO)?;
+    let names = scm::failed()?;
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    Ok(list_failed(&names, limits))
+}
+
+#[cfg(target_os = "linux")]
 fn running(service: &Service, end: Instant) -> Result<(State, String)> {
     let unit = &service.unit;
     let property = "--property=LoadState,ActiveState,Result";
@@ -458,7 +520,7 @@ fn running(service: &Service, end: Instant) -> Result<(State, String)> {
     Ok(judge(unit, &shown))
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(target_os = "linux", test))]
 fn judge(unit: &str, shown: &str) -> (State, String) {
     let value = |name: &str| {
         let line = shown.lines().find_map(|line| line.strip_prefix(name));
@@ -477,7 +539,7 @@ fn judge(unit: &str, shown: &str) -> (State, String) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn failed(limits: &FailedServices, end: Instant) -> Result<(State, String)> {
     let form = ["--plain", "--no-legend", "--full"];
     let list = systemctl(
@@ -510,13 +572,14 @@ fn list_failed(names: &[&str], limits: &FailedServices) -> (State, String) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn systemctl(args: &[&str], end: Instant) -> Result<String> {
     let mut command = Command::new("systemctl");
     command.args(args).arg("--no-pager").env("LC_ALL", "C");
     output(&mut command, left(end, Duration::from_secs(10))?)
 }
 
+#[cfg(unix)]
 fn output(command: &mut Command, limit: Duration) -> Result<String> {
     let name = command.get_program().to_string_lossy().into_owned();
     let mut child = command
@@ -557,7 +620,8 @@ fn output(command: &mut Command, limit: Duration) -> Result<String> {
     Ok(join(text))
 }
 
-fn read(mut pipe: impl Read + Send + 'static) -> io::Result<thread::JoinHandle<String>> {
+#[cfg(unix)]
+fn read(mut pipe: impl io::Read + Send + 'static) -> io::Result<thread::JoinHandle<String>> {
     small_thread().spawn(move || {
         let mut text = Vec::new();
         let _ = pipe.read_to_end(&mut text);
@@ -571,6 +635,15 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const GIB: u64 = 1 << 30;
+
+    /// It is always there.
+    const DISK: &str = if cfg!(target_os = "macos") {
+        "/System/Volumes/Data"
+    } else if cfg!(windows) {
+        r"C:\"
+    } else {
+        "/"
+    };
 
     fn check_memory(available: u64, kills: Result<Count, String>) -> Check {
         let limits = Memory {
@@ -616,14 +689,9 @@ mod tests {
 
     #[test]
     fn the_numbers_are_those_that_the_checks_used() {
-        let disk = if cfg!(target_os = "macos") {
-            "/System/Volumes/Data"
-        } else {
-            "/"
-        };
         let config = format!(
             "send_to = \"https://report.example.com\"\nmachine = \"oak\"\n\
-             [disk.\"{disk}\"]\n[disk.\"/does/not/exist\"]"
+             [disk.'{DISK}']\n[disk.\"/does/not/exist\"]"
         );
         let mut checks = Checks::new(Config::parse(&config).unwrap());
         let Outcome { checks, figures } = checks.all();
@@ -631,7 +699,7 @@ mod tests {
         let [only] = &figures.disks[..] else {
             panic!("{figures:?}")
         };
-        assert_eq!(only.path, disk);
+        assert_eq!(only.path, DISK);
         assert!(only.free <= only.total && only.percent <= 100);
         assert!(figures.threads > 0 && figures.memory.is_some());
     }
@@ -662,6 +730,7 @@ mod tests {
         assert!(late.to_string().contains("took too long"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_directory_without_its_disk_is_no_disk() {
         let list = b"20 1 8:1 / / rw - ext4 /dev/a rw\n\
@@ -694,7 +763,7 @@ mod tests {
 
     #[test]
     fn a_disk_is_compared_with_its_limits() {
-        let space = Disks::default().space(Path::new("/"), soon()).unwrap();
+        let space = Disks::default().space(Path::new(DISK), soon()).unwrap();
         let state = |warn, fail| disk(&space, &limits(warn, fail)).unwrap().0;
         assert_eq!(state(0, 0), State::Fail);
         assert_eq!(state(0, 100), State::Warn);
@@ -747,6 +816,19 @@ mod tests {
         assert_eq!(super::judge("a.service", "").0, State::Fail);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_disk_can_be_written_in_several_ways() {
+        for path in ["C:", "c:\\", "C:/"] {
+            assert!(measure(Path::new(path)).is_ok(), "{path}");
+        }
+        for path in ["C:\\Windows", "C:\\no\\such"] {
+            let error = measure(Path::new(path)).unwrap_err().to_string();
+            assert!(error.contains("no disk is mounted"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_program_that_hangs_is_given_up() {
         let start = Instant::now();

@@ -1,6 +1,8 @@
 //! Every test changes a real repository, brings a copy up to date and compares
 //! the two completely.
 
+#![cfg(unix)]
+
 use entrepot_core::{Entry, Kind, Manifest, RelPath};
 use entrepot_snapshot::apply::{self, Source};
 use entrepot_snapshot::{Applied, BadName, CopyDir, Objects, Options, Snapshot, remove_all, take};

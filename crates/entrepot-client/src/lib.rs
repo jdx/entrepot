@@ -1,6 +1,8 @@
 //! What runs where the command was typed: taking the snapshot, sending it to
 //! the worker and passing everything back.
 
+#![cfg(unix)]
+
 pub mod config;
 mod environment;
 mod hold;

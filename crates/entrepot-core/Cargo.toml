@@ -14,10 +14,12 @@ links = "entrepot"
 workspace = true
 
 [dependencies]
+serde.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 blake3.workspace = true
 jdx-err.workspace = true
 postcard.workspace = true
-serde.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -12,11 +12,13 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-entrepot-client.workspace = true
 entrepot-health.workspace = true
-entrepot-worker.workspace = true
 jdx-err = { workspace = true, features = ["cli"] }
 usage-rs.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+entrepot-client.workspace = true
+entrepot-worker.workspace = true
 
 [dev-dependencies]
 blake3 = { workspace = true }

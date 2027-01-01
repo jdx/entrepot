@@ -2,8 +2,11 @@
 
 use crate::checks::{Check, Figures, Outcome};
 use crate::config::Config;
-use crate::kernel;
+#[cfg(unix)]
+use crate::kernel::uptime;
 use crate::key::Key;
+#[cfg(windows)]
+use entrepot_worker::machine::uptime;
 use jdx_err::{Context as _, Result, bail};
 use serde::Serialize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -100,7 +103,7 @@ impl Sender {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("this machine's clock is wrong")?;
-        let (report, signature) = self.write(outcome, now, kernel::uptime())?;
+        let (report, signature) = self.write(outcome, now, uptime())?;
         let mut answer = self
             .agent
             .post(&self.url)

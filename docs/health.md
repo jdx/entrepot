@@ -2,7 +2,7 @@
 
 `entrepot health` checks a machine once a minute and reports the outcome to a small program on your own Cloudflare account, the hub. The hub mails you when a check fails, and when a machine stops reporting. It also has a page that shows all machines.
 
-It works on Linux and on Macs with Apple silicon. `entrepot run` neither needs nor notices any of it.
+It works on Linux, on Macs with Apple silicon and on Windows with an x64 processor. On Windows it is all that entrepot can do. `entrepot run` neither needs nor notices any of it.
 
 ## Set up the hub
 
@@ -68,6 +68,36 @@ The service is a daemon, so it runs from the start of the Mac, whether or not an
 
 The log says why the hub refuses reports.
 
+## Set up a Windows machine
+
+The service runs from the start of Windows, whether or not anybody has signed in. Do all of this in Windows PowerShell as an administrator.
+
+1. Put the program at `C:\Program Files\entrepot\entrepot.exe`, where only administrators can change it.
+2. Make the service, with an account that Windows makes for it alone. It has no password, nobody can sign in with it, and it gets no privileges that it doesn't need. Windows starts the service again if it fails.
+
+   ```powershell
+   New-Service entrepot-health '"C:\Program Files\entrepot\entrepot.exe" health run'
+   sc.exe config entrepot-health obj= "NT SERVICE\entrepot-health"
+   sc.exe privs entrepot-health SeChangeNotifyPrivilege
+   sc.exe failure entrepot-health reset= 86400 actions= restart/5000/restart/60000
+   sc.exe failureflag entrepot-health 1
+   New-EventLog -LogName Application -Source entrepot-health
+   ```
+3. Make a directory that only administrators and the service can read, and then a key in it. The last line prints the public half, for `MACHINES` in the hub's settings:
+
+   ```powershell
+   cd (New-Item -ItemType Directory C:\ProgramData\entrepot)
+   icacls . /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 'NT SERVICE\entrepot-health:(OI)(CI)RX'
+   Start-Process 'C:\Program Files\entrepot\entrepot.exe' 'health new-key' -NoNewWindow -Wait -RedirectStandardOutput health-key -RedirectStandardError health-key.pub
+   Get-Content health-key.pub
+   ```
+
+   Don't use `>` for the key: Windows PowerShell writes it in an encoding that entrepot doesn't read.
+4. Write `C:\ProgramData\entrepot\health.toml` with `key = 'C:\ProgramData\entrepot\health-key'`, and try it with `& 'C:\Program Files\entrepot\entrepot.exe' health check`.
+5. Run `Start-Service entrepot-health`.
+
+Its messages are in the event log, such as why the hub refuses reports: `Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='entrepot-health'}`
+
 ## What to check
 
 ```toml
@@ -99,6 +129,13 @@ On a Mac:
 - The disk with your files is `/System/Volumes/Data`, not `/`.
 - `[memory]` also fails while macOS itself calls the lack of memory critical. It can't tell which programs were killed.
 
+On Windows:
+
+- `unit` is the name of a service, as `Get-Service` shows it in its column `Name`. A service that is paused or still starting doesn't count as running.
+- `[failed_services]` means services that don't run and whose last run ended with an error, without Windows's own.
+- A disk is written as `[disk.'C:\']`, with single quotes, or as the directory where it is mounted.
+- `[memory]` also fails while Windows itself says that memory is low. What is available is what programs can still get: Windows promises them memory before they use it, so this can be less than the Task Manager shows as available. Windows doesn't kill programs when memory runs out. They fail themselves, and nothing reports which.
+
 Leave out what you don't want. A check that can't be carried out is a warning. All of them together get 30 seconds, and there can be up to 100.
 
 ## When you get a mail
@@ -118,7 +155,7 @@ For 5 minutes after a machine started, only silence and killed programs count. T
 
 ## What is sent
 
-The machine's name, how long it has been up, entrepot's version, and for each check its name, its state and one line of text. For the page it also sends whether it runs Linux or macOS, its number of threads, how busy they are, how much memory it has and how much is available, and the size, free space and path of each disk that it checks. The text can contain the names of services, the path where a disk is mounted, and your hints. If a check can't be carried out, it says why, in the words of `systemctl` or `launchctl`. It never contains commands, logs or environment variables.
+The machine's name, how long it has been up, entrepot's version, and for each check its name, its state and one line of text. For the page it also sends whether it runs Linux, macOS or Windows, its number of threads, how busy they are, how much memory it has and how much is available, and the size, free space and path of each disk that it checks. The text can contain the names of services, the path where a disk is mounted, and your hints. If a check can't be carried out, it says why, in the words of `systemctl`, `launchctl` or Windows. It never contains commands, logs or environment variables.
 
 The machine only sends. It does nothing with the answer except write a refusal to its log, so the hub can't start anything on it. Each report is signed with the machine's key, which is good for nothing else.
 

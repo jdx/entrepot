@@ -1,4 +1,4 @@
-//! What to check, from `/etc/entrepot/health.toml`.
+//! What to check, from `health.toml`.
 
 use entrepot_core::size::Size;
 use jdx_err::{Context as _, Result, ensure};
@@ -58,7 +58,7 @@ fn fail_at() -> u8 {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Service {
-    /// systemd's name for it, or launchd's label.
+    /// systemd's or Windows's name for it, or launchd's label.
     pub unit: String,
     pub hint: Option<String>,
 }

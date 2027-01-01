@@ -72,15 +72,35 @@ jobs:
           install_args: aube node
       - run: mise run hub:test
 
+  # Only `entrepot health` works there. Linux doesn't even compile that part.
+  windows:
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Install Rust components
+        run: rustup component add clippy
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      # It makes a real service, so it isn't one of the tests that run anywhere.
+      - run: scripts/test-windows-service.ps1 target/debug/entrepot.exe
+        shell: powershell
+
   # One name for branch protection to require.
   final:
     if: ${{ always() && !cancelled() }}
     permissions: {}
-    needs: [test, hub]
+    needs: [test, hub, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
       - env:
           TEST: ${{ needs.test.result }}
           HUB: ${{ needs.hub.result }}
-        run: '[[ "$TEST" == success && "$HUB" == success ]]'
+          WINDOWS: ${{ needs.windows.result }}
+        run: '[[ "$TEST" == success && "$HUB" == success && "$WINDOWS" == success ]]'

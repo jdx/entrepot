@@ -1,5 +1,6 @@
 //! Programs that the kernel killed because memory ran out, from its log.
 
+use crate::checks::Count;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -22,12 +23,6 @@ struct Kill {
     /// Since the machine started, by the clock of `log_time`.
     at: Duration,
     reason: Reason,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Count {
-    pub machine: usize,
-    pub limit: usize,
 }
 
 #[derive(Debug)]

@@ -59,7 +59,26 @@ fn available_pages(pages: &libc::vm_statistics64) -> u64 {
         + u64::from(pages.purgeable_count)
 }
 
-#[cfg(not(target_os = "macos"))]
+/// What programs can still get. Windows promises each of them its memory, so they
+/// fail once all is promised, even if some isn't used.
+#[cfg(windows)]
+pub fn memory() -> Option<Memory> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status` is writable for the length that it names.
+    if unsafe { GlobalMemoryStatusEx(&raw mut status) } == 0 {
+        return None;
+    }
+    Some(Memory {
+        total: status.ullTotalPhys,
+        available: status.ullAvailPhys.min(status.ullAvailPageFile),
+    })
+}
+
+#[cfg(target_os = "linux")]
 pub fn memory() -> Option<Memory> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
     let value = |name: &str| -> Option<u64> {
@@ -79,6 +98,27 @@ pub fn memory_is_critical() -> Option<bool> {
     // 1 is normal, 2 a warning.
     let level: i32 = crate::process::sysctl(c"kern.memorystatus_vm_pressure_level")?;
     Some(level >= 4)
+}
+
+/// Whether Windows itself says that memory is running out.
+#[cfg(windows)]
+pub fn memory_is_critical() -> Option<bool> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{
+        CreateMemoryResourceNotification, LowMemoryResourceNotification,
+        QueryMemoryResourceNotification,
+    };
+    // SAFETY: no memory is involved.
+    let low = unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) };
+    if low.is_null() {
+        return None;
+    }
+    let mut is_low = 0;
+    // SAFETY: `low` is open and `is_low` is writable for the call.
+    let done = unsafe { QueryMemoryResourceNotification(low, &raw mut is_low) };
+    // SAFETY: it is open, and nobody uses it afterwards.
+    unsafe { CloseHandle(low) };
+    (done != 0).then_some(is_low != 0)
 }
 
 /// How long the processors worked since the machine started, and how long they
@@ -123,12 +163,54 @@ pub fn work() -> Option<Work> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn work() -> Option<Work> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetActiveProcessorGroupCount, GetSystemTimes};
+    // With more than 64 processors there are several groups, and the times are only
+    // those of one.
+    // SAFETY: no memory is involved.
+    if unsafe { GetActiveProcessorGroupCount() } != 1 {
+        return None;
+    }
+    let [mut idle, mut kernel, mut user] = [FILETIME::default(); 3];
+    // SAFETY: all three are writable for the call.
+    if unsafe { GetSystemTimes(&raw mut idle, &raw mut kernel, &raw mut user) } == 0 {
+        return None;
+    }
+    let number =
+        |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    // The kernel's time contains the idle one.
+    let all = number(kernel) + number(user);
+    Some(Work {
+        busy: all.saturating_sub(number(idle)),
+        all,
+    })
+}
+
+/// How long this machine has been up, without the time that it slept.
+#[cfg(windows)]
+pub fn uptime() -> std::time::Duration {
+    use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
+    let mut time = 0;
+    // SAFETY: `time` is writable for the call. If it fails, it stays 0.
+    unsafe { QueryUnbiasedInterruptTime(&raw mut time) };
+    std::time::Duration::from_nanos(time.saturating_mul(100))
+}
+
+/// Text as Windows takes it.
+#[cfg(windows)]
+pub fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt as _;
+    text.encode_wide().chain([0]).collect()
+}
+
+#[cfg(target_os = "linux")]
 pub fn work() -> Option<Work> {
     parse_work(&std::fs::read_to_string("/proc/stat").ok()?)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn parse_work(stat: &str) -> Option<Work> {
     let line = stat.lines().find_map(|line| line.strip_prefix("cpu "))?;
     // What comes after the eighth is contained in the first two.
@@ -152,15 +234,25 @@ mod tests {
 
     #[test]
     fn work_is_known() {
-        let before = work().unwrap();
-        assert!(before.all > 0 && before.busy <= before.all, "{before:?}");
+        // SAFETY: no memory is involved.
+        #[cfg(windows)]
+        if unsafe { windows_sys::Win32::System::Threading::GetActiveProcessorGroupCount() } > 1 {
+            assert!(work().is_none());
+            return;
+        }
+        let work = work().unwrap();
+        assert!(work.all > 0 && work.busy <= work.all, "{work:?}");
+    }
+
+    #[test]
+    fn work_is_compared_with_an_earlier_look() {
         let work = |busy, all| Work { busy, all };
         assert_eq!(work(150, 300).since(&work(100, 200)), Some(50));
         assert_eq!(work(150, 200).since(&work(100, 200)), None);
         assert_eq!(work(1, 2).since(&work(100, 200)), None);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn waiting_for_a_disk_is_no_work() {
         let stat = "cpu  10 20 30 400 50 6 7 8 9 9\ncpu0 1 1 1 1 1 1 1 1 1 1\n";

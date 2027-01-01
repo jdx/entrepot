@@ -29,7 +29,31 @@ env:
   MBX_DISABLE: "1"
 
 jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - run: cargo build --release --locked --package entrepot --target x86_64-pc-windows-msvc
+        env:
+          # So that it needs no Visual C++ runtime, which not every Windows has.
+          RUSTFLAGS: -C target-feature=+crt-static
+      - run: target/x86_64-pc-windows-msvc/release/entrepot.exe --version
+      # Not `files-`, which release.yml publishes.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: target/x86_64-pc-windows-msvc/release/entrepot.exe
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    needs: windows
     # Not the newest Ubuntu, so that it also runs with an older glibc.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -58,12 +82,17 @@ jobs:
       - run: mise run build:linux-arm
         env:
           ENTREPOT_MACOS_PROGRAM: ${{ github.workspace }}/target/aarch64-apple-darwin/release/entrepot
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+          path: target/windows
       - name: Pack
         run: |
           mkdir dist
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
             tar -czf "dist/entrepot-$target.tar.gz" -C "target/$target/release" entrepot
           done
+          zip -j dist/entrepot-x86_64-pc-windows-msvc.zip target/windows/entrepot.exe
       - name: Write the completions and check them
         run: scripts/check-release target/x86_64-unknown-linux-gnu/release/entrepot dist
       # release.yml only publishes files with these checksums.

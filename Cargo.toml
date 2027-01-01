@@ -31,6 +31,7 @@ tempfile = "3"
 toml = "1"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 usage-rs = { version = "8", features = ["diagnostics", "completions"] }
+windows-sys = "0.61"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
