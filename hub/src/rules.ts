@@ -73,6 +73,10 @@ export interface Machine {
   at: number;
   /** When it came, by ours. */
   seen: number;
+  /** Seconds since it started, in the newest report. */
+  up?: number;
+  /** When it last restarted, if the hub saw its uptime drop. */
+  restarted?: number;
   version: string;
   checks: Check[];
   /** Reports in a row, for each check. */
@@ -133,9 +137,13 @@ export function receive(hub: Hub, name: string, report: Report, now: number): st
     ...(known ?? { streaks: new Map(), problems: new Map() }),
     at: report.at,
     seen: now,
+    up: report.up,
     version: report.version,
     checks: report.checks,
   };
+  if (known?.up !== undefined && report.up + 60 < known.up) {
+    machine.restarted = Math.max(0, now - report.up * SECOND);
+  }
   delete machine.unusable;
   if (report.figures) machine.figures = report.figures;
   else delete machine.figures;
