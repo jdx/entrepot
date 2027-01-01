@@ -1,6 +1,6 @@
 ---
 name: entrepot
-description: Run a command on another machine against an exact snapshot of the current Git worktree with `entrepot run`, and get its output and exit code back. Use for heavy builds, tests and lints when the user or project wants them on a worker, to test on macOS from Linux, to hold a worker's slot for other work, and when a command run through entrepot fails, waits or exits with 125.
+description: Run a command on another machine against an exact snapshot of the current Git worktree with `entrepot run`, and get its output and exit code back. Use for fleet resource history, heavy builds, tests and lints when the user or project wants them on a worker, to test on macOS from Linux, to hold a worker's slot for other work, and when a command run through entrepot fails, waits or exits with 125.
 ---
 
 # entrepot
@@ -16,6 +16,14 @@ is incremental. `entrepot run --help` has all options.
 
 **Only run code that the user trusts.** Commands aren't isolated from the worker's
 account. Don't use it for code from strangers, such as a reproduction from an issue.
+
+## Read the fleet
+
+Use `entrepot fleet` for the last readings and trends or `entrepot fleet
+--machine oak --json` for one machine. Check report age, hub warnings and
+missing samples before recommending a worker. An idle CPU does not imply
+that the build queue has a slot. Never use a machine reporting key to read
+the dashboard. See docs/health.md for Access login and offline snapshots.
 
 ## What belongs there
 

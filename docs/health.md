@@ -2,13 +2,15 @@
 
 `entrepot health` checks a machine once a minute and reports the outcome to a small program on your own Cloudflare account, the hub. The hub mails you when a check fails, and when a machine stops reporting. It also has a page that shows all machines.
 
-It works on Linux, on Macs with Apple silicon and on Windows with an x64 processor. On Windows it is all that entrepot can do. `entrepot run` neither needs nor notices any of it.
+It works on Linux, on Macs with Apple silicon and on Windows with an x64 processor. Windows also supports `entrepot fleet`. `entrepot run` neither needs nor notices any of it.
 
 ## Set up the hub
 
 You need a domain on Cloudflare that [may send mail](https://developers.cloudflare.com/email-service/), and your own address confirmed there as a destination.
 
-In a checkout of entrepot, copy `hub/wrangler.example.jsonc` to `hub/wrangler.jsonc`, change what is marked, and run `mise run hub:deploy`. Do that again to add or remove a machine. The file contains no secrets.
+In a checkout of entrepot, copy `hub/wrangler.example.jsonc` to `hub/wrangler.jsonc`, change what is marked, and run `mise run hub:deploy`. To add or remove a machine, edit the same local file and run the task again. The file contains no secrets.
+
+Use a clean checkout on the branch you want to deploy. The task runs `git pull --ff-only` against its configured upstream, reloads mise, installs the locked dependencies, runs the tests, type checks and dry run, then deploys with your local `hub/wrangler.jsonc`. A failed pull or check stops the deployment. Local commits and uncommitted edits can still be included.
 
 `https://<your address>/health` answers `works` while the hub looks at the machines every minute and its last mail went out. Let something outside Cloudflare ask it now and then. Its first look comes a minute after the first report or the first time that something asks, and until then it says `doesn't work`. It speaks only for the hub, so it can say `works` before any machine has reported.
 
@@ -170,3 +172,41 @@ Whoever takes over a machine has its key and can, until you take the key out of 
 - see from the answers whether the hub takes the reports
 
 They can't report for another machine, see the page or anything else in the hub, send mail to anybody else, or start anything on any machine.
+
+## Fleet in a terminal
+
+`entrepot fleet` reads the hub over HTTPS. Put the hostname alone in
+`~/.config/entrepot/fleet.toml` (or under `$XDG_CONFIG_HOME`).
+
+```toml
+host = "fleet.example.com"
+```
+
+Keep `/api/fleet` behind the same Access application as the page. Use an
+Access application token in `ENTREPOT_FLEET_JWT` or set
+`ENTREPOT_FLEET_CLIENT_ID` and `ENTREPOT_FLEET_CLIENT_SECRET` for a service
+token the application's policy accepts. Scope these to the viewing command.
+The keys that sign machine reports cannot read the dashboard. The command
+does not follow redirects or send commands to a machine.
+
+```sh
+entrepot fleet
+entrepot fleet --watch
+entrepot fleet --machine oak --json > oak.json
+entrepot fleet --file oak.json
+```
+
+Watch refreshes every minute and retries temporary network and server errors on the same interval. Authentication and configuration errors stop the command. JSON emits one report per line. Saved reports
+contain machine names, paths and check details. Keep them private.
+
+Each machine shows its last report, including its age. Late means at least
+two minutes old, silent at least five. The last values can be stale. A
+machine that has never reported has no readings. A successful command means
+the report could be read. Check machine states separately.
+
+CPU and used memory are shown in hourly bars for the last 24 hours. The
+scale is 0 to 100 percent. A dot marks an hour without samples. The JSON
+counts give the number of reporting minutes per hour. Memory history starts
+with the first report after the hub upgrade. Disk use shows six-hour samples
+for the last seven days, scaled to each disk's observed peak. Current free
+space comes from the latest report. All histories run oldest to newest.
