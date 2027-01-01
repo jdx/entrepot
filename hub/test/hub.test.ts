@@ -233,15 +233,33 @@ test("fleet includes missing hosts, sample gaps and last-known disk use without 
   assert.equal(current.machines[0]?.cpu?.values.at(-1),0);
   assert.equal(current.machines[0]?.cpu?.values.at(-2),null);
   assert.equal(current.machines[0]?.memory?.values.at(-1),75);
+  assert.equal(current.machines[0]?.jobs, undefined);
   assert.equal(current.machines[0]?.disks?.[0]?.samples[0]?.used,40);
   const later = await hub.fleet(NOW + 3600000);
   assert.equal(later.machines[0]?.state,"silent");
   assert.equal(later.machines[0]?.cpu?.values.at(-1),null);
   assert.equal(storage.alarm,null);
-  await hub.report("oak", JSON.stringify({ ...data, at: NOW + 3660_000, up: 120 }), NOW + 3660_000);
+  await hub.report("oak", JSON.stringify({
+    ...data,
+    at: NOW + 3660_000,
+    up: 120,
+    figures: { ...data.figures, jobs: { running: 2, queued: 1, slots: 4 } },
+  }), NOW + 3660_000);
   const afterReboot = await hub.fleet(NOW + 3660_000);
   assert.equal(afterReboot.machines[0]?.up, 120);
   assert.equal(afterReboot.machines[0]?.restarted, NOW + 3660_000 - 120_000);
+  assert.equal(afterReboot.machines[0]?.jobs?.values.at(-1), 3);
+  assert.equal(afterReboot.machines[0]?.jobs?.max.at(-1), 3);
+  assert.equal(afterReboot.machines[0]?.jobs?.counts.at(-1), 1);
+  // Clamping high job counts avoids Uint8Array wrap-around to 0 (missing).
+  await hub.report("oak", JSON.stringify({
+    ...data,
+    at: NOW + 3720_000,
+    up: 180,
+    figures: { ...data.figures, jobs: { running: 300, queued: 50, slots: 4 } },
+  }), NOW + 3720_000);
+  const clamped = await hub.fleet(NOW + 3720_000);
+  assert.equal(clamped.machines[0]?.jobs?.max.at(-1), 254);
 });
 
 test("late and silent machines retain the rejection reason until recovery", async () => {

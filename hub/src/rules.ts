@@ -90,6 +90,7 @@ export interface Machine {
   figures?: Figures;
   cpuHistory?: History;
   memoryHistory?: History;
+  jobsHistory?: History;
   /** How much of each disk was used, by its path. */
   disks?: Map<string, { at: number; used: number }[]>;
   /** What is over and can't come back any more. The newest is the last. */
@@ -154,6 +155,10 @@ export function receive(hub: Hub, name: string, report: Report, now: number): st
   if (memory && memory.total > 0) {
     const used = 100 * (1 - Math.min(memory.available, memory.total) / memory.total);
     machine.memoryHistory = record(machine.memoryHistory, used, now);
+  }
+  const jobs = report.figures?.jobs;
+  if (jobs) {
+    machine.jobsHistory = record(machine.jobsHistory, jobs.running + jobs.queued, now);
   }
   const disks: NonNullable<Machine["disks"]> = new Map();
   for (const { path, free, total } of report.figures?.disks ?? []) {

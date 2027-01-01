@@ -285,10 +285,39 @@ test("the page shows fleet summary, memory history, uptime, reboots, disk delta,
     undefined,
   );
   const busyPage = busy.page;
+  assert.doesNotMatch(good().page, /id="tab-jobs"/);
   assert.match(busyPage, /At <time data-ts="\d+" data-fmt="time-zone">12:11 PM UTC<\/time>/);
   assert.match(busyPage, /<strong>2\/4<\/strong> jobs \(<strong class="careful">1 queued<\/strong>\)/);
   assert.match(busyPage, /2\/4 jobs, 1 queued/);
   assert.match(busyPage, /<span class="careful">12% · load 18\.50, 12\.25<\/span>/);
+  assert.match(busyPage, /id="tab-jobs" role="tab" aria-selected="false" aria-controls="panel-jobs" data-metric="jobs"/);
+  assert.match(busyPage, /id="panel-jobs" role="tabpanel" aria-labelledby="tab-jobs" data-panel="jobs" hidden/);
+  assert.match(busyPage, /aria-label="oak Jobs by quarter hour"/);
+  assert.match(busyPage, /4 slots · 1 queued/);
+  assert.match(busyPage, /3 jobs · 1\/15 min/);
+  // Fractional average + max shown when jobs vary inside a 15-minute bar.
+  busy.now += MINUTE;
+  assert.equal(
+    receive(
+      busy.hub,
+      "oak",
+      {
+        at: busy.now,
+        up: 1e6,
+        version: "1",
+        checks: [fine],
+        figures: { ...figures, jobs: { running: 0, queued: 0, slots: 4 } },
+      },
+      busy.now,
+    ),
+    undefined,
+  );
+  assert.match(busy.page, /1\.5 avg \(max 3\) jobs · 2\/15 min/);
+  assert.match(busy.page, /peak 3/);
+  // Late report marks current jobs as Stale in the Jobs panel.
+  busy.now += 2 * MINUTE;
+  const jobsPanelHtml = /<div id="panel-jobs"[^>]*>.*?<\/div>\n<\/section>/s.exec(busy.page)?.[0] ?? "";
+  assert.match(jobsPanelHtml, />Stale</);
 
   // Stale load is hidden even when CPU is undefined.
   const noCpuLoad = new World();
