@@ -13,9 +13,10 @@ on:
 
 permissions: {}
 
-# A deploy that has started finishes first. Of those that wait, only the newest is left.
+# A deploy that has started finishes first. Of those that wait, only the newest is left. Each
+# branch has its own group, so a run on another one, which deploys nothing, can't replace them.
 concurrency:
-  group: deploy-hub
+  group: deploy-hub-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
