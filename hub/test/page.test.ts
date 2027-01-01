@@ -408,6 +408,8 @@ test("the page includes the logo and favicon without breaking the timestamp hook
   assert.match(html, /<div class="top"><div class="brand"><svg class="logo" viewBox="0 0 32 32" aria-hidden="true">.*<\/svg><b>entrepot<\/b><\/div><span>At /);
   const brand = /<div class="brand">(.*?)<\/div>/s.exec(html)?.[1] ?? "";
   assert.doesNotMatch(brand, /<span/);
+  // Keep meter SVG bars from inflating grid tracks to 100x their height (800px).
+  assert.match(html, /\.bar\s*\{[^}]*flex:\s*1 1 0;\s*width:\s*0;/);
 });
 
 test("CPU history stays bounded and drops the oldest minute", () => {
