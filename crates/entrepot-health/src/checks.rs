@@ -656,7 +656,7 @@ fn mount_status(list: &[u8], path: &Path) -> Option<MountStatus> {
                 return true;
             }
             if mounts.iter().any(|other| {
-                other.parent == parent.id && other.at == parent.at && other.id != cur.id
+                other.parent == parent.id && other.id != cur.id && cur.at.starts_with(&other.at)
             }) {
                 return false;
             }
@@ -1007,7 +1007,9 @@ mod tests {
             30 32 8:8 / /over/logs rw - ext4 /dev/h rw\n\
             31 20 8:9 / /over rw - ext4 /dev/i rw\n\
             32 31 8:10 / /over rw - ext4 /dev/j rw\n\
-            33 31 8:11 / /over/logs ro - ext4 /dev/k ro\n";
+            33 31 8:11 / /over/logs ro - ext4 /dev/k ro\n\
+            34 20 8:12 / /shadow/logs ro - ext4 /dev/l ro\n\
+            35 20 8:13 / /shadow rw - ext4 /dev/m rw\n";
         let status = |path: &str| mount_status(list, Path::new(path));
         // ProtectSystem=strict makes per-mount VFS options `ro`, while the superblock stays `rw`.
         assert_eq!(status("/"), Some(MountStatus { read_only: false }));
@@ -1027,6 +1029,8 @@ mod tests {
         assert_eq!(status("/binddisk"), Some(MountStatus { read_only: false }));
         // Visible /over/logs (30, parent 32) wins over hidden /over/logs (33, under overmounted 31).
         assert_eq!(status("/over/logs"), Some(MountStatus { read_only: false }));
+        // Mount at /shadow/logs (34) is hidden by intermediate ancestor /shadow (35) on same parent.
+        assert_eq!(status("/shadow/logs"), None);
     }
 
     #[test]
