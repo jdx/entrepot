@@ -41,8 +41,8 @@ $listener = New-Object Net.HttpListener
 $listener.Prefixes.Add('http://localhost:18999/')
 $listener.Start()
 try {
-    # Let Windows Update finish starting before measuring the service's first check.
-    Start-Service wuauserv
+    # Windows Update requires membership in the local Users group.
+    Add-LocalGroupMember -SID 'S-1-5-32-545' -Member "NT SERVICE\$name"
     Start-Service $name
     $report = Receive $listener
     Check 'it reports as Windows' ($report.figures.system -eq 'windows')
