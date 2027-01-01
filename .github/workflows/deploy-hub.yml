@@ -1,0 +1,45 @@
+name: deploy-hub
+
+# The code only. Whoever runs the hub changes its settings with `mise run hub:deploy`.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - hub/**
+      - scripts/deploy-hub
+      - mise.toml
+      - .github/workflows/deploy-hub.yml
+
+permissions: {}
+
+# A deploy that has started finishes first. Of those that wait, only the newest is left.
+concurrency:
+  group: deploy-hub
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'jdx/entrepot' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Only main can use this environment and its secrets.
+    environment: cloudflare
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+          min_version: 2026.12.0
+          install_args: aube node
+      # Nothing is deployed if this fails. It doesn't get the token.
+      - run: mise run hub:test
+      - run: scripts/deploy-hub
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          # It can edit this one Worker and nothing else.
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

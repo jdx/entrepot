@@ -202,6 +202,7 @@ The worker never connects back, and gets no credentials unless one is named with
 - **On macOS it is a daemon,** with an account of its own, because an agent runs only while somebody is signed in. macOS lets no such account read which programs were killed, so there only the lack of memory itself counts.
 - **On Windows it is a service with a virtual account,** which Windows makes for one service, without a password. The program talks to Windows's service manager itself, because Windows ends a service that doesn't. `health run` finds out by itself whether Windows started it, so the same command also works in a terminal. A service has no output, so messages go to the event log.
 - **Only `health` exists on Windows.** The rest needs Unix. Those commands aren't in the program there, and their crates are empty.
+- **A deploy from `main` brings code and no settings.** The repository is public, and the settings name machines and addresses. So the workflow tells Cloudflare to keep each of them, by name, and fails if one is missing. Its token can edit this Worker and nothing else. Of what wrangler says, it shows only the version or the number of an error, since the rest can contain settings.
 - **Each report names its format,** because machines and hub aren't updated together. The hub tells "can't be read" from "silent".
 
 ## Not in stage 1

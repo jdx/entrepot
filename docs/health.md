@@ -10,6 +10,8 @@ You need a domain on Cloudflare that [may send mail](https://developers.cloudfla
 
 In a checkout of entrepot, copy `hub/wrangler.example.jsonc` to `hub/wrangler.jsonc`, change what is marked, and run `mise run hub:deploy`. Do that again to add or remove a machine. The file contains no secrets.
 
+In `jdx/entrepot` itself, every change of the hub on `main` is also deployed, by `.github/workflows/deploy-hub.yml`. That replaces only the code and keeps the settings and the address of the last `mise run hub:deploy`. So update your checkout before you change a setting, or you deploy older code with it. If the code needs a new setting, add that by hand before the change is merged: until the hub has it, the workflow fails and the hub stays as it is.
+
 `https://<your address>/health` answers `works` while the hub looks at the machines every minute and its last mail went out. Let something outside Cloudflare ask it now and then. Its first look comes a minute after the first report or the first time that something asks, and until then it says `doesn't work`. It speaks only for the hub, so it can say `works` before any machine has reported.
 
 ## Set up the page
