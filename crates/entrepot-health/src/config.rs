@@ -19,6 +19,7 @@ pub struct Config {
     pub machine: String,
     /// The file with the key. systemd gives the service one otherwise.
     pub key: Option<PathBuf>,
+    pub updates: Option<Updates>,
     pub memory: Option<Memory>,
     /// By the path where the disk is mounted.
     #[serde(default)]
@@ -39,6 +40,10 @@ pub struct Worker {
     /// Optional slot limit shown beside running jobs.
     pub max_jobs: Option<u32>,
 }
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Updates {}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,6 +118,7 @@ impl Config {
             );
         }
         let count = usize::from(config.memory.is_some())
+            + usize::from(config.updates.is_some())
             + config.disk.len()
             + config.service.len()
             + usize::from(config.failed_services.is_some());
@@ -201,6 +207,8 @@ mod tests {
             format!("{START}{}", (0..count).map(one).collect::<String>())
         };
         assert!(Config::parse(&services(100)).is_ok());
+        assert!(Config::parse(&format!("{START}[updates]")).is_ok());
+        assert!(error(&format!("{}[updates]", services(100))).contains("at most 100"));
         assert!(error(&services(101)).contains("at most 100"));
         let long = format!("{START}[disk.\"/{}\"]", "a".repeat(200));
         assert!(error(&long).contains("longer than 200"));

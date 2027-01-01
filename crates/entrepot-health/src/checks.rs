@@ -1,5 +1,7 @@
 //! The checks themselves. One that can't be carried out is a warning, never fine.
 
+mod updates;
+
 #[cfg(unix)]
 use crate::config::Worker;
 use crate::config::{self, Config, Disk, FailedServices, Memory, Service};
@@ -144,6 +146,7 @@ pub struct Count {
 pub struct Checks {
     config: Config,
     disks: Disks,
+    updates: updates::Cache,
     #[cfg(unix)]
     jobs: WorkerJobs,
     /// Only Linux says in a log which programs it killed.
@@ -157,6 +160,7 @@ impl Checks {
         Self {
             config,
             disks: Disks::default(),
+            updates: updates::Cache::default(),
             #[cfg(unix)]
             jobs: WorkerJobs::default(),
             #[cfg(unix)]
@@ -228,6 +232,9 @@ impl Checks {
         #[cfg(unix)]
         if let Some(worker) = &self.config.worker {
             figures.jobs = self.jobs.read(worker, end);
+        }
+        if self.config.updates.is_some() {
+            all.push(self.updates.check(end));
         }
         Outcome {
             checks: all,
@@ -746,6 +753,11 @@ fn systemctl(args: &[&str], end: Instant) -> Result<String> {
 
 #[cfg(unix)]
 fn output(command: &mut Command, limit: Duration) -> Result<String> {
+    capture(command, limit, true).map(|(text, _)| text)
+}
+
+#[cfg(unix)]
+fn capture(command: &mut Command, limit: Duration, show_errors: bool) -> Result<(String, String)> {
     let name = command.get_program().to_string_lossy().into_owned();
     let mut child = command
         .stdin(Stdio::null())
@@ -778,11 +790,14 @@ fn output(command: &mut Command, limit: Duration) -> Result<String> {
     };
     let join = |text: thread::JoinHandle<String>| text.join().unwrap_or_default();
     if !status.success() {
+        if !show_errors {
+            bail!("{name} failed with {status}");
+        }
         let errors = join(errors);
         let why = errors.lines().rfind(|line| !line.trim().is_empty());
         bail!("{name} failed: {}", why.unwrap_or(&status.to_string()));
     }
-    Ok(join(text))
+    Ok((join(text), join(errors)))
 }
 
 #[cfg(unix)]

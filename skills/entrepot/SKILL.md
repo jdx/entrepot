@@ -93,3 +93,10 @@ entrepot hold --worker elm -- ssh elm ./measure.sh
 
 Don't use `entrepot run` with the same worker inside it. It can wait forever for the slot
 that `hold` has. `--first` goes ahead of everyone who waits, so ask the user before.
+
+## Check for OS updates
+
+On a machine with `[updates]` in its health configuration, `entrepot health check`
+reads the local update list (APT or macOS). The health service
+checks hourly. An OS updates warning doesn't prevent runs. Check the message to
+tell pending updates from a list that couldn't be read.
