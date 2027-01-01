@@ -87,6 +87,9 @@ jobs:
         run: rustup component add clippy
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      # It makes a real service, so it isn't one of the tests that run anywhere.
+      - run: scripts/test-windows-service.ps1 target/debug/entrepot.exe
+        shell: powershell
 
   # One name for branch protection to require.
   final:

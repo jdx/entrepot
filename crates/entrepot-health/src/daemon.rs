@@ -2,13 +2,16 @@
 //! goes nowhere, so messages go to the event log.
 
 use entrepot_worker::machine::wide;
-use jdx_err::{Context as _, Result};
+use jdx_err::{Context as _, Report, Result};
 use std::ffi::{OsStr, c_void};
 use std::io;
+use std::panic;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
 use windows_sys::Win32::Foundation::{
     ERROR_CALL_NOT_IMPLEMENTED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT,
     ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR,
@@ -28,6 +31,8 @@ const SOURCE: &str = "entrepot-health";
 
 /// Windows calls `main` without a way to hand it something.
 static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+/// Ends `main`: with nothing if Windows asks for it, or with what went wrong.
+static END: Mutex<Option<Sender<Result<()>>>> = Mutex::new(None);
 /// Where to tell Windows how the service is.
 static STATUS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 /// Null unless this is a service.
@@ -57,7 +62,8 @@ pub fn serve(config: &Path) -> Result<bool> {
     Err(error).context("can't run as a service")
 }
 
-/// Windows calls it in a thread of its own.
+/// Windows calls it in a thread of its own, and waits for its end when the service
+/// stops. So another thread does the work, which ends with the program.
 unsafe extern "system" fn main(_: u32, _: *mut *mut u16) {
     let source = wide(OsStr::new(SOURCE));
     // SAFETY: `source` ends in NUL, and null means this machine.
@@ -65,22 +71,42 @@ unsafe extern "system" fn main(_: u32, _: *mut *mut u16) {
         unsafe { RegisterEventSourceW(null(), source.as_ptr()) },
         Ordering::SeqCst,
     );
+    let (send, end) = mpsc::channel();
+    *END.lock().expect("no thread fails with it") = Some(send.clone());
     // SAFETY: the name ends in NUL, and `control` doesn't use the pointer.
     let status = unsafe { RegisterServiceCtrlHandlerExW([0].as_ptr(), Some(control), null()) };
     STATUS.store(status, Ordering::SeqCst);
     tell(SERVICE_RUNNING, 0);
     let config = CONFIG.get().expect("it was set before");
-    if let Err(error) = crate::report(config) {
-        crate::log(true, format_args!("{error:#}"));
-        tell(SERVICE_STOPPED, 1);
+    let work = thread::Builder::new().spawn(move || {
+        // Otherwise Windows would take a service that does nothing for a running one.
+        let result = panic::catch_unwind(|| crate::report(config))
+            .unwrap_or_else(|_| Err(Report::msg("entrepot has a bug and can't go on")));
+        let _ = send.send(result);
+    });
+    let ended = match work {
+        Ok(_) => end.recv().unwrap_or_else(|e| Err(e.into())),
+        Err(error) => Err(error.into()),
+    };
+    match ended {
+        Ok(()) => tell(SERVICE_STOPPED, 0),
+        Err(error) => {
+            crate::log(true, format_args!("{error:#}"));
+            tell(SERVICE_STOPPED, 1);
+        }
     }
 }
 
 unsafe extern "system" fn control(what: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
     match what {
-        // Nothing has to be finished. `serve` returns after this, and the program
-        // ends.
-        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => tell(SERVICE_STOPPED, 0),
+        // Nothing has to be finished.
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            if let Ok(end) = END.lock()
+                && let Some(end) = &*end
+            {
+                let _ = end.send(Ok(()));
+            }
+        }
         SERVICE_CONTROL_INTERROGATE => {}
         _ => return ERROR_CALL_NOT_IMPLEMENTED,
     }
