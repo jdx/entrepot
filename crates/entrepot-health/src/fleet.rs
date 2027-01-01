@@ -157,6 +157,14 @@ fn dashboard(data: &Value, only: Option<&str>) -> Result<String> {
         if m["seen"].is_null() {
             continue;
         }
+        if let Some(at) = m["rejected"]["at"].as_u64() {
+            writeln!(
+                out,
+                "  Report rejected {} ago: {}",
+                elapsed(now.saturating_sub(at) / 1000),
+                clean(&m["rejected"]["why"])
+            )?;
+        }
         let f = &m["figures"];
         let cpu = f["cpu"]
             .as_f64()
@@ -202,7 +210,8 @@ fn dashboard(data: &Value, only: Option<&str>) -> Result<String> {
                 points.iter().flatten().next_back(),
             ) {
                 let peak = points.iter().flatten().copied().fold(0., f64::max);
-                let scaled = points.map(|x| x.map(|n| n / peak.max(1.) * 100.));
+                let scaled =
+                    points.map(|x| x.map(|n| if peak > 0. { n / peak * 100. } else { 0. }));
                 writeln!(
                     out,
                     "  {}  7d used {}  {first:.1} → {last:.1} GiB  peak {peak:.1}",
@@ -284,11 +293,24 @@ mod tests {
         assert_eq!(bars(&[None, Some(0.), Some(100.)]), "·▁█");
     }
     #[test]
+    fn disk_bars_scale_to_positive_peaks_smaller_than_a_gib() {
+        for (used, bar) in [(0, "▁"), (536870912, "█")] {
+            let data = serde_json::json!({"now":100,"machines":[{"name":"oak","seen":99,
+                "disks":[{"path":"/","samples":[{"at":99,"used":used}]}]}]});
+            assert!(
+                dashboard(&data, None)
+                    .unwrap()
+                    .contains(&format!("·{bar}  "))
+            );
+        }
+    }
+    #[test]
     fn late_and_missing_hosts_are_visible() {
-        let data = serde_json::json!({"now":500000,"machines":[{"name":"oak","state":"silent","seen":100000,
+        let data = serde_json::json!({"now":500000,"machines":[{"name":"oak","state":"silent","seen":100000,"rejected":{"at":470000,"why":"bad clock"},
             "checks":[{"name":"disk","state":"warn","text":"low\u{001b}[2J"}]},
             {"name":"elm","state":"never"}]});
         let view = dashboard(&data, None).unwrap();
+        assert!(view.contains("Report rejected 30s ago: bad clock"));
         assert!(view.contains("6m ago") && view.contains("no report") && !view.contains('\x1b'));
         assert!(!dashboard(&data, Some("elm")).unwrap().contains("oak"));
         assert!(dashboard(&data, Some("absent")).is_err());

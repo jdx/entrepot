@@ -237,3 +237,19 @@ test("fleet includes missing hosts, sample gaps and last-known disk use without 
   assert.equal(later.machines[0]?.cpu?.values.at(-1),null);
   assert.equal(storage.alarm,null);
 });
+
+test("late and silent machines retain the rejection reason until recovery", async () => {
+  const hub = new Hub(new Memory(), settings, async () => {});
+  await hub.report("oak", body(NOW), NOW);
+  const rejected = NOW + 60_000;
+  await assert.rejects(hub.report("oak", body(rejected, 99), rejected), /newer/);
+  for (const [minutes, status] of [[1, "unusable"], [2, "late"], [5, "silent"]] as const) {
+    const machine = (await hub.fleet(NOW + minutes * 60_000)).machines[0];
+    assert.equal(machine?.state, status);
+    assert.equal(machine?.rejected?.at, rejected);
+    assert.match(machine?.rejected?.why ?? "", /newer/);
+  }
+  const back = NOW + 360_000;
+  await hub.report("oak", body(back), back);
+  assert.equal((await hub.fleet(back)).machines[0]?.rejected, undefined);
+});

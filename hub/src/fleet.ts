@@ -17,11 +17,12 @@ export function fleet(state: Hub, names: Map<string, string>, now: number, unsen
     if (!m) return { name, place, state: "never" };
     const age = now - m.seen;
     const checks = m.checks.filter(c => c.state !== "ok");
+    const rejected = m.unusable && m.unusable.at > m.seen ? m.unusable : undefined;
     const status = age >= SILENT ? "silent" : age >= MISSED ? "late" :
-      m.unusable && m.unusable.at > m.seen ? "unusable" :
+      rejected ? "unusable" :
       checks.some(c => c.state === "fail") ? "fail" : checks.length ? "warn" : "ok";
     return {
-      name, place, state: status, seen: m.seen, version: m.version, checks,
+      name, place, state: status, seen: m.seen, version: m.version, checks, rejected,
       figures: m.figures,
       cpu: hours(m.cpuHistory, now),
       memory: hours(m.memoryHistory, now),
