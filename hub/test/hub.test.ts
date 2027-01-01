@@ -217,3 +217,39 @@ test("the page tells about a mail that didn't go out", async () => {
   await hub.look(NOW);
   assert.match(await hub.page(NOW, "n"), /The last mail didn&#39;t go out/);
 });
+
+test("fleet includes missing hosts, sample gaps and last-known disk use without changing alarms", async () => {
+  const storage = new Memory();
+  const hub = new Hub(storage, { ...settings, machines: new Map([["oak", ""], ["elm", ""]]) }, async () => {});
+  const data = { ...JSON.parse(body(NOW)), figures: { system: "linux", threads: 8, cpu: 0,
+    memory: { available: 25, total: 100 }, disks: [{path:"/",free:60,total:100,percent:40}] } };
+  await hub.report("oak", JSON.stringify(data), NOW);
+  storage.alarm = null;
+  const current = await hub.fleet(NOW);
+  assert.equal(current.machines[1]?.state,"never");
+  assert.equal(current.machines[0]?.state,"ok");
+  assert.equal(current.machines[0]?.cpu?.values.at(-1),0);
+  assert.equal(current.machines[0]?.cpu?.values.at(-2),null);
+  assert.equal(current.machines[0]?.memory?.values.at(-1),75);
+  assert.equal(current.machines[0]?.disks?.[0]?.samples[0]?.used,40);
+  const later = await hub.fleet(NOW + 3600000);
+  assert.equal(later.machines[0]?.state,"silent");
+  assert.equal(later.machines[0]?.cpu?.values.at(-1),null);
+  assert.equal(storage.alarm,null);
+});
+
+test("late and silent machines retain the rejection reason until recovery", async () => {
+  const hub = new Hub(new Memory(), settings, async () => {});
+  await hub.report("oak", body(NOW), NOW);
+  const rejected = NOW + 60_000;
+  await assert.rejects(hub.report("oak", body(rejected, 99), rejected), /newer/);
+  for (const [minutes, status] of [[1, "unusable"], [2, "late"], [5, "silent"]] as const) {
+    const machine = (await hub.fleet(NOW + minutes * 60_000)).machines[0];
+    assert.equal(machine?.state, status);
+    assert.equal(machine?.rejected?.at, rejected);
+    assert.match(machine?.rejected?.why ?? "", /newer/);
+  }
+  const back = NOW + 360_000;
+  await hub.report("oak", body(back), back);
+  assert.equal((await hub.fleet(back)).machines[0]?.rejected, undefined);
+});

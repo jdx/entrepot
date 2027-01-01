@@ -31,6 +31,7 @@ enum Commands {
     Hold(Hold),
     #[cfg(unix)]
     Clean(Clean),
+    Fleet(Fleet),
     Health(Health),
     /// Generate shell completions
     Completion(usage_rs::completion::Completion),
@@ -181,6 +182,23 @@ struct Clean {
     /// Worker to clean, as named in the configuration or for `ssh`
     #[usage(short, long, env = "ENTREPOT_WORKER")]
     worker: Option<String>,
+}
+
+/// Show machine health, CPU, memory and disk history from the fleet hub
+#[derive(Debug, Args)]
+struct Fleet {
+    /// Display a saved JSON report without connecting to the hub
+    #[usage(long, conflicts("--watch"))]
+    file: Option<PathBuf>,
+    /// Show only this machine
+    #[usage(long)]
+    machine: Option<String>,
+    /// Print the versioned JSON response, one line per refresh
+    #[usage(long)]
+    json: bool,
+    /// Refresh every minute
+    #[usage(long)]
+    watch: bool,
 }
 
 /// Check this machine and report when something is wrong
@@ -379,6 +397,15 @@ fn dispatch(command: Commands) -> Result<i32> {
         #[cfg(unix)]
         Commands::Clean(clean) => {
             entrepot_client::clean(&config::worker(clean.worker.as_deref())?, clean.all)?;
+            Ok(0)
+        }
+        Commands::Fleet(fleet) => {
+            entrepot_health::fleet::show(
+                fleet.machine.as_deref(),
+                fleet.json,
+                fleet.watch,
+                fleet.file.as_deref(),
+            )?;
             Ok(0)
         }
         Commands::Health(health) => match health.command {

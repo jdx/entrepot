@@ -16,6 +16,7 @@ async function send(body: string, headers: Record<string, string> = {}) {
       return undefined;
     },
     works: async () => true,
+    fleet: async () => ({}),
     page: async () => "the page",
   };
   const request = new Request("https://report.example.com/report", {
@@ -60,6 +61,7 @@ test("anybody can ask whether it works", async () => {
     const receiver: Receiver = {
       report: async () => undefined,
       works: async () => works,
+      fleet: async () => ({}),
       page: async () => "the page",
     };
     const request = new Request(`https://report.example.com${path}`, { method });
@@ -75,6 +77,7 @@ test("only somebody who signed in gets the page", async () => {
   const receiver: Receiver = {
     report: async () => undefined,
     works: async () => true,
+    fleet: async () => ({}),
     page: async (nonce) => `the page ${nonce}`,
   };
   const ask = (wanted?: string, passed?: string, method = "GET") =>
@@ -108,6 +111,7 @@ test("the favicon requires Access login and serves an adaptive SVG safely", asyn
   const receiver: Receiver = {
     report: async () => undefined,
     works: async () => true,
+    fleet: async () => ({}),
     page: async () => "the page",
   };
   const ask = (wanted?: string, passed?: string, method = "GET") =>
@@ -198,4 +202,23 @@ test("text stays on one line and has no links", () => {
   assert.equal(plain("a\r\nBcc: b\u202e\u2028c  d", 50), "a Bcc: b c d");
   assert.equal(plain("https://example.com", 50), "https: //example.com");
   assert.equal(plain("abcdef", 4), "abc…");
+});
+
+test("fleet is read-only, private and never cached", async () => {
+  let reads = 0;
+  const receiver: Receiver = {
+    report: async () => undefined, works: async () => true, page: async () => "",
+    fleet: async () => { reads++; return { machines: ["oak"] }; },
+  };
+  const ask = (wanted?: string, passed?: string, method = "GET") =>
+    handle(new Request("https://report.example.com/api/fleet", { method }), machines, () => receiver, { wanted, passed });
+  assert.equal((await ask()).status, 403);
+  assert.equal((await ask("tag")).status, 403);
+  assert.equal((await ask("tag","other")).status, 403);
+  assert.equal((await ask("tag","tag","POST")).status, 405);
+  assert.equal(reads, 0);
+  const answer = await ask("tag","tag");
+  assert.equal(answer.headers.get("Cache-Control"), "no-store");
+  assert.deepEqual(await answer.json(), { machines: ["oak"] });
+  assert.equal(reads, 1);
 });

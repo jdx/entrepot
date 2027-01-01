@@ -6,6 +6,7 @@ export interface Receiver {
   /** Returns why the report is refused, if it is. */
   report(machine: string, body: string): Promise<{ status: number; reason: string } | undefined>;
   works(): Promise<boolean>;
+  fleet(): Promise<unknown>;
   page(nonce: string): Promise<string>;
 }
 
@@ -24,6 +25,16 @@ export async function handle(
   login: Login,
 ): Promise<Response> {
   const { pathname } = new URL(request.url);
+  if (pathname === "/api/fleet") {
+    if (request.method !== "GET") return answer(405, "use GET");
+    const denied = forbidden(login);
+    if (denied) return denied;
+    try {
+      return Response.json(await hub().fleet(), { headers: { "Cache-Control": "no-store" } });
+    } catch {
+      return answer(503, "fleet data unavailable");
+    }
+  }
   if (pathname === "/") {
     if (request.method !== "GET") return answer(405, "use GET");
     return page(hub, login);

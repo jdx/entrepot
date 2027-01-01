@@ -1,5 +1,6 @@
 /** Keeps what the machines reported, and looks at it once a minute. */
 
+import { fleet } from "./fleet.ts";
 import { compose, type Mail } from "./mail.ts";
 import { FORMAT, parse, Refused } from "./report.ts";
 import { render } from "./page.ts";
@@ -157,6 +158,12 @@ export class Hub {
     const state = await this.#load();
     const unsent = (await this.#storage.get<boolean>("unsent")) ?? false;
     return render({ state, unsent, now, nonce, ...this.#settings });
+  }
+
+  // A dashboard read must not reset alarms or change the observation window.
+  async fleet(now: number) {
+    const state = await this.#load();
+    return fleet(state, this.#settings.machines, now, (await this.#storage.get<boolean>("unsent")) ?? false);
   }
 
   async #load(): Promise<State> {

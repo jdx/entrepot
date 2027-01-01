@@ -1,12 +1,13 @@
 //! Checks this machine and reports the outcome, once a minute.
 //!
-//! It only sends. Whatever comes back is a refusal to print or nothing, and
+//! The reporting service only sends. Whatever comes back is a refusal to print or nothing, and
 //! never something to do.
 
 mod checks;
 mod config;
 #[cfg(windows)]
 mod daemon;
+pub mod fleet;
 #[cfg(unix)]
 mod kernel;
 mod key;
