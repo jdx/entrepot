@@ -206,8 +206,11 @@ impl Checks {
         }
         for (path, limits) in &self.config.disk {
             let name = config::disk_name(path);
-            let space = self.disks.space(path, end);
-            if let Ok(space) = &space {
+            let measured = self.disks.space(path, end);
+            if let Ok(DiskMeasurement {
+                space: Ok(space), ..
+            }) = &measured
+            {
                 figures.disks.push(DiskFigures {
                     path: path.display().to_string(),
                     free: space.free,
@@ -215,7 +218,7 @@ impl Checks {
                     percent: space.percent(),
                 });
             }
-            let outcome = attempt(space.and_then(|space| disk(&space, limits)));
+            let outcome = disk_outcome(measured, limits);
             all.push(Check::new(name, outcome).hint(limits.hint.as_ref()));
         }
         // The page has space for few.
@@ -473,19 +476,32 @@ fn small_thread() -> thread::Builder {
     thread::Builder::new().stack_size(128 << 10)
 }
 
+/// Space and mount state read for a configured disk.
+struct DiskMeasurement {
+    space: Result<Space>,
+    read_only: bool,
+}
+
 /// Disks that were asked for their space and haven't answered.
 #[derive(Default)]
 struct Disks(BTreeMap<PathBuf, Receiver<io::Result<Space>>>);
 
 impl Disks {
-    fn space(&mut self, path: &Path, end: Instant) -> Result<Space> {
+    fn space(&mut self, path: &Path, end: Instant) -> Result<DiskMeasurement> {
         // Without its disk, a directory is part of another one.
         #[cfg(target_os = "linux")]
-        {
+        let read_only = {
             let mounts = std::fs::read("/proc/self/mountinfo").context("can't list the disks")?;
-            ensure!(mounted(&mounts, path), "no disk is mounted there");
-        }
-        self.ask(path, left(end, Duration::from_secs(5))?, measure)
+            let Some(status) = mount_status(&mounts, path) else {
+                bail!("no disk is mounted there");
+            };
+            status.read_only
+        };
+        #[cfg(not(target_os = "linux"))]
+        let read_only = false;
+        let space =
+            left(end, Duration::from_secs(5)).and_then(|limit| self.ask(path, limit, measure));
+        Ok(DiskMeasurement { space, read_only })
     }
 
     /// Nothing can end the question to a network disk that is gone. So a thread
@@ -566,10 +582,18 @@ fn measure(path: &Path) -> io::Result<Space> {
     Space::of(path)
 }
 
-/// Whether a disk is mounted at exactly this path. Reads only the kernel's list,
-/// because the disk itself may not answer.
 #[cfg(any(target_os = "linux", all(unix, test)))]
-fn mounted(list: &[u8], path: &Path) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MountStatus {
+    /// Whether the underlying filesystem superblock is mounted read-only.
+    read_only: bool,
+}
+
+/// Whether a disk is mounted at exactly this path, and whether its superblock
+/// is read-only. Reads only the kernel's list, because the disk itself may not
+/// answer.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn mount_status(list: &[u8], path: &Path) -> Option<MountStatus> {
     struct Mount<'a> {
         id: &'a [u8],
         parent: &'a [u8],
@@ -577,17 +601,37 @@ fn mounted(list: &[u8], path: &Path) -> bool {
         /// The directory of the disk that is shown.
         root: PathBuf,
         at: PathBuf,
+        read_only: bool,
     }
     let mounts: Vec<_> = list
         .split(|b| *b == b'\n')
         .filter_map(|line| {
             let mut fields = line.split(|b| *b == b' ');
+            let id = fields.next()?;
+            let parent = fields.next()?;
+            let device = fields.next()?;
+            let root = unescape(fields.next()?);
+            let at = unescape(fields.next()?);
+            let _mount_opts = fields.next()?;
+            // Skip optional tagged fields up to the `-` separator.
+            fields.find(|&field| field == b"-")?;
+            let _fstype = fields.next()?;
+            let _source = fields.next()?;
+            let super_opts = fields.next()?;
+            // Check superblock options rather than per-mount VFS options so
+            // systemd's `ProtectSystem=strict` read-only bind doesn't false-positive.
+            // Modern ext4 kernels may also mark emergency read-only as `emergency_ro`
+            // while leaving `rw` in the superblock options.
+            let read_only = super_opts
+                .split(|&b| b == b',')
+                .any(|opt| opt == b"ro" || opt == b"emergency_ro");
             Some(Mount {
-                id: fields.next()?,
-                parent: fields.next()?,
-                device: fields.next()?,
-                root: unescape(fields.next()?),
-                at: unescape(fields.next()?),
+                id,
+                parent,
+                device,
+                root,
+                at,
+                read_only,
             })
         })
         .collect();
@@ -603,9 +647,44 @@ fn mounted(list: &[u8], path: &Path) -> bool {
                     .is_ok_and(|rest| parent.root.join(rest) == mount.root)
         })
     };
-    mounts
-        .iter()
-        .any(|mount| mount.at == path && !itself(mount))
+    let visible = |mount: &Mount| {
+        if mounts
+            .iter()
+            .any(|other| other.parent == mount.id && other.at == mount.at)
+        {
+            return false;
+        }
+        let mut cur = mount;
+        for _ in 0..mounts.len() {
+            let Some(parent) = mounts.iter().find(|m| m.id == cur.parent) else {
+                return true;
+            };
+            if parent.id == cur.id {
+                return true;
+            }
+            if mounts.iter().any(|other| {
+                other.parent == parent.id && other.id != cur.id && cur.at.starts_with(&other.at)
+            }) {
+                return false;
+            }
+            cur = parent;
+        }
+        false
+    };
+    let at_path: Vec<&Mount> = mounts.iter().filter(|mount| mount.at == path).collect();
+    // Resolve the visible mount via mount ID / parent ID relationships rather
+    // than list position, since `mount --move` preserves an earlier list slot
+    // and an overmounted ancestor hides its descendants.
+    let mut current = at_path.iter().rev().copied().find(|mount| visible(mount))?;
+    for _ in 0..mounts.len() {
+        if !itself(current) {
+            return Some(MountStatus {
+                read_only: current.read_only,
+            });
+        }
+        current = at_path.iter().copied().find(|m| m.id == current.parent)?;
+    }
+    None
 }
 
 /// The kernel writes spaces and the like as `\040`.
@@ -628,9 +707,27 @@ fn unescape(field: &[u8]) -> PathBuf {
     std::ffi::OsString::from_vec(bytes).into()
 }
 
-fn disk(space: &Space, limits: &Disk) -> Result<(State, String)> {
+fn disk_outcome(measured: Result<DiskMeasurement>, limits: &Disk) -> (State, String) {
+    match measured {
+        Ok(measured) => match (measured.space, measured.read_only && !limits.read_only) {
+            (Ok(space), _) => attempt(disk(&space, limits, measured.read_only)),
+            (Err(err), true) => (State::Fail, format!("mounted read-only ({err:#})")),
+            (Err(err), false) => attempt(Err(err)),
+        },
+        Err(err) => attempt(Err(err)),
+    }
+}
+
+fn disk(space: &Space, limits: &Disk, read_only: bool) -> Result<(State, String)> {
     ensure!(space.total > 0, "this isn't a disk");
     let percent = space.percent();
+    let free = Size(space.free);
+    if read_only && !limits.read_only {
+        return Ok((
+            State::Fail,
+            format!("mounted read-only ({percent}% full, {free} free)"),
+        ));
+    }
     let state = |percent: u8| {
         if percent >= limits.fail_at {
             State::Fail
@@ -645,7 +742,6 @@ fn disk(space: &Space, limits: &Disk) -> Result<(State, String)> {
     if state(files) != State::Ok && files > percent {
         return Ok((state(files), format!("{files}% of its files are used")));
     }
-    let free = Size(space.free);
     Ok((state(percent), format!("{percent}% full, {free} free")))
 }
 
@@ -913,40 +1009,94 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_directory_without_its_disk_is_no_disk() {
-        let list = b"20 1 8:1 / / rw - ext4 /dev/a rw\n\
+        let list = b"20 1 8:1 / / ro,relatime shared:1 - ext4 /dev/a rw,errors=remount-ro\n\
             21 20 8:2 / /data\\040two rw - ext4 /dev/b rw\n\
             22 20 8:1 /home /home ro - ext4 /dev/a rw\n\
-            23 20 8:1 /@srv /srv rw - btrfs /dev/a rw\n";
-        let mounted = |path: &str| mounted(list, Path::new(path));
-        assert!(mounted("/") && mounted("/data two") && mounted("/data two/"));
-        assert!(!mounted("/data") && !mounted("/mnt"));
+            23 20 8:1 /@srv /srv rw - btrfs /dev/a rw\n\
+            24 20 8:3 / /broken ro,relatime shared:2 - ext4 /dev/c ro,errors=remount-ro\n\
+            27 20 8:6 / /emergency rw,relatime shared:3 - ext4 /dev/f rw,emergency_ro\n\
+            25 26 8:4 / /moved ro - ext4 /dev/d ro\n\
+            26 20 8:5 / /moved rw - ext4 /dev/e rw\n\
+            28 20 8:7 / /binddisk rw - ext4 /dev/g rw\n\
+            29 28 8:7 / /binddisk ro - ext4 /dev/g rw\n\
+            30 32 8:8 / /over/logs rw - ext4 /dev/h rw\n\
+            31 20 8:9 / /over rw - ext4 /dev/i rw\n\
+            32 31 8:10 / /over rw - ext4 /dev/j rw\n\
+            33 31 8:11 / /over/logs ro - ext4 /dev/k ro\n\
+            34 20 8:12 / /shadow/logs ro - ext4 /dev/l ro\n\
+            35 20 8:13 / /shadow rw - ext4 /dev/m rw\n";
+        let status = |path: &str| mount_status(list, Path::new(path));
+        // ProtectSystem=strict makes per-mount VFS options `ro`, while the superblock stays `rw`.
+        assert_eq!(status("/"), Some(MountStatus { read_only: false }));
+        assert_eq!(status("/data two"), Some(MountStatus { read_only: false }));
+        assert_eq!(status("/data two/"), Some(MountStatus { read_only: false }));
+        assert_eq!(status("/data"), None);
+        assert_eq!(status("/mnt"), None);
         // Only made read-only, and another part of the same disk.
-        assert!(!mounted("/home") && mounted("/srv"));
+        assert_eq!(status("/home"), None);
+        assert_eq!(status("/srv"), Some(MountStatus { read_only: false }));
+        // Kernel superblock remount-ro and ext4 emergency_ro are both detected.
+        assert_eq!(status("/broken"), Some(MountStatus { read_only: true }));
+        assert_eq!(status("/emergency"), Some(MountStatus { read_only: true }));
+        // Moved mount (25, parent 26) wins even when listed before the mount it covers (26).
+        assert_eq!(status("/moved"), Some(MountStatus { read_only: true }));
+        // Self-bind over a real disk resolves down to the underlying disk mount.
+        assert_eq!(status("/binddisk"), Some(MountStatus { read_only: false }));
+        // Visible /over/logs (30, parent 32) wins over hidden /over/logs (33, under overmounted 31).
+        assert_eq!(status("/over/logs"), Some(MountStatus { read_only: false }));
+        // Mount at /shadow/logs (34) is hidden by intermediate ancestor /shadow (35) on same parent.
+        assert_eq!(status("/shadow/logs"), None);
     }
 
     #[test]
     fn what_cannot_be_checked_is_not_fine() {
         assert_eq!(check_memory(20, Err("no".into())).state, State::Warn);
-        let space = Disks::default().space(Path::new("/does/not/exist"), soon());
-        let (state, text) = attempt(space.and_then(|space| disk(&space, &limits(85, 92))));
+        let measured = Disks::default().space(Path::new("/does/not/exist"), soon());
+        let (state, text) = disk_outcome(measured, &limits(85, 92));
         assert_eq!(state, State::Warn);
         assert!(text.contains("can't be checked"), "{text}");
+        // Read-only failure is preserved even when measuring space fails.
+        let ro_err = Ok(DiskMeasurement {
+            space: Err(jdx_err::err!("the disk doesn't answer")),
+            read_only: true,
+        });
+        let (ro_state, ro_text) = disk_outcome(ro_err, &limits(85, 92));
+        assert_eq!(ro_state, State::Fail);
+        assert!(ro_text.contains("mounted read-only") && ro_text.contains("doesn't answer"));
     }
 
     fn limits(warn_at: u8, fail_at: u8) -> Disk {
         Disk {
             warn_at,
             fail_at,
+            read_only: false,
             hint: None,
         }
     }
 
     #[test]
     fn a_disk_is_compared_with_its_limits() {
-        let space = Disks::default().space(Path::new(DISK), soon()).unwrap();
-        let state = |warn, fail| disk(&space, &limits(warn, fail)).unwrap().0;
+        let measured = Disks::default().space(Path::new(DISK), soon()).unwrap();
+        let space = measured.space.unwrap();
+        let state = |warn, fail| disk(&space, &limits(warn, fail), false).unwrap().0;
         assert_eq!(state(0, 0), State::Fail);
         assert_eq!(state(0, 100), State::Warn);
+        // Read-only superblock fails unless explicitly allowed (using fixed space
+        // so the test is independent of host disk utilization).
+        let synthetic = Space {
+            free: 50 * GIB,
+            used: 50 * GIB,
+            total: 100 * GIB,
+            files: 1.0,
+        };
+        let (ro_state, ro_text) = disk(&synthetic, &limits(85, 92), true).unwrap();
+        assert_eq!(ro_state, State::Fail);
+        assert!(ro_text.starts_with("mounted read-only ("), "{ro_text}");
+        let allowed = Disk {
+            read_only: true,
+            ..limits(85, 92)
+        };
+        assert_eq!(disk(&synthetic, &allowed, true).unwrap().0, State::Ok);
     }
 
     #[test]

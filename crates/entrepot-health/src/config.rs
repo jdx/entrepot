@@ -59,6 +59,9 @@ pub struct Disk {
     pub warn_at: u8,
     #[serde(default = "fail_at")]
     pub fail_at: u8,
+    /// Allow this disk to be mounted read-only instead of failing.
+    #[serde(default)]
+    pub read_only: bool,
     /// Added to the warning, such as a command that shows what fills the disk.
     pub hint: Option<String>,
 }
@@ -174,6 +177,7 @@ mod tests {
             warn_below = \"8GiB\"
             [disk.\"/\"]
             warn_at = 80
+            read_only = true
             hint = \"look\"
             [service.mine]
             unit = \"user@1000.service\"
@@ -186,7 +190,7 @@ mod tests {
         .unwrap();
         assert_eq!(config.memory.unwrap().warn_below, Some(Size(8 << 30)));
         let disk = &config.disk[Path::new("/")];
-        assert_eq!((disk.warn_at, disk.fail_at), (80, 92));
+        assert_eq!((disk.warn_at, disk.fail_at, disk.read_only), (80, 92, true));
         assert_eq!(config.service["mine"].unit, "user@1000.service");
         assert_eq!(config.failed_services.unwrap().ignore, ["a.service"]);
         let worker = config.worker.unwrap();

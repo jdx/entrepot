@@ -126,6 +126,7 @@ warn_below = "8GiB"
 [disk."/"]              # where a disk is mounted; any other path is a warning
 warn_at = 85            # percent, as `df` counts; these are the defaults
 fail_at = 92
+read_only = false       # on Linux, a read-only filesystem fails unless true
 hint = "To clean up: tidy" # added to the mail
 
 [service.builds]
