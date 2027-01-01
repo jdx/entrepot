@@ -173,7 +173,7 @@ function showMetric(next, root = document) {
   }
 }
 
-function showBar(rect) {
+function showBar(rect, keepFocusIndex = false) {
   const panel = rect.closest("[data-panel]");
   const readout = panel?.querySelector("[data-readout]");
   const svg = rect.closest("svg");
@@ -181,17 +181,80 @@ function showBar(rect) {
   if (!readout || !svg || !tip) return;
   for (const prev of panel.querySelectorAll(".plot rect.active")) prev.classList.remove("active");
   rect.classList.add("active");
+  if (keepFocusIndex) {
+    svg.dataset.focusIndex = String([...svg.querySelectorAll("rect")].indexOf(rect));
+  }
   readout.textContent = (svg.dataset.machine ? svg.dataset.machine + " · " : "") + tip;
   readout.classList.add("live");
 }
 
 function resetReadout(panel) {
   if (!panel) return;
+  const focused = document.activeElement?.closest?.(".plot svg");
+  if (focused && panel.contains(focused)) {
+    const rects = [...focused.querySelectorAll("rect")];
+    const saved = Number(focused.dataset.focusIndex);
+    const bar = Number.isInteger(saved) && saved >= 0 && saved < rects.length ? rects[saved] : null;
+    if (bar) {
+      showBar(bar, true);
+      return;
+    }
+  }
   for (const prev of panel.querySelectorAll(".plot rect.active")) prev.classList.remove("active");
   const readout = panel.querySelector("[data-readout]");
   if (!readout) return;
   readout.textContent = readout.dataset.default ?? "";
   readout.classList.remove("live");
+}
+
+function captureFocus(main) {
+  const active = document.activeElement;
+  if (!active || !main.contains(active)) return null;
+  if (active.matches(".plot svg")) {
+    const rects = [...active.querySelectorAll("rect")];
+    const activeIndex = rects.findIndex((r) => r.classList.contains("active"));
+    const saved = Number(active.dataset.focusIndex);
+    const index = activeIndex >= 0 ? activeIndex : Number.isInteger(saved) ? saved : -1;
+    return {
+      kind: "chart",
+      panel: active.closest("[data-panel]")?.dataset.panel,
+      machine: active.dataset.machine,
+      index,
+    };
+  }
+  if (active.matches("details.checks > summary")) {
+    return { kind: "summary", machine: active.parentElement?.dataset.machine };
+  }
+  if (active.matches(".tabs button[data-metric]")) {
+    return { kind: "tab", metric: active.dataset.metric };
+  }
+  if (active.matches(".refresh")) return { kind: "refresh" };
+  if (active.matches("a[href]")) return { kind: "link", href: active.getAttribute("href") };
+  return null;
+}
+
+function restoreFocus(main, saved) {
+  if (!saved) return;
+  let target = null;
+  if (saved.kind === "chart") {
+    const panel = [...main.querySelectorAll("[data-panel]")].find((el) => el.dataset.panel === saved.panel);
+    target = [...(panel?.querySelectorAll(".plot svg") ?? [])].find((el) => el.dataset.machine === saved.machine) ?? null;
+  } else if (saved.kind === "summary") {
+    const details = [...main.querySelectorAll("details.checks")].find((el) => el.dataset.machine === saved.machine);
+    target = details?.querySelector(":scope > summary") ?? null;
+  } else if (saved.kind === "tab") {
+    target = [...main.querySelectorAll(".tabs button[data-metric]")].find((el) => el.dataset.metric === saved.metric) ?? null;
+  } else if (saved.kind === "refresh") {
+    target = main.querySelector(".refresh");
+  } else if (saved.kind === "link") {
+    target = [...main.querySelectorAll("a[href]")].find((el) => el.getAttribute("href") === saved.href) ?? null;
+  }
+  if (!target) return;
+  target.focus({ preventScroll: true });
+  if (saved.kind === "chart" && saved.index >= 0) {
+    const bar = target.querySelectorAll("rect")[saved.index];
+    if (bar) showBar(bar, true);
+  }
 }
 
 function age() {
@@ -230,14 +293,17 @@ async function load() {
     const page = new DOMParser().parseFromString(await answer.text(), "text/html");
     const main = page.querySelector("main[data-time]");
     if (!main) return;
+    const current = document.querySelector("main");
+    const focus = captureFocus(current);
     const open = new Set(
-      [...document.querySelectorAll("details.checks[open]")].map((el) => el.dataset.machine),
+      [...current.querySelectorAll("details.checks[open]")].map((el) => el.dataset.machine),
     );
     for (const el of main.querySelectorAll("details.checks")) {
       if (open.has(el.dataset.machine)) el.open = true;
     }
     showMetric(metric, main);
-    document.querySelector("main").replaceWith(main);
+    current.replaceWith(main);
+    restoreFocus(main, focus);
     document.title = page.title;
     setIcon(page.querySelector('link[rel="icon"]')?.getAttribute("href"));
     // From before the request, since the answer is at least as old.
@@ -267,7 +333,7 @@ document.addEventListener("click", (event) => {
     return;
   }
   const rect = target?.closest(".plot rect");
-  if (rect) showBar(rect);
+  if (rect) showBar(rect, rect.closest("svg") === document.activeElement);
 });
 
 document.addEventListener("pointerover", (event) => {
@@ -285,18 +351,28 @@ document.addEventListener("focusin", (event) => {
   if (!svg) return;
   const rects = [...svg.querySelectorAll("rect")];
   const initial = svg.querySelector("rect.active") ?? rects.findLast((r) => !r.classList.contains("gap")) ?? rects.at(-1);
-  if (initial) showBar(initial);
+  if (initial) showBar(initial, true);
 });
 
 document.addEventListener("focusout", (event) => {
   const svg = element(event.target)?.closest(".plot svg");
-  if (svg && !svg.contains(event.relatedTarget)) resetReadout(svg.closest("[data-panel]"));
+  if (svg && !svg.contains(event.relatedTarget)) {
+    delete svg.dataset.focusIndex;
+    resetReadout(svg.closest("[data-panel]"));
+  }
 });
 
 document.addEventListener("keydown", (event) => {
   const target = element(event.target);
   const svg = target?.closest(".plot svg");
-  if (svg && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+  if (
+    svg &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !event.shiftKey &&
+    ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)
+  ) {
     const rects = [...svg.querySelectorAll("rect")];
     if (rects.length === 0) return;
     event.preventDefault();
@@ -307,9 +383,9 @@ document.addEventListener("keydown", (event) => {
         : event.key === "End"
           ? rects.length - 1
           : event.key === "ArrowLeft"
-            ? Math.max(0, (current < 0 ? rects.length - 1 : current) - 1)
-            : Math.min(rects.length - 1, (current < 0 ? 0 : current) + 1);
-    showBar(rects[index]);
+            ? current < 0 ? rects.length - 1 : Math.max(0, current - 1)
+            : current < 0 ? 0 : Math.min(rects.length - 1, current + 1);
+    showBar(rects[index], true);
     return;
   }
   if (event.repeat || event.key !== "r" || event.metaKey || event.ctrlKey || event.altKey) return;
