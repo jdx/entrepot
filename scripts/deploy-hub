@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Deploys the code of the hub and keeps its settings. `deploy-hub.yml` runs this.
+#
+# Wrangler can print the settings that it finds on Cloudflare, and the logs of this repository
+# are public. So only what can't contain any of them is shown.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../hub"
+output=$(mktemp)
+trap 'rm -f "$output"' EXIT
+
+if aube exec wrangler deploy --config wrangler.deploy.jsonc >"$output" 2>&1; then
+	grep '^Current Version ID: ' "$output"
+else
+	grep -oE '\[code: [0-9]+\]' "$output" || true
+	echo "::error::The hub was not deployed, or not completely. Cloudflare's dashboard shows its versions." >&2
+	exit 1
+fi

@@ -12,6 +12,14 @@ In a checkout of entrepot, copy `hub/wrangler.example.jsonc` to `hub/wrangler.js
 
 Use a clean checkout on the branch you want to deploy. The task runs `git pull --ff-only` against its configured upstream, reloads mise, installs the locked dependencies, runs the tests, type checks and dry run, then deploys with your local `hub/wrangler.jsonc`. A failed pull or check stops the deployment. Local commits and uncommitted edits can still be included.
 
+In `jdx/entrepot`, `.github/workflows/deploy-hub.yml` deploys hub changes from `main`. It keeps the settings listed in `hub/wrangler.deploy.jsonc` and the address from the last manual deploy. Change settings from a clean worktree tracking `main`, since a manual deploy also uploads the code in that worktree.
+
+When the hub needs a new setting, follow these steps in order.
+
+1. Merge the change that lists the setting in both `hub/wrangler.example.jsonc` and `hub/wrangler.deploy.jsonc`.
+2. Wait for the `deploy-hub` run for that merge (or a newer run on `main` that includes it) to fail because the setting is missing. This leaves the hub unchanged. An older deploy still in progress could otherwise remove the new setting.
+3. Add the setting to your local `hub/wrangler.jsonc` and run `mise run hub:deploy` to apply it.
+
 `https://<your address>/health` answers `works` while the hub looks at the machines every minute and its last mail went out. Let something outside Cloudflare ask it now and then. Its first look comes a minute after the first report or the first time that something asks, and until then it says `doesn't work`. It speaks only for the hub, so it can say `works` before any machine has reported.
 
 ## Set up the page

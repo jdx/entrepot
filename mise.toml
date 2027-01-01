@@ -62,6 +62,7 @@ run = [
   "node --test 'test/*.test.ts'",
   "aube exec tsc",
   "aube exec wrangler deploy --dry-run --config wrangler.example.jsonc",
+  "aube exec wrangler deploy --dry-run --config wrangler.deploy.jsonc",
 ]
 
 [tasks."hub:deploy"]

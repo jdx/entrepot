@@ -1,0 +1,25 @@
+// `.github/workflows/deploy-hub.yml` deploys the code of an existing hub with this. It has no
+// address and no machines in it, since this file is public: every setting stays as the last
+// `mise run hub:deploy` left it, and so does the address.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "entrepot-hub",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  // If the deployed hub lacks one of these, Cloudflare refuses the deploy.
+  "unsafe": {
+    "bindings": [
+      { "name": "MACHINES", "type": "inherit" },
+      { "name": "ACCESS_AUD", "type": "inherit" },
+      { "name": "MAIL_FROM", "type": "inherit" },
+      { "name": "MAIL_TO", "type": "inherit" },
+      { "name": "TIME_ZONE", "type": "inherit" },
+      { "name": "EMAIL", "type": "inherit" }
+    ]
+  },
+  "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "HubObject" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["HubObject"] }]
+}
