@@ -234,12 +234,28 @@ fn dashboard(data: &Value, only: Option<&str>) -> Result<String> {
             || "no report".to_owned(),
             |t| format!("last report {} ago", elapsed(now.saturating_sub(t) / 1000)),
         );
+        let uptime = if m["state"].as_str() == Some("silent") {
+            String::new()
+        } else if let Some(restarted) = m["restarted"]
+            .as_u64()
+            .filter(|&at| now.saturating_sub(at) < 86_400_000)
+        {
+            format!(
+                "   restarted {} ago",
+                elapsed(now.saturating_sub(restarted) / 1000)
+            )
+        } else if let Some(up) = m["up"].as_u64() {
+            format!("   up {}", elapsed(up))
+        } else {
+            String::new()
+        };
         writeln!(
             out,
-            "\n{}   {}   {}",
+            "\n{}   {}   {}{}",
             clean(&m["name"]),
             clean(&m["state"]),
-            age
+            age,
+            uptime
         )?;
         if m["seen"].is_null() {
             continue;
@@ -256,16 +272,38 @@ fn dashboard(data: &Value, only: Option<&str>) -> Result<String> {
         let cpu = f["cpu"]
             .as_f64()
             .map_or_else(|| "-".to_owned(), |n| format!("{n:.0}%"));
+        let load = f["load"]
+            .as_array()
+            .and_then(|arr| Some((arr.first()?.as_f64()?, arr.get(1)?.as_f64()?)))
+            .map_or_else(String::new, |(one, five)| {
+                format!(" (load {one:.2}, {five:.2})")
+            });
+        let jobs = match (f["jobs"]["running"].as_u64(), f["jobs"]["queued"].as_u64()) {
+            (Some(running), Some(queued)) => {
+                let slots = f["jobs"]["slots"]
+                    .as_u64()
+                    .map_or_else(String::new, |s| format!("/{s}"));
+                let queue = if queued > 0 {
+                    format!(" ({queued} queued)")
+                } else {
+                    String::new()
+                };
+                format!("   jobs {running}{slots}{queue}")
+            }
+            _ => String::new(),
+        };
         writeln!(
             out,
-            "  {}  {} threads   CPU {}   RAM {}/{} GiB available",
+            "  {}  {} threads   CPU {}{}   RAM {}/{} GiB available{}",
             clean(&f["system"]),
             f["threads"]
                 .as_u64()
                 .map_or_else(|| "-".into(), |n| n.to_string()),
             cpu,
+            load,
             gib(&f["memory"]["available"]),
-            gib(&f["memory"]["total"])
+            gib(&f["memory"]["total"]),
+            jobs
         )?;
         writeln!(
             out,
@@ -459,5 +497,41 @@ mod tests {
         assert!(view.contains("6m ago") && view.contains("no report") && !view.contains('\x1b'));
         assert!(!dashboard(&data, Some("elm")).unwrap().contains("oak"));
         assert!(dashboard(&data, Some("absent")).is_err());
+    }
+    #[test]
+    fn uptime_restarts_load_and_jobs_show_in_dashboard() {
+        let now = 100_000_000u64;
+        let data = serde_json::json!({
+            "now": now,
+            "machines": [
+                {
+                    "name": "oak",
+                    "state": "ok",
+                    "seen": now - 10_000,
+                    "up": 172_800,
+                    "figures": {
+                        "system": "linux",
+                        "threads": 32,
+                        "cpu": 42,
+                        "load": [3.5, 2.25],
+                        "memory": { "available": 20_u64 << 30, "total": 64_u64 << 30 },
+                        "jobs": { "running": 2, "queued": 1, "slots": 4 }
+                    }
+                },
+                {
+                    "name": "elm",
+                    "state": "ok",
+                    "seen": now - 10_000,
+                    "up": 300,
+                    "restarted": now - 300_000,
+                    "figures": { "system": "macos", "threads": 16, "cpu": 5 }
+                }
+            ]
+        });
+        let view = dashboard(&data, None).unwrap();
+        assert!(view.contains("up 2d 0h"), "{view}");
+        assert!(view.contains("CPU 42% (load 3.50, 2.25)"), "{view}");
+        assert!(view.contains("jobs 2/4 (1 queued)"), "{view}");
+        assert!(view.contains("restarted 5m ago"), "{view}");
     }
 }

@@ -39,8 +39,18 @@ export interface Figures {
   threads: number;
   /** In percent. */
   cpu?: number;
+  /** 1-minute and 5-minute load averages, when reported by the OS. */
+  load?: [number, number];
   memory?: { available: number; total: number };
   disks: Disk[];
+  /** Running and queued entrepot worker jobs, when `[worker]` is configured. */
+  jobs?: Jobs;
+}
+
+export interface Jobs {
+  running: number;
+  queued: number;
+  slots?: number;
 }
 
 export interface Disk {
@@ -163,14 +173,22 @@ export function parse(body: string, machine: string): Report | number {
 /** Returns null if something is wrong with them. */
 function parseFigures(value: unknown): Figures | null {
   const amount = (n: unknown): n is number => typeof n === "number" && n >= 0 && n < 2 ** 63;
-  const percent = (n: unknown): n is number => amount(n) && n <= 100;
+  const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  const percent = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 100;
+  const loadNumber = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n < 1_000_000;
   if (typeof value !== "object" || value === null) return null;
-  const { system, threads, cpu, memory, disks } = value as Partial<Record<keyof Figures, unknown>>;
+  const { system, threads, cpu, load, memory, disks, jobs } = value as Partial<Record<keyof Figures, unknown>>;
   if (typeof system !== "string" || !amount(threads) || !Array.isArray(disks)) return null;
-  if (disks.length > MOST_DISKS || !(cpu === null || percent(cpu))) return null;
+  if (disks.length > MOST_DISKS || !(cpu === undefined || cpu === null || percent(cpu))) return null;
   const figures: Figures = { system: plain(system, 20), threads, disks: [] };
-  if (cpu !== null) figures.cpu = cpu;
-  if (memory !== null) {
+  if (cpu !== undefined && cpu !== null) figures.cpu = cpu;
+  if (load !== undefined && load !== null) {
+    if (!Array.isArray(load) || load.length !== 2 || !loadNumber(load[0]) || !loadNumber(load[1])) {
+      return null;
+    }
+    figures.load = [load[0], load[1]];
+  }
+  if (memory !== undefined && memory !== null) {
     const { available, total } = (memory ?? {}) as Partial<NonNullable<Figures["memory"]>>;
     if (!amount(available) || !amount(total)) return null;
     figures.memory = { available, total };
@@ -180,6 +198,17 @@ function parseFigures(value: unknown): Figures | null {
     if (typeof path !== "string" || path.length > LONGEST_NAME) return null;
     if (!amount(free) || !amount(total) || !percent(full)) return null;
     figures.disks.push({ path, free, total, percent: full });
+  }
+  if (jobs !== undefined && jobs !== null) {
+    if (typeof jobs !== "object") return null;
+    const { running, queued, slots } = jobs as Partial<Record<keyof Jobs, unknown>>;
+    if (!count(running) || !count(queued)) return null;
+    if (slots !== undefined && slots !== null && (!count(slots) || slots === 0)) return null;
+    figures.jobs = {
+      running,
+      queued,
+      ...(slots !== undefined && slots !== null ? { slots } : {}),
+    };
   }
   return figures;
 }

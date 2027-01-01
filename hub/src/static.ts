@@ -158,6 +158,10 @@ export const SCRIPT = `
 "use strict";
 const OLD = 150_000;
 let got = Date.now(), asked = got, busy = false, wanted = false, restoring = false, liveTimer = 0, chartTimer = 0, lastSpokenBar = null, metric = "cpu";
+const localDay = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "numeric", day: "numeric" });
+const localTime = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" });
+const localDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const localZone = new Intl.DateTimeFormat("en-US", { timeZoneName: "short" });
 
 function announce(text) {
   const live = document.querySelector("[data-live]");
@@ -173,6 +177,38 @@ function announceChart(text) {
   chartTimer = setTimeout(() => {
     if (document.activeElement?.closest?.(".plot svg")) announce(text);
   }, 120);
+}
+
+function formatLocal(at, now, fmt) {
+  const sameDay = localDay.format(at) === localDay.format(now);
+  const bare = (sameDay ? localTime : localDate).format(at);
+  if (fmt === "bare") return bare;
+  if (fmt === "when") return (sameDay ? "at " : "on ") + bare;
+  const zone = localZone.formatToParts(at).find((p) => p.type === "timeZoneName")?.value ?? "";
+  return localTime.format(at) + (zone ? " " + zone : "");
+}
+
+function localize(root) {
+  const now = Number(root?.dataset?.now);
+  if (!Number.isFinite(now)) return;
+  for (const el of root.querySelectorAll("time[data-ts]")) {
+    const at = Number(el.dataset.ts);
+    if (Number.isFinite(at)) el.textContent = formatLocal(at, now, el.dataset.fmt);
+  }
+  for (const svg of root.querySelectorAll(".plot svg[data-first]")) {
+    const first = Number(svg.dataset.first);
+    if (!Number.isFinite(first)) continue;
+    const rects = svg.querySelectorAll("rect");
+    for (let i = 0; i < rects.length; i++) {
+      const title = rects[i].querySelector("title");
+      const tip = title?.textContent ?? "";
+      const sep = tip.indexOf(" · ");
+      if (title && sep > 0) {
+        title.textContent = formatLocal(first + i * 15 * 60_000, now, "bare") + tip.slice(sep);
+      }
+    }
+  }
+  root.dataset.time = formatLocal(now, now, "time-zone");
 }
 
 function setIcon(href) {
@@ -196,11 +232,11 @@ function showBar(rect, keepFocusIndex = false, speak = false) {
   const svg = rect.closest("svg");
   const tip = rect.querySelector("title")?.textContent;
   if (!readout || !svg || !tip) return;
+  const rects = [...svg.querySelectorAll("rect")];
+  const index = rects.indexOf(rect);
   for (const prev of panel.querySelectorAll(".plot rect.active")) prev.classList.remove("active");
   rect.classList.add("active");
-  if (keepFocusIndex) {
-    svg.dataset.focusIndex = String([...svg.querySelectorAll("rect")].indexOf(rect));
-  }
+  if (keepFocusIndex) svg.dataset.focusIndex = String(index);
   const message = (svg.dataset.machine ? svg.dataset.machine + " · " : "") + tip;
   readout.textContent = message;
   readout.classList.add("live");
@@ -362,6 +398,7 @@ async function load(manual = false) {
       if (open.has(el.dataset.machine)) el.open = true;
     }
     showMetric(metric, main);
+    localize(main);
     current.replaceWith(main);
     restoreFocus(main, focus);
     document.title = page.title;
@@ -473,6 +510,7 @@ function tick() {
   age();
   if (!document.hidden && Date.now() - asked >= 60_000) load();
 }
+localize(document.querySelector("main"));
 setInterval(tick, 5_000);
 for (const event of ["visibilitychange", "pageshow", "online"]) addEventListener(event, tick);
 `;

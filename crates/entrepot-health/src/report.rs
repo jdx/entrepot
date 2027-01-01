@@ -211,6 +211,7 @@ mod tests {
             system: "linux",
             threads: 32,
             cpu: Some(41),
+            load: None,
             memory: Some(MemoryFigures {
                 available: 50 << 30,
                 total: 64 << 30,
@@ -221,6 +222,7 @@ mod tests {
                 total: 500 << 30,
                 percent: 88,
             }],
+            jobs: None,
         };
         let outcome = Outcome {
             checks: checks.to_vec(),

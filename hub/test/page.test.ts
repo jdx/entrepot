@@ -71,7 +71,7 @@ test("it is fine only if every machine reported lately", () => {
   assert.match(late.page, /No mail yet/);
   late.minutes(3, { oak: [fine], elm: [fine] });
   assert.equal(late.headline, "ash is silent");
-  assert.match(late.page, /Mailed at 12:15/);
+  assert.match(late.page, /Mailed <time [^>]*>at 12:15/);
   assert.match(late.page, /It was fine then/);
 
   const never = good();
@@ -92,7 +92,7 @@ test("a failure shows at once, before its mail", () => {
   assert.equal(world.headline, "oak, disk /: failing");
   assert.match(world.page, /New, so there was no mail yet/);
   world.minutes(1, { ...all, oak: [fail] });
-  assert.match(world.page, /Since 12:12 PM\. Mailed at 12:12 PM/);
+  assert.match(world.page, /Since <time [^>]*>12:12 PM<\/time>\. Mailed <time [^>]*>at 12:12 PM<\/time>/);
   world.minutes(1, all);
   assert.equal(world.headline, "oak, disk /: fine again");
   world.minutes(10, all);
@@ -265,6 +265,53 @@ test("the page shows fleet summary, memory history, uptime, reboots, disk delta,
   assert.equal(silent.headline, "Everything is fine");
   assert.match(silent.page, /<strong>3 of 3<\/strong> fine/);
   assert.doesNotMatch(silent.page, /class="machine bad"/);
+
+  // Load average, worker jobs, and timezone label.
+  const busy = good();
+  busy.now += MINUTE;
+  assert.equal(
+    receive(
+      busy.hub,
+      "oak",
+      {
+        at: busy.now,
+        up: 1e6,
+        version: "1",
+        checks: [fine],
+        figures: { ...figures, load: [18.5, 12.25], jobs: { running: 2, queued: 1, slots: 4 } },
+      },
+      busy.now,
+    ),
+    undefined,
+  );
+  const busyPage = busy.page;
+  assert.match(busyPage, /At <time data-ts="\d+" data-fmt="time-zone">12:11 PM UTC<\/time>/);
+  assert.match(busyPage, /<strong>2\/4<\/strong> jobs \(<strong class="careful">1 queued<\/strong>\)/);
+  assert.match(busyPage, /2\/4 jobs, 1 queued/);
+  assert.match(busyPage, /<span class="careful">12% · load 18\.50, 12\.25<\/span>/);
+
+  // Stale load is hidden even when CPU is undefined.
+  const noCpuLoad = new World();
+  noCpuLoad.machines = new Map([["oak", ""]]);
+  assert.equal(
+    receive(
+      noCpuLoad.hub,
+      "oak",
+      {
+        at: noCpuLoad.now,
+        up: 1e6,
+        version: "1",
+        checks: [fine],
+        figures: { ...figures, cpu: undefined, load: [18.5, 12.25] },
+      },
+      noCpuLoad.now,
+    ),
+    undefined,
+  );
+  assert.match(noCpuLoad.page, /<span class="careful">not known · load 18\.50, 12\.25<\/span>/);
+  noCpuLoad.now += 2 * MINUTE;
+  assert.match(noCpuLoad.page, /<span>CPU<\/span><span>not known<\/span>/);
+  assert.doesNotMatch(noCpuLoad.page, /load 18\.50/);
 });
 
 test("disk delta surfaces slow growth over days", () => {
