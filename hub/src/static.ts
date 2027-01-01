@@ -159,12 +159,12 @@ export const SCRIPT = `
 const OLD = 150_000;
 let got = Date.now(), asked = got, busy = false, wanted = false, restoring = false, liveTimer = 0, metric = "cpu";
 
-function announce(text) {
+function announce(text, delay = 0) {
   const live = document.querySelector("[data-live]");
   if (!live) return;
   clearTimeout(liveTimer);
   live.textContent = "";
-  if (text) liveTimer = setTimeout(() => { live.textContent = text; }, 0);
+  if (text) liveTimer = setTimeout(() => { live.textContent = text; }, delay);
 }
 
 function setIcon(href) {
@@ -196,7 +196,7 @@ function showBar(rect, keepFocusIndex = false, speak = false) {
   const message = (svg.dataset.machine ? svg.dataset.machine + " · " : "") + tip;
   readout.textContent = message;
   readout.classList.add("live");
-  if (speak) announce(message);
+  if (speak) announce(message, 120);
 }
 
 function resetReadout(panel) {
@@ -384,7 +384,18 @@ document.addEventListener("click", (event) => {
     return;
   }
   const rect = target?.closest(".plot rect");
-  if (rect) showBar(rect, rect.closest("svg") === document.activeElement);
+  if (rect) {
+    const focused = rect.closest("svg") === document.activeElement;
+    showBar(rect, focused, focused);
+  }
+});
+
+document.addEventListener("pointerdown", (event) => {
+  const rect = element(event.target)?.closest(".plot rect");
+  const svg = rect?.closest("svg");
+  if (rect && svg) {
+    svg.dataset.focusIndex = String([...svg.querySelectorAll("rect")].indexOf(rect));
+  }
 });
 
 document.addEventListener("pointerover", (event) => {
