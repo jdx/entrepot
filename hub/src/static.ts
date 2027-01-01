@@ -156,7 +156,7 @@ details.checks[open] > summary::after { content: " ▾"; }
 export const SCRIPT = `
 "use strict";
 const OLD = 150_000;
-let got = Date.now(), asked = got, busy = false, metric = "cpu";
+let got = Date.now(), asked = got, busy = false, wanted = false, metric = "cpu";
 
 function setIcon(href) {
   const icon = document.querySelector('link[rel="icon"]');
@@ -300,6 +300,7 @@ function age() {
 }
 
 async function load(manual = false) {
+  if (manual) wanted = true;
   if (busy) return;
   busy = true;
   asked = Date.now();
@@ -307,18 +308,18 @@ async function load(manual = false) {
   if (button) button.setAttribute("aria-busy", "true");
   try {
     const answer = await fetch("/", { cache: "no-store", redirect: "manual", signal: AbortSignal.timeout(20_000) });
-    if (manual && answer.type === "opaqueredirect") {
+    if (wanted && answer.type === "opaqueredirect") {
       location.assign("/");
       return;
     }
     if (!answer.ok) {
-      if (manual) refreshFailed();
+      if (wanted) refreshFailed();
       return;
     }
     const page = new DOMParser().parseFromString(await answer.text(), "text/html");
     const main = page.querySelector("main[data-time]");
     if (!main) {
-      if (manual) refreshFailed();
+      if (wanted) refreshFailed();
       return;
     }
     const current = document.querySelector("main");
@@ -338,9 +339,10 @@ async function load(manual = false) {
     got = asked;
   } catch {
     // It is tried again, and \`age\` says how old the page is.
-    if (manual) refreshFailed();
+    if (wanted) refreshFailed();
   } finally {
     busy = false;
+    wanted = false;
     document.querySelector(".refresh")?.removeAttribute("aria-busy");
   }
 }
