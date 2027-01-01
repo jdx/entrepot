@@ -140,10 +140,11 @@ ignore = ["flaky.service"]
 # under umask 077. Run the worker once (or `mkdir -p -m 700 <dir>/queue` as
 # the worker account), grant the health account traverse (`x`) on ancestor
 # directories including `dir`, and grant read+execute on `dir/queue` plus both
-# existing and future tickets (for example `setfacl -R -m u:entrepot-health:rX`
-# and `setfacl -d -m u:entrepot-health:rX` on `<dir>/queue`). An existing `dir`
-# without `queue/` reports zero jobs; a missing `dir` or unreadable ticket
-# omits the job count instead of reporting zero.
+# existing and future tickets (on Linux, `setfacl -R -m u:entrepot-health:rX`
+# and `setfacl -d -m u:entrepot-health:rX` on `<dir>/queue`; see "On a Mac"
+# below for macOS). An existing `dir` without `queue/` reports zero jobs; a
+# missing `dir` or unreadable ticket omits the job count instead of reporting
+# zero.
 [worker]
 dir = "/home/worker/.cache/entrepot"
 max_jobs = 4 # optional; set to match the worker's configured limit, or omit
@@ -155,6 +156,7 @@ On a Mac:
 - `[failed_services]` means daemons whose last run failed, without Apple's own.
 - The disk with your files is `/System/Volumes/Data`, not `/`.
 - `[memory]` also fails while macOS itself calls the lack of memory critical. It can't tell which programs were killed.
+- `[worker]` uses macOS ACLs (`chmod +a`) for `_entrepot-health` instead of `setfacl`: grant `search` on ancestor directories and `dir` (`chmod +a "_entrepot-health allow search" ...`), grant `list,search,read,file_inherit` on `<dir>/queue`, and grant `read` on any existing ticket files in `<dir>/queue`.
 
 On Windows:
 
