@@ -1,5 +1,7 @@
 //! The checks themselves. One that can't be carried out is a warning, never fine.
 
+mod updates;
+
 use crate::config::{self, Config, Disk, FailedServices, Memory, Service};
 #[cfg(unix)]
 use crate::kernel::Kills;
@@ -10,7 +12,6 @@ use crate::scm;
 use entrepot_core::size::Size;
 use entrepot_worker::machine::{self, Work};
 use entrepot_worker::space::Space;
-#[cfg(unix)]
 use jdx_err::Context as _;
 use jdx_err::{Result, bail, ensure};
 use serde::Serialize;
@@ -19,7 +20,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -127,6 +127,7 @@ pub struct Count {
 pub struct Checks {
     config: Config,
     disks: Disks,
+    updates: updates::Cache,
     /// Only Linux says in a log which programs it killed.
     #[cfg(unix)]
     kills: Option<Result<Kills, String>>,
@@ -138,6 +139,7 @@ impl Checks {
         Self {
             config,
             disks: Disks::default(),
+            updates: updates::Cache::default(),
             #[cfg(unix)]
             kills: cfg!(target_os = "linux").then(|| Kills::open().map_err(|e| e.to_string())),
             work: machine::work(),
@@ -201,6 +203,9 @@ impl Checks {
         }
         if let Some(limits) = &self.config.failed_services {
             all.push(Check::new("failed services", attempt(failed(limits, end))));
+        }
+        if self.config.updates.is_some() {
+            all.push(self.updates.check(end));
         }
         Outcome {
             checks: all,
@@ -581,6 +586,10 @@ fn systemctl(args: &[&str], end: Instant) -> Result<String> {
 
 #[cfg(unix)]
 fn output(command: &mut Command, limit: Duration) -> Result<String> {
+    capture(command, limit).map(|(text, _)| text)
+}
+
+fn capture(command: &mut Command, limit: Duration) -> Result<(String, String)> {
     let name = command.get_program().to_string_lossy().into_owned();
     let mut child = command
         .stdin(Stdio::null())
@@ -617,10 +626,9 @@ fn output(command: &mut Command, limit: Duration) -> Result<String> {
         let why = errors.lines().rfind(|line| !line.trim().is_empty());
         bail!("{name} failed: {}", why.unwrap_or(&status.to_string()));
     }
-    Ok(join(text))
+    Ok((join(text), join(errors)))
 }
 
-#[cfg(unix)]
 fn read(mut pipe: impl io::Read + Send + 'static) -> io::Result<thread::JoinHandle<String>> {
     small_thread().spawn(move || {
         let mut text = Vec::new();

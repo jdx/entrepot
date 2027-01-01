@@ -152,6 +152,16 @@ On Windows:
 
 Leave out what you don't want. A check that can't be carried out is a warning. All of them together get 30 seconds, and there can be up to 100.
 
+## OS updates
+
+Add an empty `[updates]` section to `health.toml` and restart the service to get a warning on the page and by mail. Try it once with `entrepot health check`.
+
+- On Linux this counts packages that APT would upgrade, including upgrades that need new dependencies. It skips packages held back. Leave this check out on systems without APT.
+- On macOS it counts macOS updates listed by `softwareupdate`.
+- On Windows it counts software updates that Windows Update lists as missing, excluding hidden updates and drivers.
+
+The service reads the machine's local list once an hour. Leave automatic checks for updates on, since the list can be out of date. Entrepôt never refreshes it, installs updates or restarts the machine. If it can't read the list, it warns and tries again after five minutes.
+
 ## When you get a mail
 
 | | |
