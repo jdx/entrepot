@@ -128,10 +128,14 @@ impl Config {
                 "the name {name:?} is longer than {LONGEST_NAME} bytes or has control characters"
             );
         }
-        if let Some(worker) = &config.worker
-            && let Some(max_jobs) = worker.max_jobs
-        {
-            ensure!(max_jobs > 0, "`worker.max_jobs` has to be at least 1");
+        if let Some(worker) = &config.worker {
+            ensure!(
+                !worker.dir.as_os_str().is_empty(),
+                "`worker.dir` can't be empty"
+            );
+            if let Some(max_jobs) = worker.max_jobs {
+                ensure!(max_jobs > 0, "`worker.max_jobs` has to be at least 1");
+            }
         }
         Ok(config)
     }
@@ -204,5 +208,7 @@ mod tests {
         assert!(error(&format!("{START}{limits}")).contains("wrong way round"));
         let zero_jobs = "[memory]\n[worker]\ndir = \"/tmp\"\nmax_jobs = 0";
         assert!(error(&format!("{START}{zero_jobs}")).contains("at least 1"));
+        let empty_dir = "[memory]\n[worker]\ndir = \"\"";
+        assert!(error(&format!("{START}{empty_dir}")).contains("can't be empty"));
     }
 }

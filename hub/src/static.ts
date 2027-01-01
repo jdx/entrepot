@@ -195,6 +195,19 @@ function localize(root) {
     const at = Number(el.dataset.ts);
     if (Number.isFinite(at)) el.textContent = formatLocal(at, now, el.dataset.fmt);
   }
+  for (const svg of root.querySelectorAll(".plot svg[data-first]")) {
+    const first = Number(svg.dataset.first);
+    if (!Number.isFinite(first)) continue;
+    const rects = svg.querySelectorAll("rect");
+    for (let i = 0; i < rects.length; i++) {
+      const title = rects[i].querySelector("title");
+      const tip = title?.textContent ?? "";
+      const sep = tip.indexOf(" · ");
+      if (title && sep > 0) {
+        title.textContent = formatLocal(first + i * 15 * 60_000, now, "bare") + tip.slice(sep);
+      }
+    }
+  }
   root.dataset.time = formatLocal(now, now, "time-zone");
 }
 
@@ -224,14 +237,7 @@ function showBar(rect, keepFocusIndex = false, speak = false) {
   for (const prev of panel.querySelectorAll(".plot rect.active")) prev.classList.remove("active");
   rect.classList.add("active");
   if (keepFocusIndex) svg.dataset.focusIndex = String(index);
-  let label = tip;
-  const first = Number(svg.dataset.first);
-  const now = Number(document.querySelector("main")?.dataset.now);
-  const sep = tip.indexOf(" · ");
-  if (Number.isFinite(first) && Number.isFinite(now) && index >= 0 && sep > 0) {
-    label = formatLocal(first + index * 15 * 60_000, now, "bare") + tip.slice(sep);
-  }
-  const message = (svg.dataset.machine ? svg.dataset.machine + " · " : "") + label;
+  const message = (svg.dataset.machine ? svg.dataset.machine + " · " : "") + tip;
   readout.textContent = message;
   readout.classList.add("live");
   if (speak) {

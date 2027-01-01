@@ -1,6 +1,8 @@
 //! The checks themselves. One that can't be carried out is a warning, never fine.
 
-use crate::config::{self, Config, Disk, FailedServices, Memory, Service, Worker};
+#[cfg(unix)]
+use crate::config::Worker;
+use crate::config::{self, Config, Disk, FailedServices, Memory, Service};
 #[cfg(unix)]
 use crate::kernel::Kills;
 #[cfg(target_os = "macos")]
@@ -142,6 +144,8 @@ pub struct Count {
 pub struct Checks {
     config: Config,
     disks: Disks,
+    #[cfg(unix)]
+    jobs: WorkerJobs,
     /// Only Linux says in a log which programs it killed.
     #[cfg(unix)]
     kills: Option<Result<Kills, String>>,
@@ -153,6 +157,8 @@ impl Checks {
         Self {
             config,
             disks: Disks::default(),
+            #[cfg(unix)]
+            jobs: WorkerJobs::default(),
             #[cfg(unix)]
             kills: cfg!(target_os = "linux").then(|| Kills::open().map_err(|e| e.to_string())),
             work: machine::work(),
@@ -176,7 +182,7 @@ impl Checks {
                 total: memory.total,
             }),
             disks: Vec::new(),
-            jobs: self.config.worker.as_ref().and_then(worker_jobs),
+            jobs: None,
         };
         self.work = work;
         if let Some(limits) = &self.config.memory {
@@ -219,6 +225,10 @@ impl Checks {
         if let Some(limits) = &self.config.failed_services {
             all.push(Check::new("failed services", attempt(failed(limits, end))));
         }
+        #[cfg(unix)]
+        if let Some(worker) = &self.config.worker {
+            figures.jobs = self.jobs.read(worker, end);
+        }
         Outcome {
             checks: all,
             figures,
@@ -234,31 +244,82 @@ impl Checks {
     }
 }
 
-/// Count live running and waiting tickets strictly read-only. Never writes,
-/// deletes, or blocks on worker locks.
+/// Worker queue scan that hasn't answered yet.
 #[cfg(unix)]
-fn worker_jobs(worker: &Worker) -> Option<JobFigures> {
-    use std::fs::{self, File, TryLockError};
-    use std::io::Read as _;
+#[derive(Default)]
+struct WorkerJobs(Option<Receiver<Option<JobFigures>>>);
 
-    let queue = worker.dir.join("queue");
+#[cfg(unix)]
+impl WorkerJobs {
+    fn read(&mut self, worker: &Worker, end: Instant) -> Option<JobFigures> {
+        let limit = left(end, Duration::from_secs(5)).ok()?;
+        self.ask(worker, limit, scan_worker_jobs)
+    }
+
+    /// Run at most one queue scan in flight so a hung filesystem can't stall
+    /// health reports or accumulate threads across cycles.
+    fn ask(
+        &mut self,
+        worker: &Worker,
+        limit: Duration,
+        scan: fn(&Path, Option<u32>) -> Option<JobFigures>,
+    ) -> Option<JobFigures> {
+        let answer = match self.0.take() {
+            Some(answer) => answer,
+            None => {
+                let (send, answer) = mpsc::channel();
+                let dir = worker.dir.clone();
+                let max_jobs = worker.max_jobs;
+                small_thread()
+                    .spawn(move || {
+                        let _ = send.send(scan(&dir, max_jobs));
+                    })
+                    .ok()?;
+                answer
+            }
+        };
+        match answer.recv_timeout(limit) {
+            Ok(jobs) => jobs,
+            Err(RecvTimeoutError::Timeout) => {
+                self.0 = Some(answer);
+                None
+            }
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    }
+}
+
+/// Count live running and waiting tickets strictly read-only. Never writes,
+/// deletes, follows ticket symlinks, or blocks on worker locks or special files.
+#[cfg(unix)]
+fn scan_worker_jobs(dir: &Path, max_jobs: Option<u32>) -> Option<JobFigures> {
+    use std::fs::{self, OpenOptions, TryLockError};
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let queue = dir.join("queue");
     let entries = match fs::read_dir(&queue) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return fs::metadata(&worker.dir)
+            return fs::metadata(dir)
                 .ok()
                 .filter(|m| m.is_dir())
                 .map(|_| JobFigures {
                     running: 0,
                     queued: 0,
-                    slots: worker.max_jobs,
+                    slots: max_jobs,
                 });
         }
         Err(_) => return None,
     };
     let mut running = 0u32;
     let mut queued = 0u32;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
@@ -269,17 +330,43 @@ fn worker_jobs(worker: &Worker) -> Option<JobFigures> {
         if num.parse::<u64>().is_err() || job.is_empty() {
             continue;
         }
-        let Ok(mut file) = File::open(entry.path()) else {
-            continue;
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+        let mut file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(entry.path())
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => continue,
+            Err(_) => return None,
         };
+        match file.metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
         // A live worker holds an exclusive flock on its ticket. If a shared
         // lock succeeds, the ticket belonged to a process that died; ignore it.
-        if !matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)) {
-            continue;
+        match file.try_lock_shared() {
+            Err(TryLockError::WouldBlock) => {}
+            Ok(()) => continue,
+            Err(TryLockError::Error(_)) => return None,
         }
         let mut buf = [0u8; 32];
-        let Ok(n) = file.read(&mut buf) else {
-            continue;
+        let n = loop {
+            match file.read(&mut buf) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break 0,
+                Err(_) => return None,
+            }
         };
         let text = String::from_utf8_lossy(&buf[..n]);
         match text.split_whitespace().next() {
@@ -291,13 +378,8 @@ fn worker_jobs(worker: &Worker) -> Option<JobFigures> {
     Some(JobFigures {
         running,
         queued,
-        slots: worker.max_jobs,
+        slots: max_jobs,
     })
-}
-
-#[cfg(not(unix))]
-fn worker_jobs(_worker: &Worker) -> Option<JobFigures> {
-    None
 }
 
 /// How long one of the checks may take.
@@ -920,13 +1002,18 @@ mod tests {
         let stale = queue.join("00000000000000000005-ee");
         fs::write(&stale, "running                    0").unwrap();
         fs::write(queue.join("not-a-ticket"), "running").unwrap();
+        std::os::unix::fs::symlink(
+            queue.join("00000000000000000001-aa"),
+            queue.join("00000000000000000006-sym"),
+        )
+        .unwrap();
+        let fifo = queue.join("00000000000000000007-fifo");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `fifo_c` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
 
-        let worker = Worker {
-            dir: dir.path().to_path_buf(),
-            max_jobs: Some(4),
-        };
         assert_eq!(
-            worker_jobs(&worker),
+            scan_worker_jobs(dir.path(), Some(4)),
             Some(JobFigures {
                 running: 2,
                 queued: 1,
@@ -939,10 +1026,7 @@ mod tests {
         // Missing queue/ inside an existing worker dir counts as 0/0.
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(
-            worker_jobs(&Worker {
-                dir: empty.path().to_path_buf(),
-                max_jobs: None,
-            }),
+            scan_worker_jobs(empty.path(), None),
             Some(JobFigures {
                 running: 0,
                 queued: 0,
@@ -950,13 +1034,61 @@ mod tests {
             })
         );
         // Non-existent worker dir returns None.
+        assert_eq!(scan_worker_jobs(&dir.path().join("missing"), None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_worker_ticket_returns_none() {
+        use std::fs::{self, File};
+        use std::os::unix::fs::PermissionsExt as _;
+        // SAFETY: `geteuid` takes no arguments and has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue");
+        fs::create_dir(&queue).unwrap();
+        let path = queue.join("00000000000000000001-aa");
+        fs::write(&path, "running                    0").unwrap();
+        let file = File::options().read(true).write(true).open(&path).unwrap();
+        file.lock().unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = scan_worker_jobs(dir.path(), Some(4));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(file);
+        assert_eq!(result, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_queue_that_hangs_is_scanned_only_once() {
+        static SCANNED: AtomicUsize = AtomicUsize::new(0);
+        fn slow(_: &Path, slots: Option<u32>) -> Option<JobFigures> {
+            SCANNED.fetch_add(1, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(300));
+            Some(JobFigures {
+                running: 1,
+                queued: 0,
+                slots,
+            })
+        }
+        let worker = Worker {
+            dir: PathBuf::from("/slow"),
+            max_jobs: Some(2),
+        };
+        let mut jobs = WorkerJobs::default();
+        assert_eq!(jobs.ask(&worker, Duration::from_millis(1), slow), None);
+        assert_eq!(jobs.ask(&worker, Duration::from_millis(1), slow), None);
         assert_eq!(
-            worker_jobs(&Worker {
-                dir: dir.path().join("missing"),
-                max_jobs: None,
-            }),
-            None
+            jobs.ask(&worker, Duration::from_secs(20), slow),
+            Some(JobFigures {
+                running: 1,
+                queued: 0,
+                slots: Some(2),
+            })
         );
+        assert_eq!(SCANNED.load(Ordering::Relaxed), 1);
     }
 
     #[test]

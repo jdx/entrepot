@@ -172,8 +172,8 @@ export function parse(body: string, machine: string): Report | number {
 
 /** Returns null if something is wrong with them. */
 function parseFigures(value: unknown): Figures | null {
-  const amount = (n: unknown): n is number =>
-    typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  const amount = (n: unknown): n is number => typeof n === "number" && n >= 0 && n < 2 ** 63;
+  const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
   const percent = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 100;
   const loadNumber = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n < 1_000_000;
   if (typeof value !== "object" || value === null) return null;
@@ -202,8 +202,8 @@ function parseFigures(value: unknown): Figures | null {
   if (jobs !== undefined && jobs !== null) {
     if (typeof jobs !== "object") return null;
     const { running, queued, slots } = jobs as Partial<Record<keyof Jobs, unknown>>;
-    if (!amount(running) || !amount(queued)) return null;
-    if (slots !== undefined && slots !== null && (!amount(slots) || slots === 0)) return null;
+    if (!count(running) || !count(queued)) return null;
+    if (slots !== undefined && slots !== null && (!count(slots) || slots === 0)) return null;
     figures.jobs = {
       running,
       queued,

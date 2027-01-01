@@ -431,9 +431,10 @@ function meters({ figures, checks, disks, seen }: Machine, now: number): Html {
   if (!figures) return NOTHING;
   const warns = (name: string) => checks.some((check) => check.name === name && check.state !== "ok");
   const { memory } = figures;
-  const stale = figures.cpu !== undefined && now - seen >= MISSED;
+  const late = now - seen >= MISSED;
+  const stale = figures.cpu !== undefined && late;
   const cpu = stale ? undefined : figures.cpu;
-  const load = !stale ? figures.load : undefined;
+  const load = late ? undefined : figures.load;
   const loadText = load ? ` · load ${load[0].toFixed(2)}, ${load[1].toFixed(2)}` : "";
   const overloaded = load !== undefined && figures.threads > 0 && load[0] > figures.threads;
   const cpuWords = stale ? "stale" : `${cpu === undefined ? "not known" : `${cpu}%`}${loadText}`;

@@ -289,6 +289,29 @@ test("the page shows fleet summary, memory history, uptime, reboots, disk delta,
   assert.match(busyPage, /<strong>2\/4<\/strong> jobs \(<strong class="careful">1 queued<\/strong>\)/);
   assert.match(busyPage, /2\/4 jobs, 1 queued/);
   assert.match(busyPage, /<span class="careful">12% · load 18\.50, 12\.25<\/span>/);
+
+  // Stale load is hidden even when CPU is undefined.
+  const noCpuLoad = new World();
+  noCpuLoad.machines = new Map([["oak", ""]]);
+  assert.equal(
+    receive(
+      noCpuLoad.hub,
+      "oak",
+      {
+        at: noCpuLoad.now,
+        up: 1e6,
+        version: "1",
+        checks: [fine],
+        figures: { ...figures, cpu: undefined, load: [18.5, 12.25] },
+      },
+      noCpuLoad.now,
+    ),
+    undefined,
+  );
+  assert.match(noCpuLoad.page, /<span class="careful">not known · load 18\.50, 12\.25<\/span>/);
+  noCpuLoad.now += 2 * MINUTE;
+  assert.match(noCpuLoad.page, /<span>CPU<\/span><span>not known<\/span>/);
+  assert.doesNotMatch(noCpuLoad.page, /load 18\.50/);
 });
 
 test("disk delta surfaces slow growth over days", () => {
