@@ -446,13 +446,62 @@ ${meter("Memory", used, used === undefined ? "not known" : `${Math.round(used)}%
     const filling = growth(disk, samples, now);
     const trend = filling === ", steady" ? diskDelta(disk, samples, now) || filling : filling;
     const words = `${disk.percent}%, ${size(disk.free)} free${trend}`;
-    return meter(`Disk ${plain(disk.path, 60)}`, disk.percent, words, warns(`disk ${disk.path}`));
+    const careful = warns(`disk ${disk.path}`);
+    return meter(`Disk ${plain(disk.path, 60)}`, disk.percent, words, careful, diskSparkline(disk, samples, now, careful, seen));
   })}</div>`;
 }
 
-const meter = (name: string, percent: number | undefined, words: string, careful: boolean) =>
+const meter = (name: string, percent: number | undefined, words: string, careful: boolean, extra: Html = NOTHING) =>
   html`<div class="use"><div class="meta"><span>${name}</span><span${careful ? html` class="careful"` : NOTHING}>${words}</span></div>
-<svg class="bar${careful ? " warn" : ""}" viewBox="0 0 100 1" preserveAspectRatio="none" aria-hidden="true"><rect width="${Math.round(percent ?? 0)}" height="1"/></svg></div>`;
+<div class="meter-row"><svg class="bar${careful ? " warn" : ""}" viewBox="0 0 100 1" preserveAspectRatio="none" aria-hidden="true"><rect width="${Math.round(percent ?? 0)}" height="1"/></svg>${extra}</div></div>`;
+
+/** 7-day used-space sparkline for a disk once at least two samples exist. */
+export function diskSparkline(
+  disk: Disk,
+  samples: { at: number; used: number }[],
+  now: number,
+  careful = false,
+  seen = now,
+): Html {
+  if (disk.total <= 0) return NOTHING;
+  const start = now - 7 * DAY;
+  const recent = samples.filter((s) => s.at >= start && s.at <= now);
+  const lastSample = recent.at(-1);
+  if (recent.length < 2 || !lastSample) return NOTHING;
+  const liveUsed = Math.max(disk.total - disk.free, 0);
+  const liveAt = Math.min(seen, now);
+  const points = lastSample.at < liveAt ? [...recent, { at: liveAt, used: liveUsed }] : recent;
+  const firstPoint = points[0];
+  const lastPoint = points.at(-1);
+  if (!firstPoint || !lastPoint) return NOTHING;
+  const values = points.map((p) => p.used);
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const ceiling = Math.max(disk.total, max);
+  const span = Math.max(max - min, ceiling * 0.05, 1);
+  const mid = (min + max) / 2;
+  const lo = Math.max(0, Math.min(ceiling - span, mid - span / 2));
+  const hi = lo + span;
+  const coords = points.map(({ at, used }): [string, string] => {
+    const x = Math.max(0, Math.min(64, ((at - start) / (7 * DAY)) * 64));
+    const ratio = Math.max(0, Math.min(1, (used - lo) / (hi - lo)));
+    const y = 14 - ratio * 12;
+    return [x.toFixed(1), y.toFixed(1)];
+  });
+  const firstCoord = coords[0];
+  const lastCoord = coords.at(-1);
+  if (!firstCoord || !lastCoord) return NOTHING;
+  const line = coords.map(([x, y]) => `${x},${y}`).join(" ");
+  const area = `${firstCoord[0]},16 ${line} ${lastCoord[0]},16`;
+  const firstUsed = firstPoint.used;
+  const lastUsed = lastPoint.used;
+  const range =
+    min < Math.min(firstUsed, lastUsed) || max > Math.max(firstUsed, lastUsed)
+      ? ` (range ${size(min)}–${size(max)})`
+      : "";
+  const title = `7-day used space: ${size(firstUsed)} to ${size(lastUsed)}${range}`;
+  return html`<svg class="spark${careful ? " warn" : ""}" viewBox="0 0 64 16" role="img" aria-label="${title}"><title>${title}</title><polygon class="area" points="${area}"/><polyline class="line" points="${line}"/></svg>`;
+}
 
 /** How long until a disk is full, going by the last days. */
 export function growth(disk: Disk, samples: { at: number; used: number }[], now: number): string {

@@ -105,8 +105,14 @@ details.checks[open] > summary::after { content: " ▾"; }
 .check-list b { font-weight: 600; }
 .wide .use + .use { margin-top: .35rem; }
 .use .meta { display: flex; justify-content: space-between; gap: .5rem; }
-.bar { display: block; width: 100%; height: .5rem; border-radius: 2px; background: var(--line); margin-top: .25rem; fill: var(--act); }
+.meter-row { display: flex; align-items: center; gap: .5rem; margin-top: .25rem; }
+.bar { display: block; flex: 1; min-width: 0; height: .5rem; border-radius: 2px; background: var(--line); fill: var(--act); }
 .bar.warn { fill: var(--doubt); }
+.spark { display: block; width: 4rem; height: 1rem; flex: none; border-radius: 2px; background: light-dark(#eaf0f5, #1c242c); }
+.spark .area { fill: var(--act); fill-opacity: .16; }
+.spark .line { fill: none; stroke: var(--act); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.spark.warn .area { fill: var(--doubt); }
+.spark.warn .line { stroke: var(--doubt); }
 .activity { display: grid; grid-template-columns: 13rem 5rem 11rem minmax(0, 1fr); gap: 1rem; align-items: center; padding: .55rem 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 .activity .meta { display: block; }
 .axis { position: relative; height: 1.4em; }

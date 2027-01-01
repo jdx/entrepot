@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { diskDelta, growth, render } from "../src/page.ts";
+import { diskDelta, diskSparkline, growth, render } from "../src/page.ts";
 import type { Check, Figures, State } from "../src/report.ts";
 import { type Hub, look, receive } from "../src/rules.ts";
 
@@ -320,6 +320,57 @@ test("disk delta surfaces slow growth over days", () => {
   assert.equal(diskDelta(disk(920 * GIB), [{ at: NOON - 3 * DAY, used: 100 * GIB }], NOON), ", −20 GiB / 3d");
   assert.equal(diskDelta(disk(900 * GIB), [{ at: NOON - 7 * DAY, used: 100 * GIB }], NOON), "");
   assert.equal(diskDelta(disk(880 * GIB), [{ at: NOON - DAY / 2, used: 100 * GIB }], NOON), "");
+});
+
+test("disk sparkline renders 7-day shape once at least two samples exist", () => {
+  const disk = { path: "/", free: 700 * GIB, total: 1000 * GIB, percent: 30 };
+  // Fewer than two recent samples -> no sparkline.
+  assert.equal(diskSparkline(disk, [], NOON).text, "");
+  assert.equal(diskSparkline(disk, [{ at: NOON - DAY, used: 280 * GIB }], NOON).text, "");
+  assert.equal(
+    diskSparkline(disk, [{ at: NOON - 8 * DAY, used: 200 * GIB }, { at: NOON - DAY, used: 280 * GIB }], NOON).text,
+    "",
+  );
+  // Zero total disk -> no sparkline.
+  assert.equal(
+    diskSparkline({ path: "/", free: 0, total: 0, percent: 0 }, [{ at: NOON - 2 * DAY, used: 1 }, { at: NOON, used: 2 }], NOON).text,
+    "",
+  );
+  // Spike and recovery includes range in title and warn class when careful.
+  const spike = diskSparkline(
+    disk,
+    [
+      { at: NOON - 7 * DAY, used: 280 * GIB },
+      { at: NOON - 3 * DAY, used: 650 * GIB },
+      { at: NOON - DAY, used: 300 * GIB },
+    ],
+    NOON,
+    true,
+  ).text;
+  assert.match(spike, /<svg class="spark warn" viewBox="0 0 64 16" role="img"/);
+  assert.match(spike, /7-day used space: 280 GiB to 300 GiB \(range 280 GiB–650 GiB\)/);
+  assert.match(spike, /<polygon class="area" points="0\.0,16 /);
+  assert.match(spike, /<polyline class="line" points="0\.0,/);
+  // Appends live reading when newer than last 6h sample.
+  const live = diskSparkline(
+    { path: "/", free: 600 * GIB, total: 1000 * GIB, percent: 40 },
+    [
+      { at: NOON - 2 * DAY, used: 200 * GIB },
+      { at: NOON - 6 * 60 * MINUTE, used: 250 * GIB },
+    ],
+    NOON,
+  ).text;
+  assert.match(live, /7-day used space: 200 GiB to 400 GiB/);
+  assert.match(live, /64\.0,2\.0"/);
+
+  // Rendered page includes sparkline once a machine has multiple 6h disk samples.
+  const world = new World();
+  world.machines = new Map([["oak", ""]]);
+  world.minutes(1, { oak: [fine] });
+  assert.doesNotMatch(world.page, /class="spark/);
+  world.now += 6 * 60 * MINUTE;
+  world.minutes(1, { oak: [fine] });
+  assert.match(world.page, /class="spark" viewBox="0 0 64 16"/);
 });
 
 test("the page includes the logo and favicon without breaking the timestamp hook", () => {
