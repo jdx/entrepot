@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0](https://github.com/jdx/entrepot/compare/v0.3.0...v0.4.0) - 2027-01-01
+
+### Added
+
+- Check Windows machines too ([#38](https://github.com/jdx/entrepot/pull/38))
+- Fetch a newer mise when the worker's is too old ([#36](https://github.com/jdx/entrepot/pull/36))
+- Delete only this worktree's copy by default ([#34](https://github.com/jdx/entrepot/pull/34))
+
 ## [0.3.0] - 2026-12-31
 
 ### Added
