@@ -143,6 +143,17 @@ test("the favicon requires Access login and serves an adaptive SVG safely", asyn
   assert.match(body, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 32 32">/);
   assert.match(body, /prefers-color-scheme:dark/);
   assert.doesNotMatch(body, /<script/i);
+  assert.doesNotMatch(body, /<circle/);
+
+  const warn = await handle(
+    new Request("https://report.example.com/favicon.svg?state=warn"),
+    machines,
+    () => receiver,
+    { wanted: "tag", passed: "tag" },
+  );
+  assert.equal(warn.status, 200);
+  assert.equal(warn.headers.get("Content-Type"), "image/svg+xml; charset=utf-8");
+  assert.match(await warn.text(), /<circle class="badge"/);
 });
 
 test("numbers are optional, but not broken ones", () => {

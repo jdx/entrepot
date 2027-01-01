@@ -24,6 +24,7 @@ export function usage(history: History | undefined, now: number, minutes: 15 | 6
   const offset = history ? minute(now) - history.last : DAY;
   let sum = 0;
   let count = 0;
+  let peak: number | undefined;
   const bars = [];
   for (let start = 0; start < DAY; start += minutes) {
     let total = 0;
@@ -36,11 +37,14 @@ export function usage(history: History | undefined, now: number, minutes: 15 | 6
     }
     sum += total;
     count += n;
-    bars.push({ start, n, mean: n ? Math.round(total / n) : undefined });
+    const mean = n ? Math.round(total / n) : undefined;
+    if (mean !== undefined && (peak === undefined || mean > peak)) peak = mean;
+    bars.push({ start, n, mean });
   }
   return {
     bars,
     mean: count ? Math.round(sum / count) : undefined,
+    peak,
     coverage: Math.floor(100 * count / DAY),
     first: (minute(now) - DAY + 1) * 60_000,
   };

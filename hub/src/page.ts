@@ -25,6 +25,8 @@ const DAY = 24 * HOUR;
 const NOT_LOOKING = 5 * MINUTE;
 /** Fuller than this in so many days is worth a word. */
 const SOON = 60 * DAY;
+/** Disk changes smaller than this over the last week still read as steady. */
+const NOTICEABLE_DISK_DELTA = 100 * 2 ** 20;
 
 export interface View {
   state: Hub;
@@ -72,20 +74,37 @@ export function render(view: View): string {
   const words = clock(view);
   const found = needs(view, words);
   const names = [...machines.keys()];
+  const anchors = new Map(names.map((name, i) => [name, `m-${i}`]));
   const known = names.flatMap((name) => state.machines.get(name) ?? []);
   const versions = new Set(known.map(({ version }) => version));
   const trouble = hubTrouble(view, words);
+  const alert = found.length > 0 || trouble !== undefined;
 
-  const rows = names.map((name) => {
+  const unhealthy = (name: string) => {
+    const machine = state.machines.get(name);
+    if (!machine || now - machine.seen >= MISSED) return true;
+    if (machine.checks.some(({ state }) => state !== "ok")) return true;
+    for (const [check, problem] of machine.problems) {
+      if (check !== SILENCE && problem.ended === undefined) return true;
+    }
+    return false;
+  };
+  const ordered = [
+    ...names.filter(unhealthy),
+    ...names.filter((name) => !unhealthy(name)),
+  ];
+  const rows = ordered.map((name) => {
     const machine = state.machines.get(name);
     const place = machines.get(name) ?? "";
-    return row(name, place, machine, { now, words, versions: versions.size > 1 });
+    const id = anchors.get(name) ?? "";
+    return row(name, place, id, machine, { now, words, versions: versions.size > 1, isBad: unhealthy(name) });
   });
   const main =
     names.length === 0
       ? html`<h1>No machine yet</h1><p>Add one to <code>MACHINES</code> in the hub's settings.</p>`
       : html`${trouble ? box(trouble) : NOTHING}<h1>${headline(found, trouble !== undefined)}</h1>
-${found.length > 0 ? html`<section><h2>Needs you</h2><ul>${found.map(need)}</ul></section>` : NOTHING}
+${summary(view, names, unhealthy)}
+${found.length > 0 ? html`<section><h2>Needs you</h2><ul>${found.map((item) => need(item, anchors))}</ul></section>` : NOTHING}
 ${activity(view, words)}
 <section><h2>Machines</h2><ul>${rows}</ul></section>
 ${earlier(view, words)}`;
@@ -98,48 +117,107 @@ ${earlier(view, words)}`;
 <meta name="robots" content="noindex">
 <noscript><meta http-equiv="refresh" content="60"></noscript>
 <title>${title(found, trouble !== undefined)}</title>
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.svg${alert ? "?state=warn" : ""}" type="image/svg+xml">
 <style nonce="${nonce}">${new Html(STYLE)}</style>
 </head>
 <body>
 <main data-time="${words.time(now)}">
-<div class="top"><div class="brand">${new Html(LOGO_SVG)}<b>entrepot</b></div><span>At ${words.time(now)}</span></div>
+<div class="top"><div class="brand">${new Html(LOGO_SVG)}<b>entrepot</b></div><span>At ${words.time(now)}</span><a class="refresh meta" href="/" title="Refresh now (r)">Refresh</a></div>
 ${main}
 </main>
+<p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-live></p>
 <script nonce="${nonce}">${new Html(SCRIPT)}</script>
 </body>
 </html>
 `.text;
 }
 
-function activity({ machines, state, now }: View, words: Words): Html {
+function summary({ state, now }: View, names: string[], unhealthy: (name: string) => boolean): Html {
+  const fineCount = names.filter((name) => !unhealthy(name)).length;
+  let cpuWeighted = 0;
+  let cpuThreads = 0;
+  let memUsed = 0;
+  let memTotal = 0;
+  for (const name of names) {
+    const machine = state.machines.get(name);
+    if (!machine || now - machine.seen >= MISSED || !machine.figures) continue;
+    const { cpu, threads, memory } = machine.figures;
+    if (cpu !== undefined && threads > 0) {
+      cpuWeighted += cpu * threads;
+      cpuThreads += threads;
+    }
+    if (memory && memory.total > 0) {
+      memTotal += memory.total;
+      memUsed += Math.max(0, memory.total - memory.available);
+    }
+  }
+  const parts: Html[] = [
+    html`<span><strong${fineCount < names.length ? html` class="careful"` : NOTHING}>${fineCount} of ${names.length}</strong> fine</span>`,
+  ];
+  if (cpuThreads > 0) {
+    parts.push(html`<span><strong>${Math.round(cpuWeighted / cpuThreads)}%</strong> CPU across ${cpuThreads} threads</span>`);
+  }
+  if (memTotal > 0) {
+    parts.push(html`<span><strong>${size(memUsed)}</strong> of ${size(memTotal)} RAM</span>`);
+  }
+  return html`<div class="summary" aria-label="Fleet summary">${parts}</div>`;
+}
+
+function activity(view: View, words: Words): Html {
+  return html`<section>
+<div class="section-head"><h2>Activity · last 24 hours</h2>
+<div class="tabs" role="tablist" aria-label="Activity metric">
+<button type="button" id="tab-cpu" role="tab" aria-selected="true" aria-controls="panel-cpu" data-metric="cpu">CPU</button>
+<button type="button" id="tab-memory" role="tab" aria-selected="false" aria-controls="panel-memory" data-metric="memory">Memory</button>
+</div></div>
+${activityPanel(view, words, "cpu", false)}
+${activityPanel(view, words, "memory", true)}
+</section>`;
+}
+
+function activityPanel({ machines, state, now }: View, words: Words, metric: "cpu" | "memory", hidden: boolean): Html {
+  const isCpu = metric === "cpu";
+  const labelText = isCpu ? "CPU" : "Memory";
   const rows = [...machines.keys()].map((name) => {
     const machine = state.machines.get(name);
-    const { bars, mean, coverage, first } = usage(machine?.cpuHistory, now);
-    const late = machine?.figures?.cpu !== undefined && now - machine.seen >= MISSED;
-    const cpu = machine?.figures?.cpu;
-    const threads = machine?.figures?.threads;
-    const current = late ? "Stale" : cpu === undefined ? "—" : `${cpu}%`;
+    const history = isCpu ? machine?.cpuHistory : machine?.memoryHistory;
+    const { bars, mean, peak, coverage, first } = usage(history, now);
+    const figures = machine?.figures;
+    const late = machine !== undefined && now - machine.seen >= MISSED;
+    const value = isCpu
+      ? figures?.cpu
+      : figures?.memory && figures.memory.total > 0
+        ? Math.round(100 * (1 - Math.min(figures.memory.available, figures.memory.total) / figures.memory.total))
+        : undefined;
+    const isStale = late && value !== undefined;
+    const current = isStale ? "Stale" : value === undefined ? "—" : `${value}%`;
+    const detail = isCpu
+      ? figures?.threads ? `${figures.threads} threads` : ""
+      : figures?.memory && figures.memory.total > 0 ? size(figures.memory.total) : "";
     const chart = mean === undefined ? html`<span class="meta">No samples</span>` :
-      html`<svg viewBox="0 0 384 100" preserveAspectRatio="none" role="group" aria-label="${name} CPU by quarter hour">${bars.map(({ start, mean, n }, i) => {
+      html`<svg viewBox="0 0 384 100" preserveAspectRatio="none" role="group" tabindex="0" aria-label="${name} ${labelText} by quarter hour" data-machine="${name}">${bars.map(({ start, mean, n }, i) => {
         const time = words.bare(first + start * MINUTE);
         if (mean === undefined) {
           return html`<rect role="img" class="gap" x="${4 * i}" width="4" height="100"><title>${time} · No samples</title></rect>`;
         }
         // Leave a mark for a measured zero, distinct from a gap.
         const height = Math.max(4, mean);
-        return html`<rect role="img" x="${4 * i}" y="${100 - height}" width="3.5" height="${height}"><title>${time} · ${mean}% CPU · ${n}/15 min</title></rect>`;
+        return html`<rect role="img" x="${4 * i}" y="${100 - height}" width="3.5" height="${height}"><title>${time} · ${mean}% ${labelText} · ${n}/15 min</title></rect>`;
       })}</svg>`;
-    return html`<li class="activity"><div><b>${name}</b><span class="meta">${threads ? `${threads} threads` : ""}</span></div>
-<strong class="${late ? "careful" : ""}">${current}</strong>
-<div>${mean === undefined ? "—" : `${mean}%`}<span class="meta">${mean === undefined ? "" : coverage ? `${coverage}% seen` : "<1% seen"}</span></div>
+    const seen = coverage ? `${coverage}% seen` : "<1% seen";
+    const sub = mean === undefined ? "" : `${seen}${peak !== undefined ? ` · peak ${peak}%` : ""}`;
+    return html`<li class="activity"><div><b>${name}</b><span class="meta">${detail}</span></div>
+<strong class="${isStale ? "careful" : ""}">${current}</strong>
+<div>${mean === undefined ? "—" : `${mean}%`}<span class="meta">${sub}</span></div>
 <div class="plot">${chart}</div></li>`;
   });
-  return html`<section><h2>CPU activity · last 24 hours</h2>
+  const key = `Each bar shows 15 minutes of ${labelText} use (0–100%), newest on the right. Averages skip missing minutes. Gaps mean no data.`;
+  return html`<div id="panel-${metric}" role="tabpanel" aria-labelledby="tab-${metric}" data-panel="${metric}"${hidden ? html` hidden` : NOTHING}>
 <div class="activity meta"><span>Machine</span><span>Now</span><span>24h avg</span>
-<div class="axis"><span>24h ago</span><span>12h ago</span><span>Now</span></div></div>
+<div class="axis"><span>24h ago</span><span>18h</span><span>12h</span><span>6h</span><span>Now</span></div></div>
 <ul>${rows}</ul>
-<p class="meta key">Each bar shows 15 minutes of CPU use (0–100%), newest on the right. Averages skip missing minutes. Gaps mean no data.</p></section>`;
+<p class="meta key" data-default="${key}" data-readout>${key}</p>
+</div>`;
 }
 
 function headline(found: Need[], trouble: boolean): string {
@@ -265,44 +343,61 @@ function failing(name: string, machine: Machine, age: number, words: Words): Nee
 
 const level = (state: Check["state"] | Level) => (state === "fail" ? "failing" : "needs a look");
 
-const need = ({ title, text, note }: Need) =>
-  html`<li class="need"><b>${title}</b><p>${text}</p>${note ? html`<p class="meta">${note}</p>` : NOTHING}</li>`;
+const need = ({ title, machine, text, note }: Need, anchors: Map<string, string>) => {
+  const id = machine ? anchors.get(machine) : undefined;
+  const heading = id ? html`<a href="#${id}">${title}</a>` : title;
+  return html`<li class="need"><b>${heading}</b><p>${text}</p>${note ? html`<p class="meta">${note}</p>` : NOTHING}</li>`;
+};
 
 interface Context {
   now: number;
   words: Words;
   /** Whether the machines have different ones. */
   versions: boolean;
+  /** Shared health verdict from `unhealthy()`. */
+  isBad: boolean;
 }
 
-function row(name: string, place: string, machine: Machine | undefined, context: Context): Html {
+function row(name: string, place: string, id: string, machine: Machine | undefined, context: Context): Html {
   const { now, words } = context;
   if (!machine) {
-    return html`<li class="machine gone"><div class="name"><b>${name}</b><span class="meta">${place}</span></div>
+    return html`<li id="${id}" class="machine gone bad"><div class="name"><b>${name}</b><span class="meta">${place}</span></div>
 <div class="wide"><p class="careful">Never reported</p></div></li>`;
   }
   const { figures } = machine;
+  const age = now - machine.seen;
   const systems: Record<string, string> = { linux: "Linux", macos: "macOS", windows: "Windows" };
+  const uptime =
+    age < SILENT && machine.up !== undefined
+      ? machine.restarted !== undefined && now - machine.restarted < DAY
+        ? `restarted ${words.long(now - machine.restarted)} ago`
+        : `up ${words.short(machine.up * 1000)}`
+      : undefined;
   const kind = [
     figures && (systems[figures.system] ?? figures.system),
     figures && `${figures.threads} threads`,
     place,
+    uptime,
     context.versions && `entrepot ${machine.version}`,
   ];
   const head = html`<div class="name"><b>${name}</b><span class="meta">${kind.filter(Boolean).join(", ")}</span></div>`;
 
-  const age = now - machine.seen;
   const bad = machine.checks.filter(({ state }) => state !== "ok");
   const list = (checks: Check[]) => checks.map((check) => label(check.name) || "(no name)").join(", ");
   if (age >= SILENT) {
     const then = bad.length === 0 ? "It was fine then" : `Not fine then: ${list(bad)}`;
-    return html`<li class="machine gone">${head}<div class="wide"><p class="careful">Silent</p>
+    return html`<li id="${id}" class="machine gone bad">${head}<div class="wide"><p class="careful">Silent</p>
 <p class="meta">Last report ${words.when(machine.seen)}, ${words.long(age)} ago. ${then}.</p></div></li>`;
   }
   const good = list(machine.checks.filter(({ state }) => state === "ok"));
   const reported = html`<span${age >= MISSED ? html` class="careful"` : NOTHING}>Reported ${words.short(age)} ago.</span>`;
-  const checks = html`<p class="meta checks">${bad.length > 0 ? html`<span class="careful">Not fine: ${list(bad)}.</span> ` : NOTHING}${good ? `Fine: ${good}. ` : ""}${reported}</p>`;
-  return html`<li class="machine">${head}${figures ? meters(machine, now) : html`<p class="meta wide">This version of entrepot sends no numbers.</p>`}${checks}</li>`;
+  const summaryLine = html`${bad.length > 0 ? html`<span class="careful">Not fine: ${list(bad)}.</span> ` : NOTHING}${good ? `Fine: ${good}. ` : ""}${reported}`;
+  const checks =
+    machine.checks.length > 0
+      ? html`<details class="checks" data-machine="${name}"><summary class="meta">${summaryLine}</summary>
+<ul class="check-list">${machine.checks.map((check) => html`<li><b>${label(check.name) || "(no name)"}</b><span class="${check.state === "ok" ? "meta" : "careful"}">${check.state}</span><span class="meta">${check.text}</span></li>`)}</ul></details>`
+      : html`<p class="meta checks">${summaryLine}</p>`;
+  return html`<li id="${id}" class="machine${context.isBad ? " bad" : ""}">${head}${figures ? meters(machine, now) : html`<p class="meta wide">This version of entrepot sends no numbers.</p>`}${checks}</li>`;
 }
 
 function meters({ figures, checks, disks, seen }: Machine, now: number): Html {
@@ -315,8 +410,10 @@ function meters({ figures, checks, disks, seen }: Machine, now: number): Html {
   return html`${meter("CPU", cpu, stale ? "stale" : cpu === undefined ? "not known" : `${cpu}%`, false)}
 ${meter("Memory", used, used === undefined ? "not known" : `${Math.round(used)}% of ${size(memory?.total ?? 0)}`, warns("memory"))}
 <div class="wide">${figures.disks.map((disk) => {
-    const filling = growth(disk, disks?.get(disk.path) ?? [], now);
-    const words = `${disk.percent}%, ${size(disk.free)} free${filling}`;
+    const samples = disks?.get(disk.path) ?? [];
+    const filling = growth(disk, samples, now);
+    const trend = filling === ", steady" ? diskDelta(disk, samples, now) || filling : filling;
+    const words = `${disk.percent}%, ${size(disk.free)} free${trend}`;
     return meter(`Disk ${plain(disk.path, 60)}`, disk.percent, words, warns(`disk ${disk.path}`));
   })}</div>`;
 }
@@ -333,6 +430,16 @@ export function growth(disk: Disk, samples: { at: number; used: number }[], now:
   const left = disk.free / speed;
   if (speed <= 0 || left > SOON) return ", steady";
   return `, full in ${left < 2 * DAY ? `${Math.round(left / HOUR)} hours` : `${Math.round(left / DAY)} days`}`;
+}
+
+/** Change in used space over the sample window when a disk isn't filling fast. */
+export function diskDelta(disk: Disk, samples: { at: number; used: number }[], now: number): string {
+  const [first] = samples;
+  if (!first || now - first.at < DAY) return "";
+  const diff = Math.max(disk.total - disk.free, 0) - first.used;
+  if (Math.abs(diff) < NOTICEABLE_DISK_DELTA) return "";
+  const days = Math.max(1, Math.round((now - first.at) / DAY));
+  return `, ${diff > 0 ? "+" : "−"}${size(Math.abs(diff))} / ${days}d`;
 }
 
 function size(bytes: number): string {

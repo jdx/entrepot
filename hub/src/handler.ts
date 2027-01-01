@@ -1,5 +1,5 @@
 import { authentic, type Machine, Refused } from "./report.ts";
-import { FAVICON_SVG } from "./static.ts";
+import { FAVICON_SVG, FAVICON_WARN_SVG } from "./static.ts";
 
 /** What the requests need of the Durable Object. */
 export interface Receiver {
@@ -24,7 +24,8 @@ export async function handle(
   hub: () => Receiver,
   login: Login,
 ): Promise<Response> {
-  const { pathname } = new URL(request.url);
+  const url = new URL(request.url);
+  const { pathname } = url;
   if (pathname === "/api/fleet") {
     if (request.method !== "GET") return answer(405, "use GET");
     const denied = forbidden(login);
@@ -41,7 +42,7 @@ export async function handle(
   }
   if (pathname === "/favicon.svg") {
     if (request.method !== "GET") return answer(405, "use GET");
-    return forbidden(login) ?? favicon();
+    return forbidden(login) ?? favicon(url.searchParams.get("state") === "warn");
   }
   // These two have to work without a login.
   if (pathname === "/health") {
@@ -101,8 +102,8 @@ async function page(hub: () => Receiver, login: Login): Promise<Response> {
   }
 }
 
-function favicon(): Response {
-  return new Response(FAVICON_SVG, {
+function favicon(warn: boolean): Response {
+  return new Response(warn ? FAVICON_WARN_SVG : FAVICON_SVG, {
     headers: {
       "Content-Type": "image/svg+xml; charset=utf-8",
       "Cache-Control": "private, max-age=86400",

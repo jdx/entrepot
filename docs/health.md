@@ -32,9 +32,9 @@ When the hub needs a new setting, follow these steps in order.
 
 Do the first two before the first deploy if you can: until the paths are public, no report gets through, and the hub calls every machine silent. The hub checks the login itself as well. Without Access, or with another application's tag, nobody gets the page, but reports and mails go on.
 
-The CPU chart compares the last 24 hours across machines. At 100% all threads are busy. On a machine with 16 threads, 25% means about four busy threads on average. This measures time in use, so it cannot tell you how much work is waiting.
+The activity chart compares the last 24 hours of CPU or memory use across machines. At 100% CPU all threads are busy. On a machine with 16 threads, 25% means about four busy threads on average. This measures time in use, so it cannot tell you how much work is waiting.
 
-Each bar averages 15 minutes. Hover over one for its start time and sample count. The daily average gives each minute with a reading equal weight. “Seen” tells you how much of the day that covers. An empty interval leaves a gap, while an idle machine leaves a thin line. The current reading becomes stale after two minutes. History starts as reports arrive after the hub upgrade.
+Each bar averages 15 minutes. Hover or tap a bar for its start time, average and sample count. The daily average gives each minute with a reading equal weight; “seen” shows how much of the day that covers and “peak” shows the highest 15-minute bar. An empty interval leaves a gap, while an idle machine leaves a thin line. The current reading becomes stale after two minutes. Expand a machine's check summary to inspect every check's full message. History starts as reports arrive after the hub upgrade.
 
 The page says that all is fine only if every machine in the settings reported within the last two minutes, nothing in those reports is wrong, and the hub's own mails go out. It gets itself again every minute. If that fails, it says from when it is.
 

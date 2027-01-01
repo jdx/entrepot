@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { growth, render } from "../src/page.ts";
+import { diskDelta, growth, render } from "../src/page.ts";
 import type { Check, Figures, State } from "../src/report.ts";
 import { type Hub, look, receive } from "../src/rules.ts";
 
@@ -187,28 +187,92 @@ test("CPU history keeps idle minutes and skips missing ones, even after silence"
   report(20);
   world.now += 30 * MINUTE;
   report(100);
-  assert.match(world.page, /role="group" aria-label="oak CPU by quarter hour"/);
-  assert.equal(world.page.match(/role="img"/g)?.length, 96);
-  assert.equal(world.page.match(/· No samples/g)?.length, 94);
-  assert.match(world.page, /10% CPU · 2\/15 min/);
-  assert.match(world.page, /100% CPU · 1\/15 min/);
-  assert.match(world.page, /40%<span class="meta">&#60;1% seen/);
-  assert.equal(world.page.match(/% CPU ·/g)?.length, 2);
+  const cpuOf = () => /<div id="panel-cpu"[^>]*>.*?<\/div>\n<div id="panel-memory"/s.exec(world.page)?.[0] ?? "";
+  const cpuPanel = cpuOf();
+  assert.match(cpuPanel, /role="group" tabindex="0" aria-label="oak CPU by quarter hour"/);
+  assert.equal(cpuPanel.match(/role="img"/g)?.length, 96);
+  assert.equal(cpuPanel.match(/· No samples/g)?.length, 94);
+  assert.match(cpuPanel, /10% CPU · 2\/15 min/);
+  assert.match(cpuPanel, /100% CPU · 1\/15 min/);
+  assert.match(cpuPanel, /40%<span class="meta">&#60;1% seen · peak 100%/);
+  assert.equal(cpuPanel.match(/% CPU ·/g)?.length, 2);
   world.now += 2 * MINUTE;
-  assert.match(world.page, />Stale</);
-  assert.doesNotMatch(world.page, />100%</);
+  assert.match(cpuOf(), />Stale</);
+  assert.doesNotMatch(cpuOf(), />100%</);
   world.now += 3 * MINUTE;
-  assert.match(world.page, /100% CPU ·/);
+  assert.match(cpuOf(), /100% CPU ·/);
   report();
   world.now += 2 * MINUTE;
   assert.match(world.page, /<span>CPU<\/span><span>not known<\/span>/);
-  assert.doesNotMatch(world.page, />Stale</);
-  assert.match(world.page, /100% CPU ·/);
+  assert.doesNotMatch(cpuOf(), />Stale</);
+  assert.match(cpuOf(), /100% CPU ·/);
   world.now += DAY;
-  assert.match(world.page, /No samples/);
+  assert.match(cpuOf(), /No samples/);
   report(0);
-  assert.match(world.page, /0% CPU · 1\/15 min/);
-  assert.equal(world.page.match(/% CPU ·/g)?.length, 1);
+  assert.match(cpuOf(), /0% CPU · 1\/15 min/);
+  assert.equal(cpuOf().match(/% CPU ·/g)?.length, 1);
+});
+
+test("the page shows fleet summary, memory history, uptime, reboots, disk delta, check details, and triage order", () => {
+  const world = good();
+  // Healthy page: fleet summary, normal favicon, uptime, memory panel, and expandable check details.
+  const healthy = world.page;
+  assert.match(healthy, /<link rel="icon" href="\/favicon\.svg" type="image\/svg\+xml">/);
+  assert.match(healthy, /<strong>3 of 3<\/strong> fine/);
+  assert.match(healthy, /<strong>12%<\/strong> CPU across 48 threads/);
+  assert.match(healthy, /<strong>72 GiB<\/strong> of 96 GiB RAM/);
+  assert.match(healthy, /up 12 days/);
+  assert.match(healthy, /id="tab-cpu" role="tab" aria-selected="true" aria-controls="panel-cpu"/);
+  assert.match(healthy, /id="panel-memory" role="tabpanel" aria-labelledby="tab-memory"/);
+  assert.match(healthy, /role="group" tabindex="0" aria-label="oak Memory by quarter hour"/);
+  assert.match(healthy, /75% Memory ·/);
+  assert.match(healthy, /<details class="checks" data-machine="oak">/);
+  assert.match(healthy, /<p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-live><\/p>/);
+  assert.match(healthy, /<ul class="check-list"><li><b>disk \/<\/b><span class="meta">ok<\/span><span class="meta">text<\/span><\/li><\/ul>/);
+
+  // Reboot detection: uptime drops on elm -> highlights recent restart.
+  world.now += MINUTE;
+  assert.equal(
+    receive(world.hub, "elm", { at: world.now, up: 300, version: "1", checks: [fine], figures }, world.now),
+    undefined,
+  );
+  assert.match(world.page, /restarted 5 minutes ago/);
+
+  // Degraded page: warning favicon, problem-first ordering in Machines, and Needs-you link to machine anchor.
+  world.minutes(1, { ...all, ash: [fail] });
+  const degraded = world.page;
+  assert.match(degraded, /<link rel="icon" href="\/favicon\.svg\?state=warn" type="image\/svg\+xml">/);
+  assert.match(degraded, /<strong class="careful">2 of 3<\/strong> fine/);
+  assert.match(degraded, /<li class="need"><b><a href="#m-2">ash, disk \/: failing<\/a><\/b>/);
+  const machinesSection = /<h2>Machines<\/h2><ul>(.*?)<\/ul><\/section>/s.exec(degraded)?.[1] ?? "";
+  assert.ok(machinesSection.indexOf('id="m-2"') >= 0);
+  assert.ok(machinesSection.indexOf('id="m-0"') >= 0);
+  assert.ok(machinesSection.indexOf('id="m-2"') < machinesSection.indexOf('id="m-0"'));
+  assert.match(machinesSection, /<li id="m-2" class="machine bad">/);
+
+  // Check recovery keeps warning accent and summary count aligned until the 5m recovery clears.
+  world.minutes(1, { ...all, ash: [fail] });
+  world.minutes(1, all);
+  const recovering = world.page;
+  assert.equal(world.headline, "ash, disk /: fine again");
+  assert.match(recovering, /<strong class="careful">2 of 3<\/strong> fine/);
+  assert.match(recovering, /<li id="m-2" class="machine bad">/);
+
+  // Silence recovery does not disagree with the "Everything is fine" headline.
+  const silent = good().minutes(6, { oak: [fine], elm: [fine] });
+  assert.equal(silent.headline, "ash is silent");
+  silent.minutes(1, all);
+  assert.equal(silent.headline, "Everything is fine");
+  assert.match(silent.page, /<strong>3 of 3<\/strong> fine/);
+  assert.doesNotMatch(silent.page, /class="machine bad"/);
+});
+
+test("disk delta surfaces slow growth over days", () => {
+  const disk = (free: number) => ({ path: "/", free, total: 1000 * GIB, percent: Math.round((1000 - free / GIB) / 10) });
+  assert.equal(diskDelta(disk(880 * GIB), [{ at: NOON - 7 * DAY, used: 100 * GIB }], NOON), ", +20 GiB / 7d");
+  assert.equal(diskDelta(disk(920 * GIB), [{ at: NOON - 3 * DAY, used: 100 * GIB }], NOON), ", −20 GiB / 3d");
+  assert.equal(diskDelta(disk(900 * GIB), [{ at: NOON - 7 * DAY, used: 100 * GIB }], NOON), "");
+  assert.equal(diskDelta(disk(880 * GIB), [{ at: NOON - DAY / 2, used: 100 * GIB }], NOON), "");
 });
 
 test("the page includes the logo and favicon without breaking the timestamp hook", () => {
