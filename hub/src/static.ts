@@ -207,19 +207,21 @@ function resetReadout(panel) {
   readout.classList.remove("live");
 }
 
+function focusIndex(svg) {
+  const saved = Number(svg.dataset.focusIndex);
+  const count = svg.querySelectorAll("rect").length;
+  return Number.isInteger(saved) && saved >= 0 && saved < count ? saved : -1;
+}
+
 function captureFocus(main) {
   const active = document.activeElement;
   if (!active || !main.contains(active)) return null;
   if (active.matches(".plot svg")) {
-    const rects = [...active.querySelectorAll("rect")];
-    const activeIndex = rects.findIndex((r) => r.classList.contains("active"));
-    const saved = Number(active.dataset.focusIndex);
-    const index = activeIndex >= 0 ? activeIndex : Number.isInteger(saved) ? saved : -1;
     return {
       kind: "chart",
       panel: active.closest("[data-panel]")?.dataset.panel,
       machine: active.dataset.machine,
-      index,
+      index: focusIndex(active),
     };
   }
   if (active.matches("details.checks > summary")) {
@@ -229,7 +231,9 @@ function captureFocus(main) {
     return { kind: "tab", metric: active.dataset.metric };
   }
   if (active.matches(".refresh")) return { kind: "refresh" };
-  if (active.matches("a[href]")) return { kind: "link", href: active.getAttribute("href") };
+  if (active.matches("a[href]")) {
+    return { kind: "link", href: active.getAttribute("href"), text: active.textContent };
+  }
   return null;
 }
 
@@ -247,7 +251,8 @@ function restoreFocus(main, saved) {
   } else if (saved.kind === "refresh") {
     target = main.querySelector(".refresh");
   } else if (saved.kind === "link") {
-    target = [...main.querySelectorAll("a[href]")].find((el) => el.getAttribute("href") === saved.href) ?? null;
+    const links = [...main.querySelectorAll("a[href]")].filter((el) => el.getAttribute("href") === saved.href);
+    target = links.find((el) => el.textContent === saved.text) ?? links[0] ?? null;
   }
   if (!target) return;
   target.focus({ preventScroll: true });
@@ -255,6 +260,19 @@ function restoreFocus(main, saved) {
     const bar = target.querySelectorAll("rect")[saved.index];
     if (bar) showBar(bar, true);
   }
+}
+
+function refreshFailed() {
+  const button = document.querySelector(".refresh");
+  if (!button) return;
+  button.textContent = "Refresh failed";
+  button.classList.add("careful");
+  setTimeout(() => {
+    if (button.isConnected && button.textContent === "Refresh failed") {
+      button.textContent = "Refresh";
+      button.classList.remove("careful");
+    }
+  }, 4_000);
 }
 
 function age() {
@@ -281,7 +299,7 @@ function age() {
   setIcon("/favicon.svg?state=warn");
 }
 
-async function load() {
+async function load(manual = false) {
   if (busy) return;
   busy = true;
   asked = Date.now();
@@ -289,10 +307,20 @@ async function load() {
   if (button) button.setAttribute("aria-busy", "true");
   try {
     const answer = await fetch("/", { cache: "no-store", redirect: "manual", signal: AbortSignal.timeout(20_000) });
-    if (!answer.ok) return;
+    if (manual && answer.type === "opaqueredirect") {
+      location.assign("/");
+      return;
+    }
+    if (!answer.ok) {
+      if (manual) refreshFailed();
+      return;
+    }
     const page = new DOMParser().parseFromString(await answer.text(), "text/html");
     const main = page.querySelector("main[data-time]");
-    if (!main) return;
+    if (!main) {
+      if (manual) refreshFailed();
+      return;
+    }
     const current = document.querySelector("main");
     const focus = captureFocus(current);
     const open = new Set(
@@ -310,6 +338,7 @@ async function load() {
     got = asked;
   } catch {
     // It is tried again, and \`age\` says how old the page is.
+    if (manual) refreshFailed();
   } finally {
     busy = false;
     document.querySelector(".refresh")?.removeAttribute("aria-busy");
@@ -329,7 +358,7 @@ document.addEventListener("click", (event) => {
   }
   if (target?.closest(".refresh")) {
     event.preventDefault();
-    load();
+    load(true);
     return;
   }
   const rect = target?.closest(".plot rect");
@@ -350,7 +379,8 @@ document.addEventListener("focusin", (event) => {
   const svg = element(event.target)?.closest(".plot svg");
   if (!svg) return;
   const rects = [...svg.querySelectorAll("rect")];
-  const initial = svg.querySelector("rect.active") ?? rects.findLast((r) => !r.classList.contains("gap")) ?? rects.at(-1);
+  const saved = focusIndex(svg);
+  const initial = (saved >= 0 ? rects[saved] : null) ?? rects.findLast((r) => !r.classList.contains("gap")) ?? rects.at(-1);
   if (initial) showBar(initial, true);
 });
 
@@ -376,7 +406,7 @@ document.addEventListener("keydown", (event) => {
     const rects = [...svg.querySelectorAll("rect")];
     if (rects.length === 0) return;
     event.preventDefault();
-    const current = rects.findIndex((r) => r.classList.contains("active"));
+    const current = focusIndex(svg);
     const index =
       event.key === "Home"
         ? 0
@@ -390,7 +420,7 @@ document.addEventListener("keydown", (event) => {
   }
   if (event.repeat || event.key !== "r" || event.metaKey || event.ctrlKey || event.altKey) return;
   if (target?.closest("input, textarea, select, [contenteditable]")) return;
-  load();
+  load(true);
 });
 
 function tick() {
