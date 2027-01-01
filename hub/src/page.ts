@@ -3,7 +3,7 @@
  * reported within the last two minutes, and everything in those reports is fine.
  */
 
-import { usage } from "./cpu.ts";
+import { jobUsage, usage } from "./cpu.ts";
 import { label, nobody } from "./mail.ts";
 import { type Check, type Disk, plain } from "./report.ts";
 import {
@@ -183,15 +183,78 @@ function summary({ state, now }: View, names: string[], unhealthy: (name: string
 }
 
 function activity(view: View, words: Words): Html {
+  const hasJobs = [...view.machines.keys()].some((name) => {
+    const machine = view.state.machines.get(name);
+    return machine?.figures?.jobs !== undefined || jobUsage(machine?.jobsHistory, view.now).mean !== undefined;
+  });
   return html`<section>
 <div class="section-head"><h2>Activity · last 24 hours</h2>
 <div class="tabs" role="tablist" aria-label="Activity metric">
 <button type="button" id="tab-cpu" role="tab" aria-selected="true" aria-controls="panel-cpu" data-metric="cpu">CPU</button>
-<button type="button" id="tab-memory" role="tab" aria-selected="false" aria-controls="panel-memory" data-metric="memory">Memory</button>
+<button type="button" id="tab-memory" role="tab" aria-selected="false" aria-controls="panel-memory" data-metric="memory">Memory</button>${
+    hasJobs
+      ? html`
+<button type="button" id="tab-jobs" role="tab" aria-selected="false" aria-controls="panel-jobs" data-metric="jobs">Jobs</button>`
+      : NOTHING
+  }
 </div></div>
 ${activityPanel(view, words, "cpu", false)}
-${activityPanel(view, words, "memory", true)}
+${activityPanel(view, words, "memory", true)}${hasJobs ? html`\n${jobsPanel(view, words, true)}` : NOTHING}
 </section>`;
+}
+
+function jobsPanel({ machines, state, now }: View, words: Words, hidden: boolean): Html {
+  const rows = [...machines.keys()].map((name) => {
+    const machine = state.machines.get(name);
+    const { bars, mean, peak, coverage, first } = jobUsage(machine?.jobsHistory, now);
+    const jobs = machine?.figures?.jobs;
+    const late = machine !== undefined && now - machine.seen >= MISSED;
+    const isStale = late && jobs !== undefined;
+    const current = isStale
+      ? "Stale"
+      : jobs === undefined
+        ? "—"
+        : jobs.slots
+          ? `${jobs.running}/${jobs.slots}`
+          : String(jobs.running);
+    const detail = [
+      jobs?.slots && `${jobs.slots} slots`,
+      !late && jobs && jobs.queued > 0 && `${jobs.queued} queued`,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const scale = Math.max(jobs?.slots ?? 0, peak ?? 0, 1);
+    const chart =
+      mean === undefined
+        ? html`<span class="meta">No samples</span>`
+        : html`<svg viewBox="0 0 384 100" preserveAspectRatio="none" role="group" tabindex="0" aria-label="${name} Jobs by quarter hour" data-machine="${name}" data-first="${first}">${bars.map(({ start, mean: barMean, max: barMax, n }, i) => {
+            const time = words.bare(first + start * MINUTE);
+            if (barMean === undefined) {
+              return html`<rect role="img" class="gap" x="${4 * i}" width="4" height="100"><title>${time} · No samples</title></rect>`;
+            }
+            // Leave a mark for an idle worker, distinct from a gap.
+            const height = Math.max(4, Math.min(100, Math.round((barMean / scale) * 100)));
+            const label =
+              barMax !== undefined && barMax !== barMean
+                ? `${barMean} avg (max ${barMax}) jobs`
+                : `${barMean} ${barMean === 1 ? "job" : "jobs"}`;
+            return html`<rect role="img" x="${4 * i}" y="${100 - height}" width="3.5" height="${height}"><title>${time} · ${label} · ${n}/15 min</title></rect>`;
+          })}</svg>`;
+    const seen = coverage ? `${coverage}% seen` : "<1% seen";
+    const sub = mean === undefined ? "" : `${seen}${peak !== undefined ? ` · peak ${peak}` : ""}`;
+    return html`<li class="activity"><div><b>${name}</b><span class="meta">${detail}</span></div>
+<strong class="${isStale ? "careful" : ""}">${current}</strong>
+<div>${mean === undefined ? "—" : String(mean)}<span class="meta">${sub}</span></div>
+<div class="plot">${chart}</div></li>`;
+  });
+  const key =
+    "Each bar shows 15 minutes of active + queued worker jobs, scaled to each machine's slots or 24h peak, newest on the right. Averages skip missing minutes. Gaps mean no data.";
+  return html`<div id="panel-jobs" role="tabpanel" aria-labelledby="tab-jobs" data-panel="jobs"${hidden ? html` hidden` : NOTHING}>
+<div class="activity meta"><span>Machine</span><span>Now</span><span>24h avg</span>
+<div class="axis"><span>24h ago</span><span>18h</span><span>12h</span><span>6h</span><span>Now</span></div></div>
+<ul>${rows}</ul>
+<p class="meta key" data-default="${key}" data-readout>${key}</p>
+</div>`;
 }
 
 function activityPanel({ machines, state, now }: View, words: Words, metric: "cpu" | "memory", hidden: boolean): Html {

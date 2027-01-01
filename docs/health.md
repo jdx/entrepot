@@ -32,7 +32,7 @@ When the hub needs a new setting, follow these steps in order.
 
 Do the first two before the first deploy if you can: until the paths are public, no report gets through, and the hub calls every machine silent. The hub checks the login itself as well. Without Access, or with another application's tag, nobody gets the page, but reports and mails go on.
 
-The activity chart compares the last 24 hours of CPU or memory use across machines. At 100% CPU all threads are busy. On a machine with 16 threads, 25% means about four busy threads on average. This measures time in use, so it cannot tell you how much work is waiting.
+The activity chart compares the last 24 hours of CPU or memory use across machines, plus a Jobs tab (active + queued worker jobs) when any machine reports `[worker]` counts. At 100% CPU all threads are busy. On a machine with 16 threads, 25% means about four busy threads on average. This measures time in use, so it cannot tell you how much work is waiting.
 
 Each bar averages 15 minutes. Hover or tap a bar for its start time, average and sample count. The daily average gives each minute with a reading equal weight; “seen” shows how much of the day that covers and “peak” shows the highest 15-minute bar. An empty interval leaves a gap, while an idle machine leaves a thin line. The current reading becomes stale after two minutes. Each disk bar gains a 7-day used-space sparkline once at least two 6-hour samples exist. Expand a machine's check summary to inspect every check's full message. History starts as reports arrive after the hub upgrade.
 
@@ -230,6 +230,8 @@ the report could be read. Check machine states separately.
 CPU and used memory are shown in hourly bars for the last 24 hours. The
 scale is 0 to 100 percent. A dot marks an hour without samples. The JSON
 counts give the number of reporting minutes per hour. Memory history starts
-with the first report after the hub upgrade. Disk use shows six-hour samples
+with the first report after the hub upgrade. When `[worker]` job counts are
+reported, a `JOBS` row also shows hourly active + queued job averages scaled
+to slots or the 24-hour peak. Disk use shows six-hour samples
 for the last seven days, scaled to each disk's observed peak. Current free
 space comes from the latest report. All histories run oldest to newest.

@@ -223,8 +223,9 @@ function setIcon(href) {
 }
 
 function showMetric(next, root = document) {
-  metric = next === "memory" ? "memory" : "cpu";
-  for (const button of root.querySelectorAll(".tabs button[data-metric]")) {
+  const buttons = [...root.querySelectorAll(".tabs button[data-metric]")];
+  metric = buttons.some((b) => b.dataset.metric === next) ? next : "cpu";
+  for (const button of buttons) {
     button.setAttribute("aria-selected", String(button.dataset.metric === metric));
   }
   for (const panel of root.querySelectorAll("[data-panel]")) {

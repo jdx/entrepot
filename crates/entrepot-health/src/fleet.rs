@@ -201,6 +201,26 @@ fn history(v: &Value) -> String {
     format!("{}  max {peak:.0}%", bars(&values))
 }
 
+fn job_history(v: &Value, slots: Option<u64>) -> Option<String> {
+    let values: Vec<_> = v["values"].as_array()?.iter().map(Value::as_f64).collect();
+    if values.iter().all(Option::is_none) {
+        return None;
+    }
+    let peak = v["max"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_f64)
+        .chain(values.iter().flatten().copied())
+        .fold(0.0, f64::max);
+    let scale = slots.map_or(peak, |s| peak.max(s as f64)).max(1.0);
+    let scaled: Vec<_> = values
+        .iter()
+        .map(|val| val.map(|n| (n / scale) * 100.0))
+        .collect();
+    Some(format!("{}  peak {peak:.0}", bars(&scaled)))
+}
+
 fn elapsed(seconds: u64) -> String {
     match seconds {
         0..=119 => format!("{seconds}s"),
@@ -311,6 +331,9 @@ fn dashboard(data: &Value, only: Option<&str>) -> Result<String> {
             history(&m["cpu"]),
             history(&m["memory"])
         )?;
+        if let Some(line) = job_history(&m["jobs"], f["jobs"]["slots"].as_u64()) {
+            writeln!(out, "  JOBS {line}")?;
+        }
         for disk in f["disks"].as_array().into_iter().flatten() {
             writeln!(
                 out,
@@ -516,6 +539,10 @@ mod tests {
                         "load": [3.5, 2.25],
                         "memory": { "available": 20_u64 << 30, "total": 64_u64 << 30 },
                         "jobs": { "running": 2, "queued": 1, "slots": 4 }
+                    },
+                    "jobs": {
+                        "values": [null, 0.0, 2.5, 4.0],
+                        "max": [null, 0, 4, 6]
                     }
                 },
                 {
@@ -532,6 +559,7 @@ mod tests {
         assert!(view.contains("up 2d 0h"), "{view}");
         assert!(view.contains("CPU 42% (load 3.50, 2.25)"), "{view}");
         assert!(view.contains("jobs 2/4 (1 queued)"), "{view}");
+        assert!(view.contains("JOBS ·▁▄▆  peak 6"), "{view}");
         assert!(view.contains("restarted 5m ago"), "{view}");
     }
 }
