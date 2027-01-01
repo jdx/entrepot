@@ -12,6 +12,35 @@ struct Settings {
     host: String,
 }
 
+const INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct Temporary(String);
+
+impl std::fmt::Display for Temporary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Temporary {}
+
+fn refresh(
+    watch: bool,
+    mut read: impl FnMut() -> Result<Value>,
+    mut pause: impl FnMut(Duration),
+) -> Result<Value> {
+    loop {
+        match read() {
+            Err(error) if watch && error.is::<Temporary>() => {
+                eprintln!("entrepot: refresh failed ({error}), retrying in one minute");
+                pause(INTERVAL);
+            }
+            result => return result,
+        }
+    }
+}
+
 fn fetch() -> Result<Value> {
     let home = std::env::home_dir().context("no home directory")?;
     let path = std::env::var_os("XDG_CONFIG_HOME")
@@ -56,8 +85,11 @@ fn fetch() -> Result<Value> {
     };
     let mut reply = req
         .call()
-        .map_err(|_| jdx_err::err!("could not reach the fleet hub over HTTPS"))?;
+        .map_err(|_| Temporary("could not reach the fleet hub over HTTPS".into()))?;
     let status = reply.status();
+    if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+        return Err(Temporary(format!("fleet hub returned {status}")).into());
+    }
     ensure!(
         status.is_success(),
         "fleet hub returned {status}. Check Cloudflare Access and the hub version"
@@ -67,7 +99,8 @@ fn fetch() -> Result<Value> {
             .body_mut()
             .with_config()
             .limit(8 * 1024 * 1024)
-            .read_to_string()?,
+            .read_to_string()
+            .map_err(|_| Temporary("could not read the fleet response".into()))?,
     )
     .context("expected a fleet report. Check the Access login")?;
     ensure!(
@@ -255,7 +288,7 @@ pub fn show(
             );
             data
         } else {
-            fetch()?
+            refresh(watch, fetch, std::thread::sleep)?
         };
         if let Some(name) = machine {
             let list = data["machines"]
@@ -281,13 +314,34 @@ pub fn show(
         if !watch {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_secs(60));
+        std::thread::sleep(INTERVAL);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_watch_retries_temporary_failures() {
+        let mut replies = [
+            Err(Temporary("503".into()).into()),
+            Ok(serde_json::json!({"now": 2})),
+        ]
+        .into_iter();
+        let mut delays = Vec::new();
+        let report = refresh(true, || replies.next().unwrap(), |delay| delays.push(delay)).unwrap();
+        assert_eq!(report["now"], 2);
+        assert_eq!(delays, [INTERVAL]);
+        assert!(
+            refresh(
+                false,
+                || Err(Temporary("timeout".into()).into()),
+                |_| panic!()
+            )
+            .is_err()
+        );
+        assert!(refresh(true, || bail!("missing credentials"), |_| panic!()).is_err());
+    }
     #[test]
     fn gaps_are_not_idle() {
         assert_eq!(bars(&[None, Some(0.), Some(100.)]), "·▁█");

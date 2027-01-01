@@ -196,7 +196,7 @@ entrepot fleet --machine oak --json > oak.json
 entrepot fleet --file oak.json
 ```
 
-Watch refreshes every minute. JSON emits one report per line. Saved reports
+Watch refreshes every minute and retries temporary network and server errors on the same interval. Authentication and configuration errors stop the command. JSON emits one report per line. Saved reports
 contain machine names, paths and check details. Keep them private.
 
 Each machine shows its last report, including its age. Late means at least
