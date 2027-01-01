@@ -140,8 +140,8 @@ ignore = ["flaky.service"]
 # so grant the health account traverse (`x`) on ancestor directories including
 # `dir`, read+execute (`rX`) on `dir/queue`, and a default ACL so new tickets
 # stay readable (for example `setfacl -d -m u:entrepot-health:rX <dir>/queue`).
-# Missing directories or unreadable tickets omit the job count instead of
-# reporting zero.
+# An existing `dir` without `queue/` reports zero jobs; a missing `dir` or
+# unreadable ticket omits the job count instead of reporting zero.
 [worker]
 dir = "/home/worker/.cache/entrepot"
 max_jobs = 4
