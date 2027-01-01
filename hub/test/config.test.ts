@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 /** Comments have a line of their own in both files. */
 function config(name: string) {
-  const text = readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
+  // As text, because the types of Workers have a `URL` that Node's types don't accept.
+  const path = fileURLToPath(new URL(`../${name}`, import.meta.url).href);
+  const text = readFileSync(path, "utf8");
   return JSON.parse(text.replace(/^\s*\/\/.*$/gm, ""));
 }
 
