@@ -44,7 +44,8 @@ try {
     Start-Service $name
     $report = Receive $listener
     Check 'it reports as Windows' ($report.figures.system -eq 'windows')
-    Check 'its account can check everything' (-not ($report.checks | Where-Object { $_.text -like "*can't be checked*" }))
+    Check 'all checks are there' (($report.checks.name -join ', ') -ceq 'memory, disk C:\, service log, failed services')
+    Check 'its account can check everything' (-not ($report.checks | Where-Object { $_.text -like "*can't be checked*" -or $_.text -like "*doesn't say*" }))
     $first = Get-Id
     Stop-Process -Id $first -Force
     Check 'it starts again after it was killed' (Wait-For { $id = Get-Id; $id -and $id -ne $first })

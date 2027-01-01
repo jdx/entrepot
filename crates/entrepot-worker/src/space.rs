@@ -48,16 +48,18 @@ impl Space {
     pub fn of(path: &Path) -> io::Result<Self> {
         use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
         let path = crate::machine::wide(path.as_os_str());
-        let (mut free, mut total, mut unused) = (0, 0, 0);
+        let (mut free, mut total) = (0, 0);
         // SAFETY: `path` ends in NUL and the numbers are writable for the call.
-        let done =
-            unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, &mut total, &mut unused) };
+        let done = unsafe {
+            GetDiskFreeSpaceExW(path.as_ptr(), &mut free, &mut total, std::ptr::null_mut())
+        };
         if done == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(Self {
             free,
-            used: total.saturating_sub(unused),
+            // Both count what this account may use, if it has a quota.
+            used: total.saturating_sub(free),
             total,
             // NTFS and ReFS make room for them as needed.
             files: 1.0,

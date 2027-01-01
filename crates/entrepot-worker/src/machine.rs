@@ -166,7 +166,13 @@ pub fn work() -> Option<Work> {
 #[cfg(windows)]
 pub fn work() -> Option<Work> {
     use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    use windows_sys::Win32::System::Threading::{GetActiveProcessorGroupCount, GetSystemTimes};
+    // With more than 64 processors there are several groups, and the times are only
+    // those of one.
+    // SAFETY: no memory is involved.
+    if unsafe { GetActiveProcessorGroupCount() } != 1 {
+        return None;
+    }
     let [mut idle, mut kernel, mut user] = [FILETIME::default(); 3];
     // SAFETY: all three are writable for the call.
     if unsafe { GetSystemTimes(&raw mut idle, &raw mut kernel, &raw mut user) } == 0 {
