@@ -10,9 +10,9 @@ output=$(mktemp)
 trap 'rm -f "$output"' EXIT
 
 if aube exec wrangler deploy --config wrangler.deploy.jsonc >"$output" 2>&1; then
-  grep '^Current Version ID: ' "$output"
+	grep '^Current Version ID: ' "$output"
 else
-  grep -oE '\[code: [0-9]+\]' "$output" || true
-  echo "::error::The hub was not deployed, or not completely. Cloudflare's dashboard shows its versions." >&2
-  exit 1
+	grep -oE '\[code: [0-9]+\]' "$output" || true
+	echo "::error::The hub was not deployed, or not completely. Cloudflare's dashboard shows its versions." >&2
+	exit 1
 fi
