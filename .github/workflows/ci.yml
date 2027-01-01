@@ -100,11 +100,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
-      - name: Fail if the run was cancelled
-        if: cancelled()
-        run: exit 1
-      - env:
+      - if: always()
+        env:
           TEST: ${{ needs.test.result }}
           HUB: ${{ needs.hub.result }}
           WINDOWS: ${{ needs.windows.result }}
         run: '[[ "$TEST" == success && "$HUB" == success && "$WINDOWS" == success ]]'
+      - name: Fail if the run was cancelled
+        if: cancelled()
+        run: exit 1
