@@ -16,7 +16,7 @@ import {
   SILENCE,
   SILENT,
 } from "./rules.ts";
-import { SCRIPT, STYLE } from "./static.ts";
+import { LOGO_SVG, SCRIPT, STYLE } from "./static.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -98,11 +98,12 @@ ${earlier(view, words)}`;
 <meta name="robots" content="noindex">
 <noscript><meta http-equiv="refresh" content="60"></noscript>
 <title>${title(found, trouble !== undefined)}</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <style nonce="${nonce}">${new Html(STYLE)}</style>
 </head>
 <body>
 <main data-time="${words.time(now)}">
-<div class="top"><b>entrepot</b><span>At ${words.time(now)}</span></div>
+<div class="top"><div class="brand">${new Html(LOGO_SVG)}<b>entrepot</b></div><span>At ${words.time(now)}</span></div>
 ${main}
 </main>
 <script nonce="${nonce}">${new Html(SCRIPT)}</script>

@@ -1,4 +1,5 @@
 import { authentic, type Machine, Refused } from "./report.ts";
+import { FAVICON_SVG } from "./static.ts";
 
 /** What the requests need of the Durable Object. */
 export interface Receiver {
@@ -27,6 +28,10 @@ export async function handle(
     if (request.method !== "GET") return answer(405, "use GET");
     return page(hub, login);
   }
+  if (pathname === "/favicon.svg") {
+    if (request.method !== "GET") return answer(405, "use GET");
+    return forbidden(login) ?? favicon();
+  }
   // These two have to work without a login.
   if (pathname === "/health") {
     if (request.method !== "GET") return answer(405, "use GET");
@@ -49,10 +54,16 @@ export async function handle(
 }
 
 /** Cloudflare Access asks for the login. If its settings are wrong or gone, nobody
- * gets the page. */
-async function page(hub: () => Receiver, { wanted, passed }: Login): Promise<Response> {
+ * gets the page or its icon. */
+function forbidden({ wanted, passed }: Login): Response | undefined {
   if (!wanted) return answer(403, "ACCESS_AUD isn't set, so nobody can see this page");
   if (passed !== wanted) return answer(403, "this page needs a login with Cloudflare Access");
+  return undefined;
+}
+
+async function page(hub: () => Receiver, login: Login): Promise<Response> {
+  const denied = forbidden(login);
+  if (denied) return denied;
   const nonce = crypto.randomUUID();
   try {
     return new Response(await hub().page(nonce), {
@@ -63,6 +74,7 @@ async function page(hub: () => Receiver, { wanted, passed }: Login): Promise<Res
           "default-src 'none'",
           `script-src 'nonce-${nonce}'`,
           `style-src 'nonce-${nonce}'`,
+          "img-src 'self'",
           "connect-src 'self'",
           "base-uri 'none'",
           "form-action 'none'",
@@ -76,6 +88,18 @@ async function page(hub: () => Receiver, { wanted, passed }: Login): Promise<Res
     console.error("could not show the page", String(error));
     return answer(500, "The hub failed, so nothing is known about the machines");
   }
+}
+
+function favicon(): Response {
+  return new Response(FAVICON_SVG, {
+    headers: {
+      "Content-Type": "image/svg+xml; charset=utf-8",
+      "Cache-Control": "private, max-age=86400",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
 }
 
 function answer(status: number, text: string): Response {

@@ -1,5 +1,12 @@
 /** What is the same on every page. */
 
+/** Staggered 2:1 container mark on a 32×32 grid (exact integer edges at 16×16). */
+const LOGO_MARK = `<rect x="2" y="4" width="16" height="10" rx="2"/><rect class="lead" x="22" y="4" width="8" height="10" rx="2"/><rect x="2" y="18" width="8" height="10" rx="2"/><rect x="14" y="18" width="16" height="10" rx="2"/>`;
+
+export const LOGO_SVG = `<svg class="logo" viewBox="0 0 32 32" aria-hidden="true">${LOGO_MARK}</svg>`;
+
+export const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><style>rect{fill:#182026}.lead{fill:#0b57a4}@media (prefers-color-scheme:dark){rect{fill:#e4e9ec}.lead{fill:#8fc1f5}}</style>${LOGO_MARK}</svg>`;
+
 export const STYLE = `
 :root {
   color-scheme: light dark;
@@ -18,9 +25,12 @@ body { margin: 0; background: var(--page); color: var(--ink); overflow-wrap: any
 h1, h2, p, ul { margin: 0; padding: 0; }
 ul { list-style: none; }
 main { max-width: 72rem; margin: 0 auto; padding: 0 1rem 3rem; }
-.top { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding: .9rem 0; }
-.top b { font-size: 1.05rem; }
-.top span, .meta { color: var(--soft); font-size: .875rem; font-variant-numeric: tabular-nums; }
+.top { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .9rem 0; }
+.brand { display: flex; align-items: center; gap: .5rem; }
+.logo { display: block; width: 1.3rem; height: 1.3rem; flex: none; fill: var(--ink); }
+.logo .lead { fill: var(--act); }
+.top b { font-size: 1.05rem; line-height: 1; }
+.top > span, .meta { color: var(--soft); font-size: .875rem; font-variant-numeric: tabular-nums; }
 h1 { font-size: 1.6rem; line-height: 1.25; font-weight: 650; letter-spacing: -.012em; margin: .6rem 0 1.6rem; text-wrap: balance; }
 h2 { font-size: 1.1rem; font-weight: 650; padding-bottom: .5rem; border-bottom: 2px solid var(--ink); }
 section { margin-bottom: 2.25rem; }
