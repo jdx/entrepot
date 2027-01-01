@@ -1,6 +1,6 @@
 //! The checks themselves. One that can't be carried out is a warning, never fine.
 
-use crate::config::{self, Config, Disk, FailedServices, Memory, Service};
+use crate::config::{self, Config, Disk, FailedServices, Memory, Service, Worker};
 #[cfg(unix)]
 use crate::kernel::Kills;
 #[cfg(target_os = "macos")]
@@ -94,9 +94,24 @@ pub struct Figures {
     pub threads: usize,
     /// In percent, since the last look.
     pub cpu: Option<u8>,
+    /// 1-minute and 5-minute load averages, when reported by the OS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load: Option<[f64; 2]>,
     pub memory: Option<MemoryFigures>,
     /// The fullest of those that are checked.
     pub disks: Vec<DiskFigures>,
+    /// Running and queued entrepot worker jobs, when `[worker]` is configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<JobFigures>,
+}
+
+/// Active worker jobs read strictly read-only from `<worker.dir>/queue`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct JobFigures {
+    pub running: u32,
+    pub queued: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slots: Option<u32>,
 }
 
 /// In bytes.
@@ -155,11 +170,13 @@ impl Checks {
             cpu: work
                 .zip(self.work)
                 .and_then(|(now, before)| now.since(&before)),
+            load: machine::load(),
             memory: now.map(|memory| MemoryFigures {
                 available: memory.available,
                 total: memory.total,
             }),
             disks: Vec::new(),
+            jobs: self.config.worker.as_ref().and_then(worker_jobs),
         };
         self.work = work;
         if let Some(limits) = &self.config.memory {
@@ -215,6 +232,72 @@ impl Checks {
             kills.reported();
         }
     }
+}
+
+/// Count live running and waiting tickets strictly read-only. Never writes,
+/// deletes, or blocks on worker locks.
+#[cfg(unix)]
+fn worker_jobs(worker: &Worker) -> Option<JobFigures> {
+    use std::fs::{self, File, TryLockError};
+    use std::io::Read as _;
+
+    let queue = worker.dir.join("queue");
+    let entries = match fs::read_dir(&queue) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return fs::metadata(&worker.dir)
+                .ok()
+                .filter(|m| m.is_dir())
+                .map(|_| JobFigures {
+                    running: 0,
+                    queued: 0,
+                    slots: worker.max_jobs,
+                });
+        }
+        Err(_) => return None,
+    };
+    let mut running = 0u32;
+    let mut queued = 0u32;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((num, job)) = name.split_once('-') else {
+            continue;
+        };
+        if num.parse::<u64>().is_err() || job.is_empty() {
+            continue;
+        }
+        let Ok(mut file) = File::open(entry.path()) else {
+            continue;
+        };
+        // A live worker holds an exclusive flock on its ticket. If a shared
+        // lock succeeds, the ticket belonged to a process that died; ignore it.
+        if !matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)) {
+            continue;
+        }
+        let mut buf = [0u8; 32];
+        let Ok(n) = file.read(&mut buf) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&buf[..n]);
+        match text.split_whitespace().next() {
+            Some("running") => running = running.saturating_add(1),
+            Some("waiting") => queued = queued.saturating_add(1),
+            _ => {}
+        }
+    }
+    Some(JobFigures {
+        running,
+        queued,
+        slots: worker.max_jobs,
+    })
+}
+
+#[cfg(not(unix))]
+fn worker_jobs(_worker: &Worker) -> Option<JobFigures> {
+    None
 }
 
 /// How long one of the checks may take.
@@ -794,6 +877,86 @@ mod tests {
         };
         assert_eq!(text(State::Ok), "90% full");
         assert_eq!(text(State::Warn), "90% full. look there");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_jobs_counts_only_locked_tickets_without_modifying_files() {
+        use std::fs::{self, File};
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue");
+        fs::create_dir(&queue).unwrap();
+
+        let make = |name: &str, body: &str, locked: bool| -> Option<File> {
+            let path = queue.join(name);
+            fs::write(&path, body).unwrap();
+            if !locked {
+                return None;
+            }
+            let file = File::options().read(true).write(true).open(&path).unwrap();
+            file.lock().unwrap();
+            Some(file)
+        };
+        let _r1 = make(
+            "00000000000000000001-aa",
+            "running                    0",
+            true,
+        );
+        let _r2 = make(
+            "00000000000000000002-bb",
+            "running                    0",
+            true,
+        );
+        let _w1 = make(
+            "00000000000000000003-cc",
+            "waiting                    0",
+            true,
+        );
+        let _e1 = make(
+            "00000000000000000004-dd",
+            "ended                      0",
+            true,
+        );
+        let stale = queue.join("00000000000000000005-ee");
+        fs::write(&stale, "running                    0").unwrap();
+        fs::write(queue.join("not-a-ticket"), "running").unwrap();
+
+        let worker = Worker {
+            dir: dir.path().to_path_buf(),
+            max_jobs: Some(4),
+        };
+        assert_eq!(
+            worker_jobs(&worker),
+            Some(JobFigures {
+                running: 2,
+                queued: 1,
+                slots: Some(4),
+            })
+        );
+        // Strictly read-only: stale ticket was not removed.
+        assert!(stale.exists());
+
+        // Missing queue/ inside an existing worker dir counts as 0/0.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            worker_jobs(&Worker {
+                dir: empty.path().to_path_buf(),
+                max_jobs: None,
+            }),
+            Some(JobFigures {
+                running: 0,
+                queued: 0,
+                slots: None,
+            })
+        );
+        // Non-existent worker dir returns None.
+        assert_eq!(
+            worker_jobs(&Worker {
+                dir: dir.path().join("missing"),
+                max_jobs: None,
+            }),
+            None
+        );
     }
 
     #[test]

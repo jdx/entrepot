@@ -165,6 +165,10 @@ test("numbers are optional, but not broken ones", () => {
   };
   const { figures } = good;
   assert.deepEqual(of(figures), figures);
+  assert.deepEqual(
+    of({ ...figures, load: [1.5, 0.75], jobs: { running: 2, queued: 1, slots: 4 } }),
+    { ...figures, load: [1.5, 0.75], jobs: { running: 2, queued: 1, slots: 4 } },
+  );
   assert.equal(of(undefined), undefined);
   assert.deepEqual(of({ ...figures, cpu: null, memory: null }), {
     system: figures.system,
@@ -178,6 +182,11 @@ test("numbers are optional, but not broken ones", () => {
     "x",
     { ...figures, cpu: 101 },
     { ...figures, cpu: "1" },
+    { ...figures, load: [1] },
+    { ...figures, load: [-1, 0] },
+    { ...figures, load: ["1", 0] },
+    { ...figures, jobs: { running: -1, queued: 0 } },
+    { ...figures, jobs: { running: 1, queued: 0, slots: 0 } },
     { ...figures, threads: -1 },
     { ...figures, memory: { available: 1 } },
     { ...figures, disks: [null] },

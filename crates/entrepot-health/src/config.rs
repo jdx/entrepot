@@ -27,6 +27,17 @@ pub struct Config {
     #[serde(default)]
     pub service: BTreeMap<String, Service>,
     pub failed_services: Option<FailedServices>,
+    /// Optional worker cache directory to read running/queued job counts from.
+    pub worker: Option<Worker>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Worker {
+    /// Directory containing the worker's `queue/` folder (for example `~/.cache/entrepot`).
+    pub dir: PathBuf,
+    /// Optional slot limit shown beside running jobs.
+    pub max_jobs: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -117,6 +128,11 @@ impl Config {
                 "the name {name:?} is longer than {LONGEST_NAME} bytes or has control characters"
             );
         }
+        if let Some(worker) = &config.worker
+            && let Some(max_jobs) = worker.max_jobs
+        {
+            ensure!(max_jobs > 0, "`worker.max_jobs` has to be at least 1");
+        }
         Ok(config)
     }
 }
@@ -152,7 +168,10 @@ mod tests {
             [service.mine]
             unit = \"user@1000.service\"
             [failed_services]
-            ignore = [\"a.service\"]"
+            ignore = [\"a.service\"]
+            [worker]
+            dir = \"/var/cache/entrepot\"
+            max_jobs = 4"
         ))
         .unwrap();
         assert_eq!(config.memory.unwrap().warn_below, Some(Size(8 << 30)));
@@ -160,6 +179,9 @@ mod tests {
         assert_eq!((disk.warn_at, disk.fail_at), (80, 92));
         assert_eq!(config.service["mine"].unit, "user@1000.service");
         assert_eq!(config.failed_services.unwrap().ignore, ["a.service"]);
+        let worker = config.worker.unwrap();
+        assert_eq!(worker.dir, Path::new("/var/cache/entrepot"));
+        assert_eq!(worker.max_jobs, Some(4));
     }
 
     #[test]
@@ -180,5 +202,7 @@ mod tests {
         assert!(error(&long).contains("longer than 200"));
         let limits = "[disk.\"/\"]\nwarn_at = 95";
         assert!(error(&format!("{START}{limits}")).contains("wrong way round"));
+        let zero_jobs = "[memory]\n[worker]\ndir = \"/tmp\"\nmax_jobs = 0";
+        assert!(error(&format!("{START}{zero_jobs}")).contains("at least 1"));
     }
 }

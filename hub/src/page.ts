@@ -66,7 +66,7 @@ interface Need {
   /** Empty if it is about several machines. */
   machine: string;
   text: string;
-  note: string;
+  note: Html;
 }
 
 export function render(view: View): string {
@@ -121,8 +121,8 @@ ${earlier(view, words)}`;
 <style nonce="${nonce}">${new Html(STYLE)}</style>
 </head>
 <body>
-<main data-time="${words.time(now)}">
-<div class="top"><div class="brand">${new Html(LOGO_SVG)}<b>entrepot</b></div><span>At ${words.time(now)}</span><a class="refresh meta" href="/" title="Refresh now (r)">Refresh</a></div>
+<main data-time="${words.timeZone(now)}" data-now="${now}">
+<div class="top"><div class="brand">${new Html(LOGO_SVG)}<b>entrepot</b></div><span>At ${words.timeZoneEl(now)}</span><a class="refresh meta" href="/" title="Refresh now (r)">Refresh</a></div>
 ${main}
 </main>
 <p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-live></p>
@@ -138,10 +138,15 @@ function summary({ state, now }: View, names: string[], unhealthy: (name: string
   let cpuThreads = 0;
   let memUsed = 0;
   let memTotal = 0;
+  let jobsRunning = 0;
+  let jobsQueued = 0;
+  let jobsSlots = 0;
+  let hasJobs = false;
+  let allHaveSlots = true;
   for (const name of names) {
     const machine = state.machines.get(name);
     if (!machine || now - machine.seen >= MISSED || !machine.figures) continue;
-    const { cpu, threads, memory } = machine.figures;
+    const { cpu, threads, memory, jobs } = machine.figures;
     if (cpu !== undefined && threads > 0) {
       cpuWeighted += cpu * threads;
       cpuThreads += threads;
@@ -149,6 +154,13 @@ function summary({ state, now }: View, names: string[], unhealthy: (name: string
     if (memory && memory.total > 0) {
       memTotal += memory.total;
       memUsed += Math.max(0, memory.total - memory.available);
+    }
+    if (jobs) {
+      hasJobs = true;
+      jobsRunning += jobs.running;
+      jobsQueued += jobs.queued;
+      if (jobs.slots !== undefined) jobsSlots += jobs.slots;
+      else allHaveSlots = false;
     }
   }
   const parts: Html[] = [
@@ -159,6 +171,13 @@ function summary({ state, now }: View, names: string[], unhealthy: (name: string
   }
   if (memTotal > 0) {
     parts.push(html`<span><strong>${size(memUsed)}</strong> of ${size(memTotal)} RAM</span>`);
+  }
+  if (hasJobs) {
+    const count = allHaveSlots && jobsSlots > 0 ? `${jobsRunning}/${jobsSlots}` : `${jobsRunning}`;
+    const word = !allHaveSlots && jobsRunning === 1 ? "job" : "jobs";
+    const queued =
+      jobsQueued > 0 ? html` (<strong class="careful">${jobsQueued} queued</strong>)` : NOTHING;
+    parts.push(html`<span><strong>${count}</strong> ${word}${queued}</span>`);
   }
   return html`<div class="summary" aria-label="Fleet summary">${parts}</div>`;
 }
@@ -195,7 +214,7 @@ function activityPanel({ machines, state, now }: View, words: Words, metric: "cp
       ? figures?.threads ? `${figures.threads} threads` : ""
       : figures?.memory && figures.memory.total > 0 ? size(figures.memory.total) : "";
     const chart = mean === undefined ? html`<span class="meta">No samples</span>` :
-      html`<svg viewBox="0 0 384 100" preserveAspectRatio="none" role="group" tabindex="0" aria-label="${name} ${labelText} by quarter hour" data-machine="${name}">${bars.map(({ start, mean, n }, i) => {
+      html`<svg viewBox="0 0 384 100" preserveAspectRatio="none" role="group" tabindex="0" aria-label="${name} ${labelText} by quarter hour" data-machine="${name}" data-first="${first}">${bars.map(({ start, mean, n }, i) => {
         const time = words.bare(first + start * MINUTE);
         if (mean === undefined) {
           return html`<rect role="img" class="gap" x="${4 * i}" width="4" height="100"><title>${time} · No samples</title></rect>`;
@@ -236,16 +255,16 @@ function title(found: Need[], trouble: boolean): string {
 
 interface Trouble {
   title: string;
-  text: string;
+  text: Part;
 }
 
 /** Then a mail may be missing. */
 function hubTrouble({ state, unsent, now }: View, words: Words): Trouble | undefined {
   if (state.looked === undefined || now - state.looked >= NOT_LOOKING) {
-    const since = state.looked === undefined ? "yet" : `since ${words.bare(state.looked)}`;
+    const since = state.looked === undefined ? "yet" : html`since ${words.bareEl(state.looked)}`;
     return {
       title: "No mails are sent",
-      text: `The hub hasn't looked for news ${since}. What is below is still what the machines reported.`,
+      text: html`The hub hasn't looked for news ${since}. What is below is still what the machines reported.`,
     };
   }
   if (!unsent) return undefined;
@@ -277,7 +296,7 @@ function needs(view: View, words: Words): Need[] {
       title: nobody(place),
       machine: "",
       text: `${group.join(", ")}. ${together ? `They stopped together, so ${cause}.` : "They stopped at different times."}`,
-      note: `Last report ${words.when(Math.max(...seen))}`,
+      note: html`Last report ${words.whenEl(Math.max(...seen))}`,
     });
   }
 
@@ -288,7 +307,7 @@ function needs(view: View, words: Words): Need[] {
         title: `${name} has never reported`,
         machine: name,
         text: "Nothing is known about it.",
-        note: "",
+        note: NOTHING,
       });
       continue;
     }
@@ -307,7 +326,7 @@ function quiet(name: string, machine: Machine, age: number, words: Words): Need 
     title: age >= SILENT ? `${name} is silent` : `${name} is late`,
     machine: name,
     text: `Its last report is ${words.long(age)} old.${why}`,
-    note: words.mailed(mailed && mailed.ended === undefined && mailed.told ? mailed.toldAt : undefined),
+    note: words.mailedEl(mailed && mailed.ended === undefined && mailed.told ? mailed.toldAt : undefined),
   };
 }
 
@@ -325,7 +344,9 @@ function failing(name: string, machine: Machine, age: number, words: Words): Nee
       title: `${name}, ${label(check.name) || "(no name)"}: ${over ? "fine again" : level(check.state)}`,
       machine: name,
       text: over ? `Before: ${open?.text}. It is over once it stays fine for 5 minutes.` : `${check.text}.`,
-      note: `${old}${open ? `Since ${words.bare(open.since)}. ${words.mailed(open.told && open.toldAt)}` : "New, so there was no mail yet"}`,
+      note: open
+        ? html`${old}Since ${words.bareEl(open.since)}. ${words.mailedEl(open.told && open.toldAt)}`
+        : html`${old}New, so there was no mail yet`,
     });
   }
   // Can't happen, but it must not be hidden if it does.
@@ -335,7 +356,7 @@ function failing(name: string, machine: Machine, age: number, words: Words): Nee
       title: `${name}, ${label(check)}: no longer checked`,
       machine: name,
       text: `Before: ${problem.text}.`,
-      note: `Since ${words.bare(problem.since)}`,
+      note: html`Since ${words.bareEl(problem.since)}`,
     });
   }
   return found;
@@ -346,7 +367,7 @@ const level = (state: Check["state"] | Level) => (state === "fail" ? "failing" :
 const need = ({ title, machine, text, note }: Need, anchors: Map<string, string>) => {
   const id = machine ? anchors.get(machine) : undefined;
   const heading = id ? html`<a href="#${id}">${title}</a>` : title;
-  return html`<li class="need"><b>${heading}</b><p>${text}</p>${note ? html`<p class="meta">${note}</p>` : NOTHING}</li>`;
+  return html`<li class="need"><b>${heading}</b><p>${text}</p>${note.text ? html`<p class="meta">${note}</p>` : NOTHING}</li>`;
 };
 
 interface Context {
@@ -373,11 +394,17 @@ function row(name: string, place: string, id: string, machine: Machine | undefin
         ? `restarted ${words.long(now - machine.restarted)} ago`
         : `up ${words.short(machine.up * 1000)}`
       : undefined;
+  const jobs = figures?.jobs;
+  const jobsText =
+    age < SILENT && jobs
+      ? `${jobs.running}${jobs.slots ? `/${jobs.slots}` : ""} ${jobs.running === 1 && !jobs.slots ? "job" : "jobs"}${jobs.queued > 0 ? `, ${jobs.queued} queued` : ""}`
+      : undefined;
   const kind = [
     figures && (systems[figures.system] ?? figures.system),
     figures && `${figures.threads} threads`,
     place,
     uptime,
+    jobsText,
     context.versions && `entrepot ${machine.version}`,
   ];
   const head = html`<div class="name"><b>${name}</b><span class="meta">${kind.filter(Boolean).join(", ")}</span></div>`;
@@ -387,7 +414,7 @@ function row(name: string, place: string, id: string, machine: Machine | undefin
   if (age >= SILENT) {
     const then = bad.length === 0 ? "It was fine then" : `Not fine then: ${list(bad)}`;
     return html`<li id="${id}" class="machine gone bad">${head}<div class="wide"><p class="careful">Silent</p>
-<p class="meta">Last report ${words.when(machine.seen)}, ${words.long(age)} ago. ${then}.</p></div></li>`;
+<p class="meta">Last report ${words.whenEl(machine.seen)}, ${words.long(age)} ago. ${then}.</p></div></li>`;
   }
   const good = list(machine.checks.filter(({ state }) => state === "ok"));
   const reported = html`<span${age >= MISSED ? html` class="careful"` : NOTHING}>Reported ${words.short(age)} ago.</span>`;
@@ -406,8 +433,12 @@ function meters({ figures, checks, disks, seen }: Machine, now: number): Html {
   const { memory } = figures;
   const stale = figures.cpu !== undefined && now - seen >= MISSED;
   const cpu = stale ? undefined : figures.cpu;
+  const load = !stale ? figures.load : undefined;
+  const loadText = load ? ` · load ${load[0].toFixed(2)}, ${load[1].toFixed(2)}` : "";
+  const overloaded = load !== undefined && figures.threads > 0 && load[0] > figures.threads;
+  const cpuWords = stale ? "stale" : `${cpu === undefined ? "not known" : `${cpu}%`}${loadText}`;
   const used = memory && memory.total > 0 ? 100 - (memory.available / memory.total) * 100 : undefined;
-  return html`${meter("CPU", cpu, stale ? "stale" : cpu === undefined ? "not known" : `${cpu}%`, false)}
+  return html`${meter("CPU", cpu, cpuWords, overloaded)}
 ${meter("Memory", used, used === undefined ? "not known" : `${Math.round(used)}% of ${size(memory?.total ?? 0)}`, warns("memory"))}
 <div class="wide">${figures.disks.map((disk) => {
     const samples = disks?.get(disk.path) ?? [];
@@ -466,7 +497,7 @@ function earlier({ state, machines }: View, words: Words): Html {
   return html`<section><h2>Earlier</h2><ul>${newest.map(({ name, check, text, since, ended, unchecked }) => {
     const what = check === SILENCE ? `${name} was silent` : `${name}, ${label(check)}: ${text}`;
     const how = unchecked ? ", then no longer checked" : "";
-    return html`<li class="past">${what}<p class="meta">${words.bare(since)}, for ${words.long(ended - since)}${how}</p></li>`;
+    return html`<li class="past">${what}<p class="meta">${words.bareEl(since)}, for ${words.long(ended - since)}${how}</p></li>`;
   })}</ul></section>`;
 }
 
@@ -478,9 +509,16 @@ function clock({ now, timeZone }: View) {
   const day = format({ year: "numeric", month: "numeric", day: "numeric" });
   const time = format({ hour: "numeric", minute: "2-digit" });
   const date = format({ month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const zoneFmt = format({ timeZoneName: "short" });
+  const zone = (at: number) =>
+    zoneFmt.formatToParts(at).find((part) => part.type === "timeZoneName")?.value ?? timeZone;
   const today = (at: number) => day.format(at) === day.format(now);
   const bare = (at: number) => (today(at) ? time : date).format(at);
   const when = (at: number) => `${today(at) ? "at" : "on"} ${bare(at)}`;
+  const timeZoneText = (at: number) => `${time.format(at)} ${zone(at)}`;
+  const bareEl = (at: number) => html`<time data-ts="${at}" data-fmt="bare">${bare(at)}</time>`;
+  const whenEl = (at: number) => html`<time data-ts="${at}" data-fmt="when">${when(at)}</time>`;
+  const timeZoneEl = (at: number) => html`<time data-ts="${at}" data-fmt="time-zone">${timeZoneText(at)}</time>`;
   const count = (value: number, unit: string) => `${value} ${unit}${value === 1 ? "" : "s"}`;
   const long = (span: number) => {
     if (span < 2 * HOUR) return count(Math.max(Math.round(span / MINUTE), 1), "minute");
@@ -489,10 +527,15 @@ function clock({ now, timeZone }: View) {
   };
   return {
     time: (at: number) => time.format(at),
+    timeZone: timeZoneText,
+    timeZoneEl,
     when,
+    whenEl,
     bare,
+    bareEl,
     long,
     short: (span: number) => (span < MINUTE ? `${Math.max(Math.round(span / 1000), 0)} s` : long(span)),
     mailed: (at: number | undefined | "") => (at ? `Mailed ${when(at)}` : "No mail yet"),
+    mailedEl: (at: number | undefined | "") => (at ? html`Mailed ${whenEl(at)}` : html`No mail yet`),
   };
 }

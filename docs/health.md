@@ -36,7 +36,7 @@ The activity chart compares the last 24 hours of CPU or memory use across machin
 
 Each bar averages 15 minutes. Hover or tap a bar for its start time, average and sample count. The daily average gives each minute with a reading equal weight; “seen” shows how much of the day that covers and “peak” shows the highest 15-minute bar. An empty interval leaves a gap, while an idle machine leaves a thin line. The current reading becomes stale after two minutes. Expand a machine's check summary to inspect every check's full message. History starts as reports arrive after the hub upgrade.
 
-The page says that all is fine only if every machine in the settings reported within the last two minutes, nothing in those reports is wrong, and the hub's own mails go out. It gets itself again every minute. If that fails, it says from when it is.
+The page says that all is fine only if every machine in the settings reported within the last two minutes, nothing in those reports is wrong, and the hub's own mails go out. It gets itself again every minute. If that fails, it says from when it is. Times render in the hub's `TIME_ZONE` with its abbreviation, and adjust to your browser's local timezone when JavaScript runs.
 
 ## Set up a Linux machine
 
@@ -134,6 +134,13 @@ hint = "Start it with systemctl"
 
 [failed_services]
 ignore = ["flaky.service"]
+
+# Optional (Unix only): read running and queued entrepot worker tickets
+# strictly read-only. Grant the health account read+execute on `dir/queue`
+# and read on its files; missing or unreadable directories are skipped.
+[worker]
+dir = "/home/worker/.cache/entrepot"
+max_jobs = 4
 ```
 
 On a Mac:
@@ -169,7 +176,7 @@ For 5 minutes after a machine started, only silence and killed programs count. T
 
 ## What is sent
 
-The machine's name, how long it has been up, entrepot's version, and for each check its name, its state and one line of text. For the page it also sends whether it runs Linux, macOS or Windows, its number of threads, how busy they are, how much memory it has and how much is available, and the size, free space and path of each disk that it checks. The text can contain the names of services, the path where a disk is mounted, and your hints. If a check can't be carried out, it says why, in the words of `systemctl`, `launchctl` or Windows. It never contains commands, logs or environment variables.
+The machine's name, how long it has been up, entrepot's version, and for each check its name, its state and one line of text. For the page it also sends whether it runs Linux, macOS or Windows, its number of threads, how busy they are, its 1- and 5-minute load averages on Unix, how much memory it has and how much is available, the size, free space and path of each disk that it checks, and (when `[worker]` is configured on Unix) how many entrepot jobs are running and queued. The text can contain the names of services, the path where a disk is mounted, and your hints. If a check can't be carried out, it says why, in the words of `systemctl`, `launchctl` or Windows. It never contains commands, logs or environment variables.
 
 The machine only sends. It does nothing with the answer except write a refusal to its log, so the hub can't start anything on it. Each report is signed with the machine's key, which is good for nothing else.
 

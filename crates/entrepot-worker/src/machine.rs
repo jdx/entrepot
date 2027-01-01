@@ -210,6 +210,43 @@ pub fn work() -> Option<Work> {
     parse_work(&std::fs::read_to_string("/proc/stat").ok()?)
 }
 
+/// 1-minute and 5-minute load averages, rounded to two decimal places.
+#[cfg(target_os = "linux")]
+pub fn load() -> Option<[f64; 2]> {
+    parse_loadavg(&std::fs::read_to_string("/proc/loadavg").ok()?)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_loadavg(text: &str) -> Option<[f64; 2]> {
+    let mut parts = text.split_whitespace();
+    let one: f64 = parts.next()?.parse().ok()?;
+    let five: f64 = parts.next()?.parse().ok()?;
+    if !one.is_finite() || !five.is_finite() || one < 0.0 || five < 0.0 {
+        return None;
+    }
+    let round = |v: f64| (v * 100.0).round() / 100.0;
+    Some([round(one), round(five)])
+}
+
+/// 1-minute and 5-minute load averages, rounded to two decimal places.
+#[cfg(target_os = "macos")]
+pub fn load() -> Option<[f64; 2]> {
+    let mut values = [0.0f64; 2];
+    // SAFETY: `values` holds two `f64` slots for `getloadavg`.
+    let got = unsafe { libc::getloadavg(values.as_mut_ptr(), 2) };
+    if got < 2 || values.iter().any(|v| !v.is_finite() || *v < 0.0) {
+        return None;
+    }
+    let round = |v: f64| (v * 100.0).round() / 100.0;
+    Some([round(values[0]), round(values[1])])
+}
+
+/// Windows has no POSIX load average.
+#[cfg(windows)]
+pub fn load() -> Option<[f64; 2]> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 fn parse_work(stat: &str) -> Option<Work> {
     let line = stat.lines().find_map(|line| line.strip_prefix("cpu "))?;
@@ -266,6 +303,25 @@ mod tests {
         let memory = memory().unwrap();
         assert!(memory.total > 1 << 28, "{memory:?}");
         assert!(memory.available > 0 && memory.available <= memory.total);
+    }
+
+    #[test]
+    fn loadavg_parses_and_rejects_bad_values() {
+        assert_eq!(
+            parse_loadavg("1.234 0.567 0.12 1/100 999\n"),
+            Some([1.23, 0.57])
+        );
+        assert_eq!(parse_loadavg("0.00 0.00"), Some([0.0, 0.0]));
+        assert_eq!(parse_loadavg("-1.0 0.5"), None);
+        assert_eq!(parse_loadavg("NaN 0.5"), None);
+        assert_eq!(parse_loadavg("only-one"), None);
+        #[cfg(unix)]
+        {
+            let [one, five] = load().unwrap();
+            assert!(one >= 0.0 && five >= 0.0);
+        }
+        #[cfg(windows)]
+        assert!(load().is_none());
     }
 
     #[cfg(target_os = "macos")]
