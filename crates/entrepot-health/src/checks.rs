@@ -586,10 +586,10 @@ fn systemctl(args: &[&str], end: Instant) -> Result<String> {
 
 #[cfg(unix)]
 fn output(command: &mut Command, limit: Duration) -> Result<String> {
-    capture(command, limit).map(|(text, _)| text)
+    capture(command, limit, true).map(|(text, _)| text)
 }
 
-fn capture(command: &mut Command, limit: Duration) -> Result<(String, String)> {
+fn capture(command: &mut Command, limit: Duration, show_errors: bool) -> Result<(String, String)> {
     let name = command.get_program().to_string_lossy().into_owned();
     let mut child = command
         .stdin(Stdio::null())
@@ -622,6 +622,9 @@ fn capture(command: &mut Command, limit: Duration) -> Result<(String, String)> {
     };
     let join = |text: thread::JoinHandle<String>| text.join().unwrap_or_default();
     if !status.success() {
+        if !show_errors {
+            bail!("{name} failed with {status}");
+        }
         let errors = join(errors);
         let why = errors.lines().rfind(|line| !line.trim().is_empty());
         bail!("{name} failed: {}", why.unwrap_or(&status.to_string()));

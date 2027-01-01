@@ -16,7 +16,7 @@ function Wait-For([scriptblock]$what) {
 }
 function Receive($listener) {
     $next = $listener.GetContextAsync()
-    if (-not $next.Wait(30000)) { throw 'no report came' }
+    if (-not $next.Wait(45000)) { throw 'no report came' }
     $request = $next.Result.Request
     (New-Object IO.StreamReader($request.InputStream, [Text.Encoding]::UTF8)).ReadToEnd() | ConvertFrom-Json
     $next.Result.Response.StatusCode = 200
@@ -41,10 +41,13 @@ $listener = New-Object Net.HttpListener
 $listener.Prefixes.Add('http://localhost:18999/')
 $listener.Start()
 try {
+    # Let Windows Update finish starting before measuring the service's first check.
+    Start-Service wuauserv
     Start-Service $name
     $report = Receive $listener
     Check 'it reports as Windows' ($report.figures.system -eq 'windows')
     Check 'all checks are there' (($report.checks.name -join ', ') -ceq 'memory, disk C:\, service log, failed services, OS updates')
+    ($report.checks | Where-Object name -eq 'OS updates').text
     Check 'its account can check everything' (-not ($report.checks | Where-Object { $_.text -like "*can't be checked*" -or $_.text -like "*doesn't say*" }))
     $first = Get-Id
     Stop-Process -Id $first -Force

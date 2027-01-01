@@ -9,9 +9,7 @@ pub(super) struct Cache(Option<(Instant, Check)>);
 
 impl Cache {
     pub(super) fn check(&mut self, end: Instant) -> Check {
-        self.get(Instant::now(), || {
-            probe(left(end, Duration::from_secs(15))?)
-        })
+        self.get(Instant::now(), || probe(left(end, super::ALL)?))
     }
 
     fn get(&mut self, now: Instant, probe: impl FnOnce() -> Result<usize>) -> Check {
@@ -35,8 +33,7 @@ impl Cache {
 
 // Diagnostics can contain repository URLs. Keep them out of reports.
 fn list(command: &mut Command, limit: Duration) -> Result<(String, String)> {
-    let name = command.get_program().to_string_lossy().into_owned();
-    capture(command, limit).map_err(|_| jdx_err::err!("{name} failed or timed out"))
+    capture(command, limit, false)
 }
 
 #[cfg(target_os = "linux")]
@@ -99,10 +96,14 @@ fn probe(limit: Duration) -> Result<usize> {
         "-Command",
         r"
         $ErrorActionPreference = 'Stop'
-        $searcher = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
-        $searcher.Online = $false
-        $result = $searcher.Search('IsInstalled=0 and IsHidden=0 and Type=''Software''')
-        if ($result.ResultCode -ne 2) { exit 1 }
+        try {
+            $searcher = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
+            $searcher.Online = $false
+            $result = $searcher.Search('IsInstalled=0 and IsHidden=0 and Type=''Software''')
+        } catch {
+            exit $_.Exception.GetBaseException().HResult
+        }
+        if ($result.ResultCode -ne 2) { exit $result.ResultCode }
         $result.Updates.Count
     ",
     ]);
