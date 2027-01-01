@@ -53,6 +53,20 @@ fn credential(name: &str, value: &str) -> Result<ureq::http::HeaderValue> {
     Ok(header)
 }
 
+fn retry_status(code: u16) -> bool {
+    matches!(code, 408 | 429 | 500..=599)
+}
+
+// ureq 3.6 reports CONNECT statuses only in this string. Don't print proxy
+// details or keep retrying unknown errors that may require configuration.
+fn temporary_proxy(reason: &str) -> bool {
+    reason == "proxy server did not respond"
+        || reason
+            .strip_prefix("proxy server responded ")
+            .and_then(|s| s.split('/').next()?.parse::<u16>().ok())
+            .is_some_and(retry_status)
+}
+
 fn request_error(error: ureq::Error) -> jdx_err::Report {
     use ureq::Error;
     match error {
@@ -63,6 +77,12 @@ fn request_error(error: ureq::Error) -> jdx_err::Report {
         | Error::ConnectionFailed => {
             Temporary("could not complete the fleet request".into()).into()
         }
+        Error::ConnectProxyFailed(reason) if temporary_proxy(&reason) => {
+            Temporary("the fleet proxy is unavailable".into()).into()
+        }
+        Error::ConnectProxyFailed(_) | Error::InvalidProxyUrl => jdx_err::err!(
+            "could not connect through the proxy. Check proxy configuration and credentials"
+        ),
         Error::Http(_) | Error::BadUri(_) => {
             jdx_err::err!("invalid fleet request. Check the host and Access credentials")
         }
@@ -121,7 +141,7 @@ fn fetch() -> Result<Value> {
     };
     let mut reply = req.call().map_err(request_error)?;
     let status = reply.status();
-    if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+    if retry_status(status.as_u16()) {
         return Err(Temporary(format!("fleet hub returned {status}")).into());
     }
     ensure!(
@@ -377,6 +397,20 @@ mod tests {
         assert!(request_error(ureq::Error::ConnectionFailed).is::<Temporary>());
         assert!(!request_error(ureq::Error::BodyExceedsLimit(1)).is::<Temporary>());
         assert!(!request_error(ureq::Error::BadUri(String::new())).is::<Temporary>());
+    }
+    #[test]
+    fn watch_retries_proxy_outages_but_not_denials() {
+        let retry = |reason: &str| {
+            request_error(ureq::Error::ConnectProxyFailed(reason.into())).is::<Temporary>()
+        };
+        assert!(retry("proxy server did not respond"));
+        for code in [408, 429, 502, 503] {
+            assert!(retry(&format!("proxy server responded {code}/{code}")));
+        }
+        for code in [400, 403, 407] {
+            assert!(!retry(&format!("proxy server responded {code}/{code}")));
+        }
+        assert!(!retry("unknown"));
     }
     #[test]
     fn only_watch_retries_temporary_failures() {
