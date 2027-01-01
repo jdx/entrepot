@@ -12,6 +12,7 @@ use crate::scm;
 use entrepot_core::size::Size;
 use entrepot_worker::machine::{self, Work};
 use entrepot_worker::space::Space;
+#[cfg(unix)]
 use jdx_err::Context as _;
 use jdx_err::{Result, bail, ensure};
 use serde::Serialize;
@@ -20,6 +21,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -589,6 +591,7 @@ fn output(command: &mut Command, limit: Duration) -> Result<String> {
     capture(command, limit, true).map(|(text, _)| text)
 }
 
+#[cfg(unix)]
 fn capture(command: &mut Command, limit: Duration, show_errors: bool) -> Result<(String, String)> {
     let name = command.get_program().to_string_lossy().into_owned();
     let mut child = command
@@ -632,6 +635,7 @@ fn capture(command: &mut Command, limit: Duration, show_errors: bool) -> Result<
     Ok((join(text), join(errors)))
 }
 
+#[cfg(unix)]
 fn read(mut pipe: impl io::Read + Send + 'static) -> io::Result<thread::JoinHandle<String>> {
     small_thread().spawn(move || {
         let mut text = Vec::new();

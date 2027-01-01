@@ -1,6 +1,7 @@
 //! Ask what the system already knows, without refreshing its lists.
-use super::{Check, State, attempt, capture, left};
+use super::{Check, State, attempt, left};
 use jdx_err::Result;
+#[cfg(unix)]
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -32,8 +33,9 @@ impl Cache {
 }
 
 // Diagnostics can contain repository URLs. Keep them out of reports.
+#[cfg(unix)]
 fn list(command: &mut Command, limit: Duration) -> Result<(String, String)> {
-    capture(command, limit, false)
+    super::capture(command, limit, false)
 }
 
 #[cfg(target_os = "linux")]
@@ -85,34 +87,21 @@ fn mac(text: &str, errors: &str) -> Result<usize> {
 }
 
 #[cfg(windows)]
-fn probe(limit: Duration) -> Result<usize> {
-    let root = std::env::var_os("SystemRoot").ok_or_else(|| jdx_err::err!("missing SystemRoot"))?;
-    let mut command = Command::new(
-        std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-    );
-    command.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        r"
-        $ErrorActionPreference = 'Stop'
-        try {
-            $searcher = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
-            $searcher.Online = $false
-            $result = $searcher.Search('IsInstalled=0 and IsHidden=0 and Type=''Software''')
-        } catch {
-            exit $_.Exception.GetBaseException().HResult
-        }
-        if ($result.ResultCode -ne 2) { exit $result.ResultCode }
-        $result.Updates.Count
-    ",
-    ]);
-    Ok(list(&mut command, limit)?.0.trim().parse()?)
+fn probe(_: Duration) -> Result<usize> {
+    jdx_err::bail!("OS update checks aren't supported on Windows")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn unsupported_is_a_warning() {
+        let check = Cache::default().check(Instant::now() + super::super::ALL);
+        assert_eq!(check.state, State::Warn);
+        assert!(check.text.contains("Windows"));
+    }
 
     #[test]
     fn only_a_known_answer_can_clear_a_warning() {

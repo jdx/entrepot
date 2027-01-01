@@ -158,13 +158,7 @@ Add an empty `[updates]` section to `health.toml` and restart the service to get
 
 - On Linux this counts packages that APT would upgrade, including upgrades that need new dependencies. It skips packages held back. Leave this check out on systems without APT.
 - On macOS it counts macOS updates listed by `softwareupdate`.
-- On Windows it counts software updates that Windows Update lists as missing, excluding hidden updates and drivers.
-
-On Windows, before restarting the service, add its account to the local Users group in an administrator PowerShell. [Windows Update requires group membership](https://learn.microsoft.com/en-us/windows/win32/wua_sdk/secured-methods-and-properties-in-the-wua-api). This grants the service the same local access as other members of Users. Leave out `[updates]` if you don't want to grant that access.
-
-```powershell
-Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'NT SERVICE\entrepot-health'
-```
+- Leave out `[updates]` on Windows. The service can't read the Windows Update list and reports a warning if you enable it.
 
 The service reads the machine's local list once an hour. Leave automatic checks for updates on, since the list can be out of date. Entrepôt never refreshes it, installs updates or restarts the machine. If it can't read the list, it warns and tries again after five minutes.
 

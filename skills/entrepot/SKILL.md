@@ -97,6 +97,6 @@ that `hold` has. `--first` goes ahead of everyone who waits, so ask the user bef
 ## Check for OS updates
 
 On a machine with `[updates]` in its health configuration, `entrepot health check`
-reads the local update list (APT, macOS or Windows Update). The health service
+reads the local update list (APT or macOS). The health service
 checks hourly. An OS updates warning doesn't prevent runs. Check the message to
 tell pending updates from a list that couldn't be read.
