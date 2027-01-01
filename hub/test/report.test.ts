@@ -95,11 +95,50 @@ test("only somebody who signed in gets the page", async () => {
   assert.equal(answer.status, 200);
   assert.equal(answer.headers.get("Cache-Control"), "no-store");
   const nonce = (await answer.text()).replace("the page ", "");
-  assert.ok(answer.headers.get("Content-Security-Policy")?.includes(`script-src 'nonce-${nonce}'`));
+  const csp = answer.headers.get("Content-Security-Policy") ?? "";
+  assert.ok(csp.includes(`script-src 'nonce-${nonce}'`));
+  assert.ok(csp.includes("img-src 'self'"));
   receiver.page = async () => {
     throw new Error("no");
   };
   assert.equal((await ask("tag", "tag")).status, 500);
+});
+
+test("the favicon requires Access login and serves an adaptive SVG safely", async () => {
+  const receiver: Receiver = {
+    report: async () => undefined,
+    works: async () => true,
+    page: async () => "the page",
+  };
+  const ask = (wanted?: string, passed?: string, method = "GET") =>
+    handle(new Request("https://report.example.com/favicon.svg", { method }), machines, () => receiver, {
+      wanted,
+      passed,
+    });
+  for (const [wanted, passed] of [
+    [undefined, undefined],
+    ["", ""],
+    [undefined, "tag"],
+    ["tag", undefined],
+    ["tag", "other"],
+  ]) {
+    assert.equal((await ask(wanted, passed)).status, 403);
+  }
+  assert.equal((await ask("tag", "tag", "POST")).status, 405);
+  const answer = await ask("tag", "tag");
+  assert.equal(answer.status, 200);
+  assert.equal(answer.headers.get("Content-Type"), "image/svg+xml; charset=utf-8");
+  assert.equal(answer.headers.get("Cache-Control"), "private, max-age=86400");
+  assert.equal(answer.headers.get("Referrer-Policy"), "no-referrer");
+  assert.equal(answer.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.equal(
+    answer.headers.get("Content-Security-Policy"),
+    "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+  );
+  const body = await answer.text();
+  assert.match(body, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 32 32">/);
+  assert.match(body, /prefers-color-scheme:dark/);
+  assert.doesNotMatch(body, /<script/i);
 });
 
 test("numbers are optional, but not broken ones", () => {

@@ -211,6 +211,14 @@ test("CPU history keeps idle minutes and skips missing ones, even after silence"
   assert.equal(world.page.match(/% CPU ·/g)?.length, 1);
 });
 
+test("the page includes the logo and favicon without breaking the timestamp hook", () => {
+  const html = good().page;
+  assert.match(html, /<link rel="icon" href="\/favicon\.svg" type="image\/svg\+xml">/);
+  assert.match(html, /<div class="top"><div class="brand"><svg class="logo" viewBox="0 0 32 32" aria-hidden="true">.*<\/svg><b>entrepot<\/b><\/div><span>At /);
+  const brand = /<div class="brand">(.*?)<\/div>/s.exec(html)?.[1] ?? "";
+  assert.doesNotMatch(brand, /<span/);
+});
+
 test("CPU history stays bounded and drops the oldest minute", () => {
   const world = new World().minutes(1441, { oak: [fine] });
   const history = world.hub.machines.get("oak")?.cpuHistory;
