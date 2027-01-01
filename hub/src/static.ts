@@ -1,11 +1,26 @@
 /** What is the same on every page. */
 
-/** Staggered 2:1 container mark on a 32×32 grid (exact integer edges at 16×16). */
-const LOGO_MARK = `<rect x="2" y="4" width="16" height="10" rx="2"/><rect class="lead" x="22" y="4" width="8" height="10" rx="2"/><rect x="2" y="18" width="8" height="10" rx="2"/><rect x="14" y="18" width="16" height="10" rx="2"/>`;
+/** Wing, sides and lid of the parcel. */
+const LOGO_MARK =
+  '<path d="M0 8h10a4 4 0 0 1 4 4v10H9a4 4 0 0 1-4-4h6a2 2 0 0 0-2-2H6a3 3 0 0 1-3-3h7a2 2 0 0 0-2-2H3a3 3 0 0 1-3-3Z"/>' +
+  '<path d="M16 12l7 3.5V25l-7-3.5ZM32 12l-7 3.5V25l7-3.5Z"/>' +
+  '<path class="lid" d="M24 6 32 10 24 14 16 10Z"/>';
 
 export const LOGO_SVG = `<svg class="logo" viewBox="0 0 32 32" aria-hidden="true">${LOGO_MARK}</svg>`;
 
-export const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><style>rect{fill:#182026}.lead{fill:#0b57a4}@media (prefers-color-scheme:dark){rect{fill:#e4e9ec}.lead{fill:#8fc1f5}}</style>${LOGO_MARK}</svg>`;
+/** Also used in the README as docs/logo.svg. */
+export const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <style>
+    path { fill: #1b1158; }
+    .lid { fill: #ff4c0a; }
+    @media (prefers-color-scheme:dark) {
+      path { fill: #c3c0ff; }
+      .lid { fill: #ff7842; }
+    }
+  </style>
+  ${LOGO_MARK}
+</svg>
+`;
 
 export const STYLE = `
 :root {
@@ -27,8 +42,8 @@ ul { list-style: none; }
 main { max-width: 72rem; margin: 0 auto; padding: 0 1rem 3rem; }
 .top { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .9rem 0; }
 .brand { display: flex; align-items: center; gap: .5rem; }
-.logo { display: block; width: 1.3rem; height: 1.3rem; flex: none; fill: var(--ink); }
-.logo .lead { fill: var(--act); }
+.logo { display: block; width: 1.75rem; height: 1.75rem; flex: none; fill: light-dark(#1b1158, #c3c0ff); }
+.logo .lid { fill: light-dark(#ff4c0a, #ff7842); }
 .top b { font-size: 1.05rem; line-height: 1; }
 .top > span, .meta { color: var(--soft); font-size: .875rem; font-variant-numeric: tabular-nums; }
 h1 { font-size: 1.6rem; line-height: 1.25; font-weight: 650; letter-spacing: -.012em; margin: .6rem 0 1.6rem; text-wrap: balance; }

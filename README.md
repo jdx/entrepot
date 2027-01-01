@@ -1,4 +1,4 @@
-# entrepot
+# <img src="docs/logo.svg" width="56" align="absmiddle" alt=""> entrepot
 
 > [!CAUTION]
 > ## This is a personal project. It isn't meant for others to use yet.
