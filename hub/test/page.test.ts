@@ -187,9 +187,9 @@ test("CPU history keeps idle minutes and skips missing ones, even after silence"
   report(20);
   world.now += 30 * MINUTE;
   report(100);
-  const cpuOf = () => /<div data-panel="cpu">.*?<\/div>\n<div data-panel="memory"/s.exec(world.page)?.[0] ?? "";
+  const cpuOf = () => /<div id="panel-cpu"[^>]*>.*?<\/div>\n<div id="panel-memory"/s.exec(world.page)?.[0] ?? "";
   const cpuPanel = cpuOf();
-  assert.match(cpuPanel, /role="group" aria-label="oak CPU by quarter hour"/);
+  assert.match(cpuPanel, /role="group" tabindex="0" aria-label="oak CPU by quarter hour"/);
   assert.equal(cpuPanel.match(/role="img"/g)?.length, 96);
   assert.equal(cpuPanel.match(/· No samples/g)?.length, 94);
   assert.match(cpuPanel, /10% CPU · 2\/15 min/);
@@ -222,7 +222,9 @@ test("the page shows fleet summary, memory history, uptime, reboots, disk delta,
   assert.match(healthy, /<strong>12%<\/strong> CPU across 48 threads/);
   assert.match(healthy, /<strong>72 GiB<\/strong> of 96 GiB RAM/);
   assert.match(healthy, /up 12 days/);
-  assert.match(healthy, /role="group" aria-label="oak Memory by quarter hour"/);
+  assert.match(healthy, /id="tab-cpu" role="tab" aria-selected="true" aria-controls="panel-cpu"/);
+  assert.match(healthy, /id="panel-memory" role="tabpanel" aria-labelledby="tab-memory"/);
+  assert.match(healthy, /role="group" tabindex="0" aria-label="oak Memory by quarter hour"/);
   assert.match(healthy, /75% Memory ·/);
   assert.match(healthy, /<details class="checks" data-machine="oak">/);
   assert.match(healthy, /<ul class="check-list"><li><b>disk \/<\/b><span class="meta">ok<\/span><span class="meta">text<\/span><\/li><\/ul>/);
@@ -246,6 +248,22 @@ test("the page shows fleet summary, memory history, uptime, reboots, disk delta,
   assert.ok(machinesSection.indexOf('id="m-0"') >= 0);
   assert.ok(machinesSection.indexOf('id="m-2"') < machinesSection.indexOf('id="m-0"'));
   assert.match(machinesSection, /<li id="m-2" class="machine bad">/);
+
+  // Check recovery keeps warning accent and summary count aligned until the 5m recovery clears.
+  world.minutes(1, { ...all, ash: [fail] });
+  world.minutes(1, all);
+  const recovering = world.page;
+  assert.equal(world.headline, "ash, disk /: fine again");
+  assert.match(recovering, /<strong class="careful">2 of 3<\/strong> fine/);
+  assert.match(recovering, /<li id="m-2" class="machine bad">/);
+
+  // Silence recovery does not disagree with the "Everything is fine" headline.
+  const silent = good().minutes(6, { oak: [fine], elm: [fine] });
+  assert.equal(silent.headline, "ash is silent");
+  silent.minutes(1, all);
+  assert.equal(silent.headline, "Everything is fine");
+  assert.match(silent.page, /<strong>3 of 3<\/strong> fine/);
+  assert.doesNotMatch(silent.page, /class="machine bad"/);
 });
 
 test("disk delta surfaces slow growth over days", () => {

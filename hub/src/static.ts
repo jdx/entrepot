@@ -125,6 +125,7 @@ details.checks[open] > summary::after { content: " ▾"; }
     light-dark(#eaf0f5, #1c242c);
 }
 .plot svg, .plot span { display: block; width: 100%; height: 2.75rem; fill: var(--act); }
+.plot svg:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; border-radius: 2px; }
 .plot span { text-align: center; line-height: 2.75rem; background: var(--page); }
 .plot rect:hover, .plot rect.active { fill: var(--ink); }
 .plot rect.gap { fill: transparent; }
@@ -137,7 +138,7 @@ details.checks[open] > summary::after { content: " ▾"; }
   .check-list li { grid-template-columns: 1fr auto; }
   .check-list li > span:last-child { grid-column: 1 / -1; }
 }
-.old section { opacity: .55; }
+.old section, .old .summary { opacity: .55; }
 @media (min-width: 60rem) {
   .machine { grid-template-columns: 13rem 1fr 1fr 1.5fr; gap: .35rem 2.5rem; align-items: start; }
   .name { grid-column: auto; display: block; }
@@ -279,9 +280,40 @@ document.addEventListener("pointerout", (event) => {
   if (plot && !plot.contains(event.relatedTarget)) resetReadout(plot.closest("[data-panel]"));
 });
 
+document.addEventListener("focusin", (event) => {
+  const svg = element(event.target)?.closest(".plot svg");
+  if (!svg) return;
+  const rects = [...svg.querySelectorAll("rect")];
+  const initial = svg.querySelector("rect.active") ?? rects.findLast((r) => !r.classList.contains("gap")) ?? rects.at(-1);
+  if (initial) showBar(initial);
+});
+
+document.addEventListener("focusout", (event) => {
+  const svg = element(event.target)?.closest(".plot svg");
+  if (svg && !svg.contains(event.relatedTarget)) resetReadout(svg.closest("[data-panel]"));
+});
+
 document.addEventListener("keydown", (event) => {
+  const target = element(event.target);
+  const svg = target?.closest(".plot svg");
+  if (svg && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+    const rects = [...svg.querySelectorAll("rect")];
+    if (rects.length === 0) return;
+    event.preventDefault();
+    const current = rects.findIndex((r) => r.classList.contains("active"));
+    const index =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? rects.length - 1
+          : event.key === "ArrowLeft"
+            ? Math.max(0, (current < 0 ? rects.length - 1 : current) - 1)
+            : Math.min(rects.length - 1, (current < 0 ? 0 : current) + 1);
+    showBar(rects[index]);
+    return;
+  }
   if (event.repeat || event.key !== "r" || event.metaKey || event.ctrlKey || event.altKey) return;
-  if (element(event.target)?.closest("input, textarea, select, [contenteditable]")) return;
+  if (target?.closest("input, textarea, select, [contenteditable]")) return;
   load();
 });
 

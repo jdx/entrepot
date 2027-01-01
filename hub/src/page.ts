@@ -84,7 +84,10 @@ export function render(view: View): string {
     const machine = state.machines.get(name);
     if (!machine || now - machine.seen >= MISSED) return true;
     if (machine.checks.some(({ state }) => state !== "ok")) return true;
-    return [...machine.problems.values()].some(({ ended }) => ended === undefined);
+    for (const [check, problem] of machine.problems) {
+      if (check !== SILENCE && problem.ended === undefined) return true;
+    }
+    return false;
   };
   const ordered = [
     ...names.filter(unhealthy),
@@ -94,7 +97,7 @@ export function render(view: View): string {
     const machine = state.machines.get(name);
     const place = machines.get(name) ?? "";
     const id = anchors.get(name) ?? "";
-    return row(name, place, id, machine, { now, words, versions: versions.size > 1 });
+    return row(name, place, id, machine, { now, words, versions: versions.size > 1, isBad: unhealthy(name) });
   });
   const main =
     names.length === 0
@@ -163,8 +166,8 @@ function activity(view: View, words: Words): Html {
   return html`<section>
 <div class="section-head"><h2>Activity · last 24 hours</h2>
 <div class="tabs" role="tablist" aria-label="Activity metric">
-<button type="button" role="tab" aria-selected="true" data-metric="cpu">CPU</button>
-<button type="button" role="tab" aria-selected="false" data-metric="memory">Memory</button>
+<button type="button" id="tab-cpu" role="tab" aria-selected="true" aria-controls="panel-cpu" data-metric="cpu">CPU</button>
+<button type="button" id="tab-memory" role="tab" aria-selected="false" aria-controls="panel-memory" data-metric="memory">Memory</button>
 </div></div>
 ${activityPanel(view, words, "cpu", false)}
 ${activityPanel(view, words, "memory", true)}
@@ -191,7 +194,7 @@ function activityPanel({ machines, state, now }: View, words: Words, metric: "cp
       ? figures?.threads ? `${figures.threads} threads` : ""
       : figures?.memory && figures.memory.total > 0 ? size(figures.memory.total) : "";
     const chart = mean === undefined ? html`<span class="meta">No samples</span>` :
-      html`<svg viewBox="0 0 384 100" preserveAspectRatio="none" role="group" aria-label="${name} ${labelText} by quarter hour" data-machine="${name}">${bars.map(({ start, mean, n }, i) => {
+      html`<svg viewBox="0 0 384 100" preserveAspectRatio="none" role="group" tabindex="0" aria-label="${name} ${labelText} by quarter hour" data-machine="${name}">${bars.map(({ start, mean, n }, i) => {
         const time = words.bare(first + start * MINUTE);
         if (mean === undefined) {
           return html`<rect role="img" class="gap" x="${4 * i}" width="4" height="100"><title>${time} · No samples</title></rect>`;
@@ -208,7 +211,7 @@ function activityPanel({ machines, state, now }: View, words: Words, metric: "cp
 <div class="plot">${chart}</div></li>`;
   });
   const key = `Each bar shows 15 minutes of ${labelText} use (0–100%), newest on the right. Averages skip missing minutes. Gaps mean no data.`;
-  return html`<div data-panel="${metric}"${hidden ? html` hidden` : NOTHING}>
+  return html`<div id="panel-${metric}" role="tabpanel" aria-labelledby="tab-${metric}" data-panel="${metric}"${hidden ? html` hidden` : NOTHING}>
 <div class="activity meta"><span>Machine</span><span>Now</span><span>24h avg</span>
 <div class="axis"><span>24h ago</span><span>18h</span><span>12h</span><span>6h</span><span>Now</span></div></div>
 <ul>${rows}</ul>
@@ -350,6 +353,8 @@ interface Context {
   words: Words;
   /** Whether the machines have different ones. */
   versions: boolean;
+  /** Shared health verdict from `unhealthy()`. */
+  isBad: boolean;
 }
 
 function row(name: string, place: string, id: string, machine: Machine | undefined, context: Context): Html {
@@ -391,8 +396,7 @@ function row(name: string, place: string, id: string, machine: Machine | undefin
       ? html`<details class="checks" data-machine="${name}"><summary class="meta">${summaryLine}</summary>
 <ul class="check-list">${machine.checks.map((check) => html`<li><b>${label(check.name) || "(no name)"}</b><span class="${check.state === "ok" ? "meta" : "careful"}">${check.state}</span><span class="meta">${check.text}</span></li>`)}</ul></details>`
       : html`<p class="meta checks">${summaryLine}</p>`;
-  const isBad = bad.length > 0 || age >= MISSED;
-  return html`<li id="${id}" class="machine${isBad ? " bad" : ""}">${head}${figures ? meters(machine, now) : html`<p class="meta wide">This version of entrepot sends no numbers.</p>`}${checks}</li>`;
+  return html`<li id="${id}" class="machine${context.isBad ? " bad" : ""}">${head}${figures ? meters(machine, now) : html`<p class="meta wide">This version of entrepot sends no numbers.</p>`}${checks}</li>`;
 }
 
 function meters({ figures, checks, disks, seen }: Machine, now: number): Html {
