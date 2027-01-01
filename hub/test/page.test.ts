@@ -171,3 +171,52 @@ test("how long until a disk is full", () => {
   assert.equal(growth(disk(20), [{ at: NOON - DAY / 2, used: 60 }], NOON), "");
   assert.equal(growth(disk(20), [], NOON), "");
 });
+
+test("CPU history keeps idle minutes and skips missing ones, even after silence", () => {
+  const world = new World();
+  world.machines = new Map([["oak", ""]]);
+  function report(cpu?: number) {
+    const at = world.now;
+    return receive(world.hub, "oak", {
+      at, up: 1e6, version: "1", checks: [fine], figures: { ...figures, cpu },
+    }, at);
+  }
+  assert.equal(report(0), undefined);
+  assert.ok(report(99));
+  world.now += MINUTE;
+  report(20);
+  world.now += 30 * MINUTE;
+  report(100);
+  assert.match(world.page, /role="group" aria-label="oak CPU by quarter hour"/);
+  assert.equal(world.page.match(/role="img"/g)?.length, 96);
+  assert.equal(world.page.match(/· No samples/g)?.length, 94);
+  assert.match(world.page, /10% CPU · 2\/15 min/);
+  assert.match(world.page, /100% CPU · 1\/15 min/);
+  assert.match(world.page, /40%<span class="meta">&#60;1% seen/);
+  assert.equal(world.page.match(/% CPU ·/g)?.length, 2);
+  world.now += 2 * MINUTE;
+  assert.match(world.page, />Stale</);
+  assert.doesNotMatch(world.page, />100%</);
+  world.now += 3 * MINUTE;
+  assert.match(world.page, /100% CPU ·/);
+  report();
+  world.now += 2 * MINUTE;
+  assert.match(world.page, /<span>CPU<\/span><span>not known<\/span>/);
+  assert.doesNotMatch(world.page, />Stale</);
+  assert.match(world.page, /100% CPU ·/);
+  world.now += DAY;
+  assert.match(world.page, /No samples/);
+  report(0);
+  assert.match(world.page, /0% CPU · 1\/15 min/);
+  assert.equal(world.page.match(/% CPU ·/g)?.length, 1);
+});
+
+test("CPU history stays bounded and drops the oldest minute", () => {
+  const world = new World().minutes(1441, { oak: [fine] });
+  const history = world.hub.machines.get("oak")?.cpuHistory;
+  assert.equal(history?.samples.byteLength, 1440);
+  assert.equal(world.page.match(/12% CPU · 15\/15 min/g)?.length, 96);
+  assert.match(world.page, /100% seen/);
+  world.now += MINUTE;
+  assert.match(world.page, /99% seen/);
+});

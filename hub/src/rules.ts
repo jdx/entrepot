@@ -4,6 +4,7 @@
  * that couldn't be sent is tried again a minute later, with the state by then.
  */
 
+import { type History, record } from "./cpu.ts";
 import { type Check, type Figures, MOST_DISKS, type Report } from "./report.ts";
 
 const SECOND = 1000;
@@ -83,6 +84,7 @@ export interface Machine {
   greeted?: boolean;
   mails?: { day: string; count: number };
   figures?: Figures;
+  cpuHistory?: History;
   /** How much of each disk was used, by its path. */
   disks?: Map<string, { at: number; used: number }[]>;
   /** What is over and can't come back any more. The newest is the last. */
@@ -136,6 +138,9 @@ export function receive(hub: Hub, name: string, report: Report, now: number): st
   delete machine.unusable;
   if (report.figures) machine.figures = report.figures;
   else delete machine.figures;
+  if (report.figures?.cpu !== undefined) {
+    machine.cpuHistory = record(machine.cpuHistory, report.figures.cpu, now);
+  }
   const disks: NonNullable<Machine["disks"]> = new Map();
   for (const { path, free, total } of report.figures?.disks ?? []) {
     const samples = machine.disks?.get(path) ?? [];
