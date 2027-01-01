@@ -143,6 +143,17 @@ test("the favicon requires Access login and serves an adaptive SVG safely", asyn
   assert.match(body, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 32 32">/);
   assert.match(body, /prefers-color-scheme:dark/);
   assert.doesNotMatch(body, /<script/i);
+  assert.doesNotMatch(body, /<circle/);
+
+  const warn = await handle(
+    new Request("https://report.example.com/favicon.svg?state=warn"),
+    machines,
+    () => receiver,
+    { wanted: "tag", passed: "tag" },
+  );
+  assert.equal(warn.status, 200);
+  assert.equal(warn.headers.get("Content-Type"), "image/svg+xml; charset=utf-8");
+  assert.match(await warn.text(), /<circle class="badge"/);
 });
 
 test("numbers are optional, but not broken ones", () => {
@@ -154,6 +165,12 @@ test("numbers are optional, but not broken ones", () => {
   };
   const { figures } = good;
   assert.deepEqual(of(figures), figures);
+  assert.deepEqual(
+    of({ ...figures, load: [1.5, 0.75], jobs: { running: 2, queued: 1, slots: 4 } }),
+    { ...figures, load: [1.5, 0.75], jobs: { running: 2, queued: 1, slots: 4 } },
+  );
+  const largeDisk = { ...figures.disks[0], free: 2 ** 53, total: 2 ** 54 };
+  assert.deepEqual(of({ ...figures, disks: [largeDisk] }), { ...figures, disks: [largeDisk] });
   assert.equal(of(undefined), undefined);
   assert.deepEqual(of({ ...figures, cpu: null, memory: null }), {
     system: figures.system,
@@ -167,6 +184,12 @@ test("numbers are optional, but not broken ones", () => {
     "x",
     { ...figures, cpu: 101 },
     { ...figures, cpu: "1" },
+    { ...figures, load: [1] },
+    { ...figures, load: [-1, 0] },
+    { ...figures, load: ["1", 0] },
+    { ...figures, jobs: { running: -1, queued: 0 } },
+    { ...figures, jobs: { running: 1.5, queued: 0 } },
+    { ...figures, jobs: { running: 1, queued: 0, slots: 0 } },
     { ...figures, threads: -1 },
     { ...figures, memory: { available: 1 } },
     { ...figures, disks: [null] },

@@ -93,14 +93,19 @@ jobs:
 
   # One name for branch protection to require.
   final:
-    if: ${{ always() && !cancelled() }}
+    # GitHub accepts a skipped required check. Evaluate the results even on cancellation.
+    if: ${{ always() }}
     permissions: {}
     needs: [test, hub, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
-      - env:
+      - if: always()
+        env:
           TEST: ${{ needs.test.result }}
           HUB: ${{ needs.hub.result }}
           WINDOWS: ${{ needs.windows.result }}
         run: '[[ "$TEST" == success && "$HUB" == success && "$WINDOWS" == success ]]'
+      - name: Fail if the run was cancelled
+        if: cancelled()
+        run: exit 1

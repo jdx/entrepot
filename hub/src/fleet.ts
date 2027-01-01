@@ -22,7 +22,8 @@ export function fleet(state: Hub, names: Map<string, string>, now: number, unsen
       rejected ? "unusable" :
       checks.some(c => c.state === "fail") ? "fail" : checks.length ? "warn" : "ok";
     return {
-      name, place, state: status, seen: m.seen, version: m.version, checks, rejected,
+      name, place, state: status, seen: m.seen, up: m.up, restarted: m.restarted,
+      version: m.version, checks, rejected,
       figures: m.figures,
       cpu: hours(m.cpuHistory, now),
       memory: hours(m.memoryHistory, now),
