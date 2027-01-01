@@ -113,6 +113,17 @@ take too much space, so this is rarely needed.
     }
     flag "-h --help" help="Print help" action=help builtin=#true
 }
+cmd fleet help="Show machine health, CPU, memory and disk history from the fleet hub" {
+    flag --file help="Display a saved JSON report without connecting to the hub" conflicts=--watch {
+        arg <FILE>
+    }
+    flag --machine help="Show only this machine" {
+        arg <MACHINE>
+    }
+    flag --json help="Print the versioned JSON response, one line per refresh"
+    flag --watch help="Refresh every minute"
+    flag "-h --help" help="Print help" action=help builtin=#true
+}
 cmd health help="Check this machine and report when something is wrong" subcommand_required=#true {
     long_help #"""
 Check this machine and report when something is wrong

@@ -20,15 +20,15 @@ export function record(history: History | undefined, cpu: number, now: number): 
 }
 
 /** Align every machine to the same window, even when it stopped reporting. */
-export function usage(history: History | undefined, now: number) {
+export function usage(history: History | undefined, now: number, minutes: 15 | 60 = 15) {
   const offset = history ? minute(now) - history.last : DAY;
   let sum = 0;
   let count = 0;
   const bars = [];
-  for (let start = 0; start < DAY; start += 15) {
+  for (let start = 0; start < DAY; start += minutes) {
     let total = 0;
     let n = 0;
-    for (let i = start; i < start + 15; i++) {
+    for (let i = start; i < start + minutes; i++) {
       const sample = history?.samples[i + offset];
       if (!sample) continue;
       total += sample - 1;

@@ -58,6 +58,10 @@ export class HubObject extends DurableObject<Env> {
     return this.#hub.works(Date.now());
   }
 
+  fleet() {
+    return this.#hub.fleet(Date.now());
+  }
+
   page(nonce: string) {
     return this.#hub.page(Date.now(), nonce);
   }

@@ -65,10 +65,19 @@ run = [
 ]
 
 [tasks."hub:deploy"]
-description = "Deploy the hub with your own hub/wrangler.jsonc"
+description = "Fast-forward the checkout, test the updated hub and deploy it"
+# Reload the tasks and tool versions after pulling, before running hub:test.
+run = [
+  "git pull --ff-only",
+  "mise run hub:publish",
+]
+
+[tasks."hub:publish"]
+hide = true
+description = "Deploy the tested hub with your own hub/wrangler.jsonc"
 depends = ["hub:test"]
 dir = "hub"
-run = "aube exec wrangler deploy"
+run = "aube exec wrangler deploy --config wrangler.jsonc"
 
 [tasks.lint]
 description = "Check formatting, clippy, scripts and workflows"

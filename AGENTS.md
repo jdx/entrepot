@@ -21,7 +21,7 @@ entrepot runs commands on another machine against an exact snapshot of a worktre
 | `entrepot-snapshot` | Taking a snapshot, and turning a copy into it |
 | `entrepot-core` | The protocol and types that the others share |
 
-On Windows only `entrepot health` works. `entrepot-client` and `entrepot-snapshot` are empty there, and `entrepot-worker` has only what the checks need. CI runs clippy and the tests on Windows, because nothing else compiles that code.
+On Windows only `entrepot health` and `entrepot fleet` work. `entrepot-client` and `entrepot-snapshot` are empty there, and `entrepot-worker` has only what the checks need. CI runs clippy and the tests on Windows, because nothing else compiles that code.
 
 Both ends are always the same build, because the client copies itself to the worker. So the protocol can change freely. Health reports are the exception: change `FORMAT` in `report.rs` when the hub couldn't read them any more, and keep the hub able to read the one before. Files that stay on the worker between versions can't: change `STATE_VERSION` when the recorded state changes.
 

@@ -108,6 +108,19 @@ take too much space, so this is rarely needed.
   **Environment Variable:** `ENTREPOT_WORKER`
 - **`-h --help`** — Print help
 
+## `entrepot fleet`
+
+- **Usage:** `entrepot fleet [FLAGS]`
+
+Show machine health, CPU, memory and disk history from the fleet hub
+
+### Flags
+- **`--file <FILE>`** — Display a saved JSON report without connecting to the hub
+- **`--machine <MACHINE>`** — Show only this machine
+- **`--json`** — Print the versioned JSON response, one line per refresh
+- **`--watch`** — Refresh every minute
+- **`-h --help`** — Print help
+
 ## `entrepot health`
 
 - **Usage:** `entrepot health <SUBCOMMAND>`

@@ -1,0 +1,34 @@
+import { usage, type History } from "./cpu.ts";
+import { MISSED, SILENT, type Hub } from "./rules.ts";
+
+// Hourly means, oldest first. A null is a gap, never an idle hour.
+function hours(history: History | undefined, now: number) {
+  const { first, bars } = usage(history, now, 60);
+  return {
+    first,
+    values: bars.map(bar => bar.mean ?? null),
+    counts: bars.map(bar => bar.n),
+  };
+}
+
+export function fleet(state: Hub, names: Map<string, string>, now: number, unsent: boolean) {
+  const machines = Array.from(names, ([name, place]) => {
+    const m = state.machines.get(name);
+    if (!m) return { name, place, state: "never" };
+    const age = now - m.seen;
+    const checks = m.checks.filter(c => c.state !== "ok");
+    const status = age >= SILENT ? "silent" : age >= MISSED ? "late" :
+      m.unusable && m.unusable.at > m.seen ? "unusable" :
+      checks.some(c => c.state === "fail") ? "fail" : checks.length ? "warn" : "ok";
+    return {
+      name, place, state: status, seen: m.seen, version: m.version, checks,
+      figures: m.figures,
+      cpu: hours(m.cpuHistory, now),
+      memory: hours(m.memoryHistory, now),
+      disks: Array.from(m.disks ?? [], ([path, samples]) => ({
+        path, samples: samples.filter(sample => sample.at >= now - 7 * 86400000),
+      })),
+    };
+  });
+  return { format: 1, now, looked: state.looked, unsent, machines };
+}
