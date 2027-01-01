@@ -136,15 +136,17 @@ hint = "Start it with systemctl"
 ignore = ["flaky.service"]
 
 # Optional (Unix only): read running and queued entrepot worker tickets
-# strictly read-only. `dir` is created mode 0700 and tickets under umask 077,
-# so grant the health account traverse (`x`) on ancestor directories including
-# `dir`, read+execute (`rX`) on `dir/queue`, and a default ACL so new tickets
-# stay readable (for example `setfacl -d -m u:entrepot-health:rX <dir>/queue`).
-# An existing `dir` without `queue/` reports zero jobs; a missing `dir` or
-# unreadable ticket omits the job count instead of reporting zero.
+# strictly read-only. `dir` and `dir/queue` are created mode 0700 and tickets
+# under umask 077. Run the worker once (or `mkdir -p -m 700 <dir>/queue` as
+# the worker account), grant the health account traverse (`x`) on ancestor
+# directories including `dir`, and grant read+execute on `dir/queue` plus both
+# existing and future tickets (for example `setfacl -R -m u:entrepot-health:rX`
+# and `setfacl -d -m u:entrepot-health:rX` on `<dir>/queue`). An existing `dir`
+# without `queue/` reports zero jobs; a missing `dir` or unreadable ticket
+# omits the job count instead of reporting zero.
 [worker]
 dir = "/home/worker/.cache/entrepot"
-max_jobs = 4
+max_jobs = 4 # optional; set to match the worker's configured limit, or omit
 ```
 
 On a Mac:
