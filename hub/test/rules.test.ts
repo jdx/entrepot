@@ -189,7 +189,20 @@ test("a failure waits also while a warning is open that it couldn't be checked",
   const unknown = check("failed services", "warn", "this can't be checked");
   assert.deepEqual(world.minutes(2, unknown), ["oak: failed services needs a look"]);
   assert.deepEqual(world.minutes(45, job("fail")), []);
+  const problem = world.hub.machines.get("oak")?.problems.get("failed services");
+  assert.deepEqual([problem?.level, problem?.text], ["warn", "this can't be checked"]);
   assert.deepEqual(world.minutes(1, job("fail")), ["oak: failed services is failing"]);
+});
+
+test("a failure that is only a warning now says so at once", () => {
+  const ok = check("memory", "ok");
+  const world = running(ok);
+  const killed = check("memory", "fail", "no memory was left", true);
+  const low = { ...check("memory", "warn", "only 1.0 GiB"), wait: 5 };
+  assert.deepEqual(world.minutes(1, killed), ["oak: memory is failing"]);
+  assert.deepEqual(world.minutes(1, low), []);
+  const problem = world.hub.machines.get("oak")?.problems.get("memory");
+  assert.deepEqual([problem?.level, problem?.text], ["warn", "only 1.0 GiB"]);
 });
 
 test("what is certain doesn't wait", () => {

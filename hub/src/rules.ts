@@ -227,8 +227,10 @@ export function receive(hub: Hub, name: string, report: Report, now: number): st
     if (wrong) {
       const failing = waits ? check.state === "fail" : streak.failing >= REPORTS;
       // What is open for another reason doesn't get worse before the wait is over.
-      const level = waits && !waited && problem ? problem.level : failing ? "fail" : "warn";
-      problems.set(check.name, isWrong(problem, level, check.text, now, since));
+      const early = failing && waits && !waited && problem?.level === "warn";
+      const level = failing && !early ? "fail" : "warn";
+      const text = early ? problem.text : check.text;
+      problems.set(check.name, isWrong(problem, level, text, now, since));
     } else if (problem && problem.ended === undefined) {
       if (check.state === "ok") isFine(problem, now);
       else delete problem.fine;
