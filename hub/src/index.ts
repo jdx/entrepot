@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { buildGuichetSnapshot, parseGuichetConfig, pushGuichetSnapshot } from "./guichet.ts";
 import { handle } from "./handler.ts";
 import { Hub } from "./hub.ts";
 import { type Machine, Refused } from "./report.ts";
@@ -11,6 +12,8 @@ interface Env {
   MAIL_FROM: string;
   MAIL_TO: string;
   TIME_ZONE: string;
+  /** Optional Worker secret: JSON {"url","provider"?,"token","hub_url"?} for Guichet's fleet integration. */
+  GUICHET_FLEET?: string;
   EMAIL: SendEmail;
   HUB: DurableObjectNamespace<HubObject>;
 }
@@ -33,13 +36,27 @@ export class HubObject extends DurableObject<Env> {
       ([name, { place }]) => [name, place ?? ""] as const,
     );
     const settings = { machines: new Map(places), timeZone: env.TIME_ZONE };
-    this.#hub = new Hub(state.storage, settings, ({ subject, text }) =>
-      env.EMAIL.send({
-        from: { name: "entrepot", email: env.MAIL_FROM },
-        to: env.MAIL_TO,
-        subject,
-        text,
-      }),
+    const guichet = parseGuichetConfig(env.GUICHET_FLEET);
+    if (env.GUICHET_FLEET?.trim() && !guichet) {
+      console.warn("GUICHET_FLEET is invalid; fleet push is disabled");
+    }
+    this.#hub = new Hub(
+      state.storage,
+      settings,
+      ({ subject, text }) =>
+        env.EMAIL.send({
+          from: { name: "entrepot", email: env.MAIL_FROM },
+          to: env.MAIL_TO,
+          subject,
+          text,
+        }),
+      guichet
+        ? (hubState, unsent, now) =>
+            pushGuichetSnapshot(
+              guichet,
+              buildGuichetSnapshot(hubState, settings.machines, now, unsent, settings.timeZone, guichet.hubUrl),
+            )
+        : undefined,
     );
   }
 

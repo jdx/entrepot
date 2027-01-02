@@ -28,14 +28,21 @@ export class Hub {
   #storage: Storage;
   #settings: Settings;
   #send: (mail: Mail) => Promise<unknown>;
+  #push: ((state: State, unsent: boolean, now: number) => Promise<unknown>) | undefined;
   #last: Promise<void> = Promise.resolve();
   /** When a mail was handed over that nobody has confirmed or refused yet. */
   #pending: number | undefined;
 
-  constructor(storage: Storage, settings: Settings, send: (mail: Mail) => Promise<unknown>) {
+  constructor(
+    storage: Storage,
+    settings: Settings,
+    send: (mail: Mail) => Promise<unknown>,
+    push?: (state: State, unsent: boolean, now: number) => Promise<unknown>,
+  ) {
     this.#storage = storage;
     this.#settings = settings;
     this.#send = send;
+    this.#push = push;
   }
 
   /** An alarm that got lost would never come back by itself. */
@@ -99,13 +106,16 @@ export class Hub {
     await this.#save(state);
     if (!found) {
       // What a failed mail was about can be gone, with its machine.
-      if (!state.held && (await this.#storage.get<boolean>("unsent"))) {
-        await this.#storage.put("unsent", false);
-      }
+      const wasUnsent = (await this.#storage.get<boolean>("unsent")) ?? false;
+      const unsent = !state.held && wasUnsent ? (await this.#storage.put("unsent", false), false) : wasUnsent;
+      await this.#notifyPush(state, unsent, now);
       return;
     }
     // The last mail may still get through, and this one would repeat it.
-    if (this.#pending !== undefined && now - this.#pending < LATE) return;
+    if (this.#pending !== undefined && now - this.#pending < LATE) {
+      await this.#notifyPush(state, (await this.#storage.get<boolean>("unsent")) ?? false, now);
+      return;
+    }
 
     let late = false;
     this.#pending = now;
@@ -131,10 +141,21 @@ export class Hub {
       late = true;
       console.error("could not send", String(error));
       await this.#storage.put("unsent", true);
+      await this.#notifyPush(state, true, now);
       return;
     }
     over();
     await this.#sent(found.sent);
+    await this.#notifyPush(await this.#load(), false, now);
+  }
+
+  async #notifyPush(state: State, unsent: boolean, now: number): Promise<void> {
+    if (!this.#push) return;
+    try {
+      await inTime(this.#push(state, unsent, now));
+    } catch (error) {
+      console.warn("could not push fleet snapshot", String(error));
+    }
   }
 
   async #sent(sent: (state: State) => void): Promise<void> {
