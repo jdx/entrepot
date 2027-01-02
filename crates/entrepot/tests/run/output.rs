@@ -441,3 +441,59 @@ fn notes_about_deleted_worktrees_do_not_pile_up_here() {
     assert!(!old.exists());
     assert!(std::fs::read_dir(old.parent().unwrap()).unwrap().count() > 0);
 }
+
+#[test]
+fn clx_travels_separately_from_stdout_and_reports_the_real_exit() {
+    use std::os::{
+        fd::AsRawFd,
+        unix::{net::UnixDatagram, process::CommandExt},
+    };
+    let world = World::new();
+    let (mut read, write) = std::io::pipe().unwrap();
+    let fd = write.as_raw_fd();
+    let addr = world.runtime.path().join("status");
+    let sock = UnixDatagram::bind(&addr).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut command=world.entrepot(&["run","--","perl","-e",r#"open(my $p, ">&=", $ENV{CLX_PROGRESS_FD}) or die; print $p qq({"event":"start","id":"x","label":"Build"}\n{"event":"finish","id":"x","outcome":"success"}\n); print "output"; exit 7;"#]);
+    command
+        .env("ENTREPOT_PROGRESS_SOCKET", addr)
+        .env("CLX_PROGRESS_FD", fd.to_string())
+        .env("CLX_PARENT_ID", "outer")
+        .env("CLX_PROTOCOL_VERSION", "1");
+    // SAFETY: fcntl is async-signal-safe and write lives across spawn.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    drop(write);
+    let mut events = String::new();
+    read.read_to_string(&mut events).unwrap();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert_eq!(output.stdout, b"output");
+    assert!(
+        events.contains(r#""label":"Build""#) && events.contains(r#""parent":"outer""#),
+        "{events}"
+    );
+    for expected in ["Snapshot", "Queue and setup", "waited ", "command exited 7"] {
+        assert!(events.contains(expected), "{events}");
+    }
+    assert!(events.contains(r#""outcome":"failure""#), "{events}");
+    let mut buf = [0; 512];
+    let mut states = vec![];
+    while let Ok(n) = sock.recv(&mut buf) {
+        let packet = std::str::from_utf8(&buf[..n]).unwrap();
+        states.push(packet.split_whitespace().next().unwrap().to_owned());
+        if packet.starts_with("exited ") {
+            break;
+        }
+    }
+    assert!(
+        states.iter().any(|s| s == "running") && states.last().unwrap() == "exited",
+        "{states:?}"
+    );
+}

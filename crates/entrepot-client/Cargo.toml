@@ -13,6 +13,8 @@ workspace = true
 
 [target.'cfg(unix)'.dependencies]
 blake3.workspace = true
+clx-protocol = "4.2"
+serde_json.workspace = true
 entrepot-core.workspace = true
 entrepot-snapshot.workspace = true
 jdx-err.workspace = true

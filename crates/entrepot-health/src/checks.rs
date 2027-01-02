@@ -117,6 +117,8 @@ pub struct JobFigures {
     pub queued: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slots: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_wait_s: Option<u32>,
 }
 
 /// In bytes.
@@ -323,6 +325,7 @@ fn scan_worker_jobs(dir: &Path, max_jobs: Option<u32>) -> Option<JobFigures> {
                 .map(|_| JobFigures {
                     running: 0,
                     queued: 0,
+                    oldest_wait_s: None,
                     slots: max_jobs,
                 });
         }
@@ -330,6 +333,7 @@ fn scan_worker_jobs(dir: &Path, max_jobs: Option<u32>) -> Option<JobFigures> {
     };
     let mut running = 0u32;
     let mut queued = 0u32;
+    let mut oldest_wait_s = None;
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -387,13 +391,25 @@ fn scan_worker_jobs(dir: &Path, max_jobs: Option<u32>) -> Option<JobFigures> {
         let text = String::from_utf8_lossy(&buf[..n]);
         match text.split_whitespace().next() {
             Some("running") => running = running.saturating_add(1),
-            Some("waiting") => queued = queued.saturating_add(1),
+            Some("waiting") => {
+                queued = queued.saturating_add(1);
+                if let Some(seconds) = file
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|d| d.as_secs().min(u32::MAX.into()) as u32)
+                {
+                    oldest_wait_s = oldest_wait_s.max(Some(seconds));
+                }
+            }
             _ => {}
         }
     }
     Some(JobFigures {
         running,
         queued,
+        oldest_wait_s,
         slots: max_jobs,
     })
 }
@@ -1165,6 +1181,10 @@ mod tests {
             "waiting                    0",
             true,
         );
+        _w1.as_ref()
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(125))
+            .unwrap();
         let _e1 = make(
             "00000000000000000004-dd",
             "ended                      0",
@@ -1183,14 +1203,9 @@ mod tests {
         // SAFETY: `fifo_c` is a NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
 
-        assert_eq!(
-            scan_worker_jobs(dir.path(), Some(4)),
-            Some(JobFigures {
-                running: 2,
-                queued: 1,
-                slots: Some(4),
-            })
-        );
+        let jobs = scan_worker_jobs(dir.path(), Some(4)).unwrap();
+        assert_eq!((jobs.running, jobs.queued, jobs.slots), (2, 1, Some(4)));
+        assert!(jobs.oldest_wait_s.unwrap() >= 125);
         // Strictly read-only: stale ticket was not removed.
         assert!(stale.exists());
 
@@ -1201,6 +1216,7 @@ mod tests {
             Some(JobFigures {
                 running: 0,
                 queued: 0,
+                oldest_wait_s: None,
                 slots: None,
             })
         );
@@ -1241,6 +1257,7 @@ mod tests {
             Some(JobFigures {
                 running: 1,
                 queued: 0,
+                oldest_wait_s: None,
                 slots,
             })
         }
@@ -1256,6 +1273,7 @@ mod tests {
             Some(JobFigures {
                 running: 1,
                 queued: 0,
+                oldest_wait_s: None,
                 slots: Some(2),
             })
         );

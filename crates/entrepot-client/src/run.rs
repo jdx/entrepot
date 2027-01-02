@@ -177,6 +177,7 @@ fn attempt_run(
     on_stall: OnStall,
 ) -> Result<Attempt> {
     let begin = Instant::now();
+    let mut progress = crate::progress::Run::new(options.quiet);
     let repo = Repo::find(dir)?;
     let worktree = identity::worktree(&repo.git_dir);
     let cache = cache_dir().map(|dir| dir.join(&worktree));
@@ -199,6 +200,7 @@ fn attempt_run(
         (snapshot, session.join().expect("connecting panicked"))
     });
     let snapshot = snapshot?;
+    progress.snapshot(&snapshot.manifest);
     let session = session?;
     if let Some(dir) = cache_dir() {
         forget_old(&dir);
@@ -233,18 +235,31 @@ fn attempt_run(
         },
         project,
         fresh: options.fresh,
+        progress: progress.attached(),
         max_wait: options.max_wait,
     };
     let ready = begin.elapsed();
     session.forward_signals()?;
     // During an attempt that isn't the first.
     if let Some(code) = interrupted() {
+        progress.cancel();
         return Ok(Attempt::Done(code));
     }
     session.send(&ToWorker::Request(Request::Run(Box::new(request))))?;
-    let code = match session.converse(Some(&snapshot))? {
-        Answer::Exit(code) => code,
-        Answer::Changed(path) => return Ok(Attempt::Changed(path)),
+    progress.phase("preparing", 0, 0);
+    let code = match session.converse_with(Some(&snapshot), Some(&mut progress))? {
+        Answer::Exit(code) => {
+            progress.finish(code);
+            code
+        }
+        Answer::Interrupted(code) => {
+            progress.cancel();
+            return Ok(Attempt::Done(code));
+        }
+        Answer::Changed(path) => {
+            progress.cancel();
+            return Ok(Attempt::Changed(path));
+        }
         Answer::Cleaned(_) | Answer::Queue(_) | Answer::Granted => {
             bail!("the worker answered another question")
         }
@@ -447,6 +462,7 @@ impl LeftOut {
 
 enum Answer {
     Exit(i32),
+    Interrupted(i32),
     Changed(String),
     Cleaned(Cleaned),
     Queue(u32),
@@ -722,13 +738,20 @@ impl<'a> Session<'a> {
     }
 
     fn converse(&self, snapshot: Option<&Snapshot>) -> Result<Answer> {
+        self.converse_with(snapshot, None)
+    }
+    fn converse_with(
+        &self,
+        snapshot: Option<&Snapshot>,
+        mut progress: Option<&mut crate::progress::Run>,
+    ) -> Result<Answer> {
         let mut closed = [false; 2];
         let mut started = false;
         loop {
             let Some(frame) = self.next()? else {
                 let closed = *self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
                 return match interrupted_just_now(closed) {
-                    Some(code) => Ok(Answer::Exit(code)),
+                    Some(code) => Ok(Answer::Interrupted(code)),
                     None => Err(self.lost()),
                 };
             };
@@ -756,9 +779,27 @@ impl<'a> Session<'a> {
                             return Ok(Answer::Changed(path));
                         }
                     }
-                    FromWorker::Status(message) => self.note(&message),
+                    FromWorker::WaitEnded => {
+                        if let Some(p) = progress.as_deref_mut() {
+                            p.phase("preparing", 0, 0);
+                        }
+                    }
+                    FromWorker::Progress(bytes) => {
+                        if started && let Some(p) = progress.as_deref_mut() {
+                            p.feed(&bytes);
+                        }
+                    }
+                    FromWorker::Status(message) => {
+                        if let Some(p) = progress.as_deref_mut() {
+                            p.status(&message);
+                        }
+                        self.note(&message);
+                    }
                     FromWorker::Started(how) => {
                         started = true;
+                        if let Some(p) = progress.as_deref_mut() {
+                            p.started(&how);
+                        }
                         if self.options.verbose {
                             self.note(&format!(
                                 "running on {} in {} copy: waited {:.2}s, prepared in {:.2}s ({} written, {} deleted)",

@@ -240,6 +240,9 @@ impl<'a> Server<'a> {
         };
         let live = &request.live_worktrees;
         let chosen = project.choose(&request.worktree, live, self.began, &mut wait)?;
+        if told {
+            self.link.sender.send(&FromWorker::WaitEnded)?;
+        }
         let copy = chosen.copy;
         let new = chosen.origin == Origin::New || request.fresh;
         copy.touch()?;
@@ -324,6 +327,9 @@ impl<'a> Server<'a> {
         let mut told = false;
         loop {
             if let Some(lock) = Lock::try_shared(lock)? {
+                if told {
+                    self.link.sender.send(&FromWorker::WaitEnded)?;
+                }
                 return Ok(lock);
             }
             if !told && start.elapsed() > Duration::from_secs(1) {
@@ -411,7 +417,12 @@ impl<'a> Server<'a> {
         let mut full: Option<Instant> = None;
         loop {
             let reason = match ticket.try_start(&self.config, reserve)? {
-                Turn::Start => return Ok(reserve),
+                Turn::Start => {
+                    if !told.is_empty() {
+                        self.link.sender.send(&FromWorker::WaitEnded)?;
+                    }
+                    return Ok(reserve);
+                }
                 Turn::Wait(reason) => reason,
                 Turn::NeedsSpace {
                     wanted,
@@ -545,7 +556,7 @@ impl<'a> Server<'a> {
             None => Ok(growth.check()),
             full => Ok(full),
         };
-        let mut outcome = job.run(self.link, &mut guard);
+        let mut outcome = job.run(self.link, &mut guard, request.progress);
         if let Some((mark, mise)) = &tools {
             // Only one side can delete the file. If it was the launcher, the
             // command may have started. If not, the launcher won't start it.
@@ -584,7 +595,7 @@ impl<'a> Server<'a> {
                 })();
                 outcome = match prepared {
                     Ok(()) => {
-                        let outcome = job.run(self.link, &mut guard);
+                        let outcome = job.run(self.link, &mut guard, request.progress);
                         unstarted = claim()?;
                         outcome
                     }
