@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { diskDelta, diskSparkline, growth, render } from "../src/page.ts";
 import type { Check, Figures, State } from "../src/report.ts";
 import { type Hub, look, receive } from "../src/rules.ts";
+import { BUILD, SCRIPT } from "../src/static.ts";
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
@@ -187,30 +188,33 @@ test("CPU history keeps idle minutes and skips missing ones, even after silence"
   report(20);
   world.now += 30 * MINUTE;
   report(100);
-  const cpuOf = () => /<div id="panel-cpu"[^>]*>.*?<\/div>\n<div id="panel-memory"/s.exec(world.page)?.[0] ?? "";
+  const cpuOf = () => /<div id="panel-usage"[^>]*>.*?<\/section>/s.exec(world.page)?.[0] ?? "";
   const cpuPanel = cpuOf();
-  assert.match(cpuPanel, /role="group" tabindex="0" aria-label="oak CPU by quarter hour"/);
+  assert.match(cpuPanel, /role="group" tabindex="0" aria-label="oak CPU and memory by quarter hour"/);
   assert.equal(cpuPanel.match(/role="img"/g)?.length, 96);
   assert.equal(cpuPanel.match(/· No samples/g)?.length, 94);
-  assert.match(cpuPanel, /10% CPU · 2\/15 min/);
-  assert.match(cpuPanel, /100% CPU · 1\/15 min/);
-  assert.match(cpuPanel, /40%<span class="meta">&#60;1% seen · peak 100%/);
-  assert.equal(cpuPanel.match(/% CPU ·/g)?.length, 2);
+  assert.match(cpuPanel, /CPU 10% · Memory 75% · 2\/15 min/);
+  assert.match(cpuPanel, /CPU 100% · Memory 75% · 1\/15 min/);
+  assert.match(cpuPanel, /CPU 40% <span class="meta">peak 100%<.*&#60;1% seen/);
+  assert.equal(cpuPanel.match(/CPU \d+% ·/g)?.length, 2);
   world.now += 2 * MINUTE;
   assert.match(cpuOf(), />Stale</);
-  assert.doesNotMatch(cpuOf(), />100%</);
+  assert.doesNotMatch(cpuOf(), /<strong>100%</);
   world.now += 3 * MINUTE;
-  assert.match(cpuOf(), /100% CPU ·/);
+  assert.match(cpuOf(), /CPU 100% ·/);
   report();
+  // Memory goes on where CPU is missing, and the page says which one is.
+  assert.match(cpuOf(), /<span class="meta">CPU<\/span><strong>—<\/strong>/);
+  assert.match(cpuOf(), /CPU 100% · Memory 75% · 1\/15 min CPU, 2\/15 min memory/);
   world.now += 2 * MINUTE;
   assert.match(world.page, /<span>CPU<\/span><span>not known<\/span>/);
-  assert.doesNotMatch(cpuOf(), />Stale</);
-  assert.match(cpuOf(), /100% CPU ·/);
+  assert.match(cpuOf(), />Stale</);
+  assert.match(cpuOf(), /CPU 100% ·/);
   world.now += DAY;
   assert.match(cpuOf(), /No samples/);
   report(0);
-  assert.match(cpuOf(), /0% CPU · 1\/15 min/);
-  assert.equal(cpuOf().match(/% CPU ·/g)?.length, 1);
+  assert.match(cpuOf(), /CPU 0% · Memory 75% · 1\/15 min/);
+  assert.equal(cpuOf().match(/CPU \d+% ·/g)?.length, 1);
 });
 
 test("the page shows fleet summary, memory history, uptime, reboots, disk delta, check details, and triage order", () => {
@@ -222,10 +226,15 @@ test("the page shows fleet summary, memory history, uptime, reboots, disk delta,
   assert.match(healthy, /<strong>12%<\/strong> CPU across 48 threads/);
   assert.match(healthy, /<strong>72 GiB<\/strong> of 96 GiB RAM/);
   assert.match(healthy, /up 12 days/);
-  assert.match(healthy, /id="tab-cpu" role="tab" aria-selected="true" aria-controls="panel-cpu"/);
-  assert.match(healthy, /id="panel-memory" role="tabpanel" aria-labelledby="tab-memory"/);
-  assert.match(healthy, /role="group" tabindex="0" aria-label="oak Memory by quarter hour"/);
-  assert.match(healthy, /75% Memory ·/);
+  // One chart has both, without tabs, and the current values come after it.
+  assert.doesNotMatch(healthy, /role="tab/);
+  assert.match(healthy, /<div id="panel-usage" data-panel="usage">/);
+  assert.match(healthy, /CPU 12% · Memory 75% ·/);
+  assert.match(
+    healthy,
+    /<path class="cpu" d="M[^"]+"\/>.*?<path class="memory" d="M[^"]+"\/>.*?<\/svg><\/div>\n<div class="now"><div class="cpu"><span class="meta">CPU<\/span><strong>12%<\/strong><\/div>\n<div class="memory"><span class="meta">Memory<\/span><strong>75%</,
+  );
+  assert.doesNotMatch(healthy, />Load</);
   assert.match(healthy, /<details class="checks" data-machine="oak">/);
   assert.match(healthy, /<p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-live><\/p>/);
   assert.match(healthy, /<ul class="check-list"><li><b>disk \/<\/b><span class="meta">ok<\/span><span class="meta">text<\/span><\/li><\/ul>/);
@@ -290,6 +299,9 @@ test("the page shows fleet summary, memory history, uptime, reboots, disk delta,
   assert.match(busyPage, /<strong>2\/4<\/strong> jobs \(<strong class="careful">1 queued<\/strong>\)/);
   assert.match(busyPage, /2\/4 jobs, 1 queued/);
   assert.match(busyPage, /<span class="careful">12% · load 18\.50, 12\.25<\/span>/);
+  assert.match(busyPage, /<span class="meta">Load<\/span><strong class="careful">18\.50<\/strong>/);
+  assert.match(busyPage, /id="tab-usage" role="tab" aria-selected="true" aria-controls="panel-usage"/);
+  assert.match(busyPage, /id="panel-usage" role="tabpanel" aria-labelledby="tab-usage"/);
   assert.match(busyPage, /id="tab-jobs" role="tab" aria-selected="false" aria-controls="panel-jobs" data-metric="jobs"/);
   assert.match(busyPage, /id="panel-jobs" role="tabpanel" aria-labelledby="tab-jobs" data-panel="jobs" hidden/);
   assert.match(busyPage, /aria-label="oak Jobs by quarter hour"/);
@@ -412,11 +424,17 @@ test("the page includes the logo and favicon without breaking the timestamp hook
   assert.match(html, /\.bar\s*\{[^}]*flex:\s*1 1 0;\s*width:\s*0;/);
 });
 
+test("an open page can tell that it needs a new script and new styles", () => {
+  assert.match(BUILD, /^[0-9a-f]+$/);
+  assert.match(good().page, new RegExp(`<main [^>]*data-build="${BUILD}">`));
+  assert.match(SCRIPT, /main\.dataset\.build !== BUILD\) \{\s+location\.reload\(\)/);
+});
+
 test("CPU history stays bounded and drops the oldest minute", () => {
   const world = new World().minutes(1441, { oak: [fine] });
   const history = world.hub.machines.get("oak")?.cpuHistory;
   assert.equal(history?.samples.byteLength, 1440);
-  assert.equal(world.page.match(/12% CPU · 15\/15 min/g)?.length, 96);
+  assert.equal(world.page.match(/CPU 12% · Memory 75% · 15\/15 min/g)?.length, 96);
   assert.match(world.page, /100% seen/);
   world.now += MINUTE;
   assert.match(world.page, /99% seen/);
