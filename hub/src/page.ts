@@ -16,7 +16,7 @@ import {
   SILENCE,
   SILENT,
 } from "./rules.ts";
-import { LOGO_SVG, SCRIPT, STYLE } from "./static.ts";
+import { BUILD, LOGO_SVG, SCRIPT, STYLE } from "./static.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -121,7 +121,7 @@ ${earlier(view, words)}`;
 <style nonce="${nonce}">${new Html(STYLE)}</style>
 </head>
 <body>
-<main data-time="${words.timeZone(now)}" data-now="${now}">
+<main data-time="${words.timeZone(now)}" data-now="${now}" data-build="${BUILD}">
 <div class="top"><div class="brand">${new Html(LOGO_SVG)}<b>entrepot</b></div><span>At ${words.timeZoneEl(now)}</span><a class="refresh meta" href="/" title="Refresh now (r)">Refresh</a></div>
 ${main}
 </main>

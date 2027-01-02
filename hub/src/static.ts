@@ -175,6 +175,8 @@ details.checks[open] > summary::after { content: " ▾"; }
 export const SCRIPT = `
 "use strict";
 const OLD = 150_000;
+// The script and styles that this page runs with. A refresh replaces only \`main\`.
+const BUILD = document.querySelector("main").dataset.build;
 let got = Date.now(), asked = got, busy = false, wanted = false, restoring = false, liveTimer = 0, chartTimer = 0, lastSpokenBar = null, metric = "usage";
 const localDay = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "numeric", day: "numeric" });
 const localTime = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" });
@@ -408,6 +410,11 @@ async function load(manual = false) {
       if (wanted) refreshFailed();
       return;
     }
+    // After a deploy, the new content needs its own script and styles.
+    if (main.dataset.build !== BUILD) {
+      location.reload();
+      return;
+    }
     const current = document.querySelector("main");
     const focus = captureFocus(current);
     const open = new Set(
@@ -533,3 +540,8 @@ localize(document.querySelector("main"));
 setInterval(tick, 5_000);
 for (const event of ["visibilitychange", "pageshow", "online"]) addEventListener(event, tick);
 `;
+
+/** Changes with the script or the styles, so that an open page knows that it needs new ones. */
+export const BUILD = [...(STYLE + SCRIPT)]
+  .reduce((hash, char) => Math.imul(hash ^ (char.codePointAt(0) ?? 0), 0x01000193) >>> 0, 0x811c9dc5)
+  .toString(16);

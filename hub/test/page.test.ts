@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { diskDelta, diskSparkline, growth, render } from "../src/page.ts";
 import type { Check, Figures, State } from "../src/report.ts";
 import { type Hub, look, receive } from "../src/rules.ts";
+import { BUILD, SCRIPT } from "../src/static.ts";
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
@@ -421,6 +422,12 @@ test("the page includes the logo and favicon without breaking the timestamp hook
   assert.doesNotMatch(brand, /<span/);
   // Keep meter SVG bars from inflating grid tracks to 100x their height (800px).
   assert.match(html, /\.bar\s*\{[^}]*flex:\s*1 1 0;\s*width:\s*0;/);
+});
+
+test("an open page can tell that it needs a new script and new styles", () => {
+  assert.match(BUILD, /^[0-9a-f]+$/);
+  assert.match(good().page, new RegExp(`<main [^>]*data-build="${BUILD}">`));
+  assert.match(SCRIPT, /main\.dataset\.build !== BUILD\) \{\s+location\.reload\(\)/);
 });
 
 test("CPU history stays bounded and drops the oldest minute", () => {
