@@ -101,6 +101,115 @@ test("one failing report is not enough, two are", () => {
   assert.deepEqual(world.minutes(60, fail), []);
 });
 
+/** As a check of failed services is sent. */
+const job = (state: State, certain = false): Check => ({
+  ...check("failed services", state, "failed: pull.service", certain),
+  ...(state === "fail" && { wait: 45 }),
+});
+
+test("a job that fails once and then works is no problem", () => {
+  const world = running(job("ok"));
+  assert.deepEqual(world.minutes(33, job("fail")), []);
+  assert.deepEqual(world.minutes(120, job("ok")), []);
+  // The page lists these.
+  const oak = world.hub.machines.get("oak");
+  assert.deepEqual([oak?.problems.size, oak?.past ?? []], [0, []]);
+  // The next time counts from its own beginning.
+  assert.deepEqual(world.minutes(33, job("fail")), []);
+});
+
+test("a job that keeps failing is mailed, also if it isn't failed while it runs", () => {
+  const world = running(job("ok"));
+  assert.deepEqual(world.minutes(30, job("fail")), []);
+  assert.deepEqual(world.minutes(4, job("ok")), []);
+  assert.deepEqual(world.minutes(11, job("fail")), []);
+  assert.deepEqual(world.minutes(1, job("fail")), ["oak: failed services is failing"]);
+  // From the first failure, not from the end of the wait.
+  assert.match(world.text, /Since Wed 12:12/);
+  assert.deepEqual(world.minutes(2, job("ok")), []);
+  assert.deepEqual(world.minutes(40, job("fail")), []);
+  assert.deepEqual(world.minutes(6, job("ok")), ["oak: failed services is fine again"]);
+});
+
+test("a job that looks fine while it runs for long is mailed if it keeps failing", () => {
+  const world = running(job("ok"));
+  assert.deepEqual(world.minutes(20, job("fail")), []);
+  assert.deepEqual(world.minutes(14, job("ok")), []);
+  assert.deepEqual(world.minutes(11, job("fail")), []);
+  assert.deepEqual(world.minutes(1, job("fail")), ["oak: failed services is failing"]);
+});
+
+test("two short failures that are 40 minutes apart are no problem", () => {
+  const world = running(job("ok"));
+  for (let i = 0; i < 4; i++) {
+    assert.deepEqual(world.minutes(3, job("fail")), []);
+    assert.deepEqual(world.minutes(37, job("ok")), []);
+  }
+});
+
+test("what was mailed and is over counts from the start when it is back", () => {
+  const world = running(job("ok"));
+  world.minutes(90, job("fail"));
+  assert.deepEqual(world.minutes(6, job("ok")), ["oak: failed services is fine again"]);
+  assert.deepEqual(world.minutes(40, job("fail")), []);
+  assert.deepEqual(world.minutes(90, job("ok")), []);
+});
+
+test("a check that couldn't be carried out doesn't begin the wait", () => {
+  const ok = check("memory", "ok");
+  const low = { ...check("memory", "warn", "only 1.0 GiB"), wait: 5 };
+  const world = running(ok);
+  world.minutes(1, check("memory", "warn", "this can't be checked"));
+  world.minutes(4, ok);
+  assert.deepEqual(world.minutes(5, low), []);
+  assert.deepEqual(world.minutes(1, low), ["oak: memory needs a look"]);
+});
+
+test("what keeps coming back is mailed once the wait is over", () => {
+  const world = running(job("ok"));
+  const subjects: string[] = [];
+  for (let i = 0; i < 30; i++) {
+    subjects.push(...world.minutes(1, job("fail")), ...world.minutes(1, job("ok")));
+  }
+  assert.deepEqual(subjects, ["oak: failed services is failing"]);
+});
+
+test("a check that can't be carried out doesn't wait, but needs two reports", () => {
+  const world = running(job("ok"));
+  const unknown = check("failed services", "warn", "this can't be checked");
+  assert.deepEqual(world.minutes(10, job("fail")), []);
+  assert.deepEqual(world.minutes(1, unknown), []);
+  assert.deepEqual(world.minutes(1, job("fail")), []);
+  assert.deepEqual(world.minutes(1, unknown), []);
+  assert.deepEqual(world.minutes(1, unknown), ["oak: failed services needs a look"]);
+});
+
+test("a failure waits also while a warning is open that it couldn't be checked", () => {
+  const world = running(job("ok"));
+  const unknown = check("failed services", "warn", "this can't be checked");
+  assert.deepEqual(world.minutes(2, unknown), ["oak: failed services needs a look"]);
+  assert.deepEqual(world.minutes(45, job("fail")), []);
+  const problem = world.hub.machines.get("oak")?.problems.get("failed services");
+  assert.deepEqual([problem?.level, problem?.text], ["warn", "this can't be checked"]);
+  assert.deepEqual(world.minutes(1, job("fail")), ["oak: failed services is failing"]);
+});
+
+test("a failure that is only a warning now says so at once", () => {
+  const ok = check("memory", "ok");
+  const world = running(ok);
+  const killed = check("memory", "fail", "no memory was left", true);
+  const low = { ...check("memory", "warn", "only 1.0 GiB"), wait: 5 };
+  assert.deepEqual(world.minutes(1, killed), ["oak: memory is failing"]);
+  assert.deepEqual(world.minutes(1, low), []);
+  const problem = world.hub.machines.get("oak")?.problems.get("memory");
+  assert.deepEqual([problem?.level, problem?.text], ["warn", "only 1.0 GiB"]);
+});
+
+test("what is certain doesn't wait", () => {
+  const world = running(job("ok"));
+  assert.deepEqual(world.minutes(1, job("fail", true)), ["oak: failed services is failing"]);
+});
+
 test("what is certain is mailed at once, also while the machine starts", () => {
   const world = running(fine);
   world.up = 0;

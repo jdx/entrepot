@@ -220,6 +220,8 @@ The service reads the machine's local list once an hour. Leave automatic checks 
 | --- | --- |
 | A machine is silent | After 5 minutes |
 | A check fails, or needs a look | After two reports in a row. If the kernel killed a program: at once |
+| Little memory is available | After 5 minutes |
+| A service is in `[failed_services]` | After 45 minutes, so a job that runs every half hour gets another try. The page shows it at once. Use `[service]` for what always has to run. Fine for 15 minutes starts the count again, so a job that takes longer than that to fail should be `Type=oneshot` on Linux, and may never be mailed on a Mac or on Windows |
 | A warning becomes a failure | Once more |
 | It is over | After it was fine for 5 minutes |
 | It comes back within an hour | Not again, unless it stays for an hour or is worse |

@@ -68,6 +68,21 @@ export interface Problem {
   everywhere?: boolean;
 }
 
+interface Streak extends Waited {
+  /** These two are only for what doesn't say how long to wait. */
+  bad: number;
+  failing: number;
+}
+
+interface Waited {
+  /** Wrong since then, apart from times too short to count as fine. */
+  since?: number;
+  /** Fine since then, but not for long enough yet. */
+  fine?: number;
+  /** How many minutes it had to go on. A check that is fine doesn't say. */
+  wait?: number;
+}
+
 export interface Machine {
   /** The time in the newest report, by the machine's clock. */
   at: number;
@@ -80,7 +95,7 @@ export interface Machine {
   version: string;
   checks: Check[];
   /** Reports in a row, for each check. */
-  streaks: Map<string, { bad: number; failing: number }>;
+  streaks: Map<string, Streak>;
   problems: Map<string, Problem>;
   /** A report came that couldn't be used. */
   unusable?: { at: number; why: string };
@@ -196,18 +211,31 @@ export function receive(hub: Hub, name: string, report: Report, now: number): st
     const starting = report.up * SECOND < STARTING && !check.certain;
     const count = (state: boolean, reports: number) =>
       !state || starting ? 0 : check.certain ? REPORTS : Math.min(reports + 1, REPORTS);
-    const streak = {
-      bad: count(check.state !== "ok", before.bad),
-      failing: count(check.state === "fail", before.failing),
+    const waits = check.wait !== undefined && !check.certain;
+    const streak: Streak = {
+      bad: count(check.state !== "ok" && !waits, before.bad),
+      failing: count(check.state === "fail" && !waits, before.failing),
+      ...(!starting && lasting(before, check, now)),
     };
     streaks.set(check.name, streak);
     const problem = problems.get(check.name);
-    if (streak.bad >= REPORTS) {
-      const level = streak.failing >= REPORTS ? "fail" : "warn";
-      problems.set(check.name, isWrong(problem, level, check.text, now));
+    const since = waits ? (streak.since ?? now) : now;
+    const waited = now - since >= (check.wait ?? 0) * MINUTE;
+    const wrong = waits
+      ? check.state !== "ok" && !starting && (waited || isOpen(problem))
+      : streak.bad >= REPORTS;
+    if (wrong) {
+      const failing = waits ? check.state === "fail" : streak.failing >= REPORTS;
+      // What is open for another reason doesn't get worse before the wait is over.
+      const early = failing && waits && !waited && problem?.level === "warn";
+      const level = failing && !early ? "fail" : "warn";
+      const text = early ? problem.text : check.text;
+      problems.set(check.name, isWrong(problem, level, text, now, since));
     } else if (problem && problem.ended === undefined) {
       if (check.state === "ok") isFine(problem, now);
       else delete problem.fine;
+      // The next time has its own beginning.
+      if (problem.ended !== undefined) streaks.set(check.name, { bad: 0, failing: 0 });
     }
   }
   machine.streaks = streaks;
@@ -229,11 +257,33 @@ export function unusable(hub: Hub, name: string, why: string, now: number): void
   if (machine) machine.unusable = { at: now, why };
 }
 
-function isWrong(problem: Problem | undefined, level: Level, text: string, now: number): Problem {
-  if (!problem) return { level, text, since: now };
+/**
+ * How long a check has been wrong that says how long to wait. A job that fails each
+ * time can look fine while it runs, so a short time doesn't start the count again:
+ * up to a third of the wait, or what is enough for any problem to be over.
+ */
+function lasting(before: Streak, check: Check, now: number): Waited {
+  const { since, wait = 0 } = before;
+  if (check.state !== "ok" && check.wait !== undefined) return { since: since ?? now, wait: check.wait };
+  if (since === undefined) return {};
+  // Nobody knows how it is, so that is neither fine nor the beginning.
+  if (check.state !== "ok") return { since, wait };
+  const fine = before.fine ?? now;
+  return now - fine >= Math.max(FINE, (wait * MINUTE) / 3) ? {} : { since, wait, fine };
+}
+
+function isWrong(
+  problem: Problem | undefined,
+  level: Level,
+  text: string,
+  now: number,
+  /** When it began, if that is known to be earlier. */
+  since = now,
+): Problem {
+  if (!problem) return { level, text, since };
   if (problem.ended !== undefined) {
-    if (now - problem.ended >= RETURNS && !untold(problem)) return { level, text, since: now };
-    problem.since = now;
+    if (now - problem.ended >= RETURNS && !untold(problem)) return { level, text, since };
+    problem.since = since;
     delete problem.ended;
     delete problem.unchecked;
   }

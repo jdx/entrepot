@@ -161,6 +161,7 @@ mod tests {
                 state: State::Fail,
                 text: text.to_owned(),
                 certain: false,
+                wait: Some(u32::MAX),
             };
             let checks: Vec<_> = (0..100).map(check).collect();
             let disk = |n: usize| DiskFigures {
@@ -198,6 +199,7 @@ mod tests {
             state,
             text: text.to_owned(),
             certain: false,
+            wait: (name == "memory").then_some(5),
         };
         let checks = [
             check("memory", State::Ok, "50.0 GiB of 64.0 GiB are available"),

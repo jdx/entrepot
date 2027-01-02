@@ -88,6 +88,19 @@ test("a hub that knows nothing doesn't say that all is fine", () => {
   assert.equal(world.headline, "No machine yet");
 });
 
+test("a failure that has to last shows at once, and not later if it didn't", () => {
+  const pull = (state: State) => ({
+    ...all,
+    oak: [{ ...check("failed services", state, "failed: pull.service"), wait: 45 }],
+  });
+  const world = good().minutes(30, pull("fail"));
+  assert.equal(world.headline, "oak, failed services: failing");
+  assert.match(world.page, /No mail yet, only if it goes on for 45 minutes/);
+  world.minutes(90, pull("ok"));
+  assert.equal(world.headline, "Everything is fine");
+  assert.doesNotMatch(world.page, /<h2>Earlier/);
+});
+
 test("a failure shows at once, before its mail", () => {
   const world = good().minutes(1, { ...all, oak: [fail] });
   assert.equal(world.headline, "oak, disk /: failing");

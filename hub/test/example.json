@@ -1,5 +1,5 @@
 {
-  "body": "{\"format\":1,\"machine\":\"oak\",\"version\":\"0.2.0\",\"at\":1767787200000,\"up\":1767787,\"checks\":[{\"name\":\"memory\",\"state\":\"ok\",\"text\":\"50.0 GiB of 64.0 GiB are available\",\"certain\":false},{\"name\":\"disk /\",\"state\":\"warn\",\"text\":\"88% full, 60.0 GiB free. Look at “it”\",\"certain\":false}],\"figures\":{\"system\":\"linux\",\"threads\":32,\"cpu\":41,\"memory\":{\"available\":53687091200,\"total\":68719476736},\"disks\":[{\"path\":\"/\",\"free\":64424509440,\"total\":536870912000,\"percent\":88}]}}",
-  "key": "BJQ/abKKVZpB9NU5DTwswttbGez/Y4UjILe8LBUsiTApt0HAKvTM/8LTC4pihD1m8odJ+Z9DGyiFr+PkWjA/OEg=",
-  "signature": "lBV2Z0kqr5BeUMbmqTo1hffvpU+XO2t61nCoQhabbaydvLoOSriKT/CZ0UQ6Nz/w0LoRNoOukfjgo3u9DPP5DQ=="
+  "body": "{\"format\":1,\"machine\":\"oak\",\"version\":\"0.5.0\",\"at\":1767787200000,\"up\":1767787,\"checks\":[{\"name\":\"memory\",\"state\":\"ok\",\"text\":\"50.0 GiB of 64.0 GiB are available\",\"certain\":false,\"wait\":5},{\"name\":\"disk /\",\"state\":\"warn\",\"text\":\"88% full, 60.0 GiB free. Look at “it”\",\"certain\":false}],\"figures\":{\"system\":\"linux\",\"threads\":32,\"cpu\":41,\"memory\":{\"available\":53687091200,\"total\":68719476736},\"disks\":[{\"path\":\"/\",\"free\":64424509440,\"total\":536870912000,\"percent\":88}]}}",
+  "key": "BCFrs5iC6hbeZgyA9mBS26g5sqoHJLjgzr0N4ygPDDsZsBYp10MyMs6DF4wK7ZxSjyYOHesJZLm7cWh+kktSP+4=",
+  "signature": "EnDKXa54rFi+fJl2VDj6Z3LCSMG4HCwhFhcC1KkCLVHpXoezxfRN47SzO0eFBvi7k7QPwDhGAjiZ4iZSk864VQ=="
 }
