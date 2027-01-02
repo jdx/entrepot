@@ -48,6 +48,7 @@ export const STYLE = `
   --soft: light-dark(#56636d, #9ba8b1);
   --line: light-dark(#d6dde2, #2d343a);
   --act: light-dark(#0b57a4, #8fc1f5);
+  --memory: light-dark(#b0186a, #ff8fc4);
   --doubt: light-dark(#7a4b00, #f0c168);
   --doubt-bg: light-dark(#fff3d6, #30260f);
   font: 16px/1.45 system-ui, sans-serif;
@@ -114,15 +115,20 @@ details.checks[open] > summary::after { content: " ▾"; }
 .spark .line { fill: none; stroke: var(--act); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .spark.warn .area { fill: var(--doubt); }
 .spark.warn .line { stroke: var(--doubt); }
-.activity { display: grid; grid-template-columns: 13rem 5rem 11rem minmax(0, 1fr); gap: 1rem; align-items: center; padding: .55rem 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.activity { display: grid; grid-template-columns: 11rem 11.5rem minmax(0, 1fr) 7.5rem; gap: 1rem; align-items: center; padding: .55rem 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 .activity .meta { display: block; }
+.activity .avg { font-size: .875rem; }
+.activity div > div > .meta { display: inline; }
+.now > div { display: flex; justify-content: space-between; align-items: baseline; gap: .5rem; white-space: nowrap; }
+.now .meta::before { content: ""; display: inline-block; width: .6rem; margin-right: .35rem; vertical-align: middle; }
+.now .cpu .meta::before { height: .6rem; background: var(--act); opacity: .6; }
+.now .memory .meta::before { height: 2px; background: var(--memory); }
 .axis { position: relative; height: 1.4em; }
 .axis span { position: absolute; top: 0; }
 .axis span:nth-child(1) { left: 0; }
 .axis span:nth-child(2) { left: 25%; transform: translateX(-50%); }
 .axis span:nth-child(3) { left: 50%; transform: translateX(-50%); }
 .axis span:nth-child(4) { left: 75%; transform: translateX(-50%); }
-.axis span:nth-child(5) { right: 0; }
 .plot {
   background:
     linear-gradient(var(--line), var(--line)) center / 100% 1px no-repeat,
@@ -131,18 +137,23 @@ details.checks[open] > summary::after { content: " ▾"; }
     linear-gradient(90deg, transparent calc(75% - .5px), var(--line) calc(75% - .5px), var(--line) calc(75% + .5px), transparent calc(75% + .5px)),
     light-dark(#eaf0f5, #1c242c);
 }
-.plot svg, .plot span { display: block; width: 100%; height: 2.75rem; fill: var(--act); }
+.plot svg, .plot span { display: block; width: 100%; height: 3.5rem; fill: var(--act); }
 .plot svg:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; border-radius: 2px; }
-.plot span { text-align: center; line-height: 2.75rem; background: var(--page); }
+.plot span { text-align: center; line-height: 3.5rem; background: var(--page); }
 .plot rect:hover, .plot rect.active { fill: var(--ink); }
-.plot rect.gap { fill: transparent; }
+.plot rect.gap, .plot rect.step { fill: transparent; }
+.plot rect.step:hover, .plot rect.step.active { fill: var(--ink); fill-opacity: .25; }
+.plot .cpu { fill-opacity: .6; }
+.plot .memory, .plot .halo { fill: none; stroke: var(--memory); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.plot .halo { stroke: var(--page); stroke-width: 4; }
 .key { margin-top: .65rem; min-height: 1.45em; }
 .key.live { color: var(--ink); }
 .sr-only { position: fixed; left: 0; top: 0; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 @media (max-width: 48rem) {
-  .activity { grid-template-columns: minmax(0, 1fr) 4rem 6.5rem; gap: .35rem; }
-  .plot { grid-column: 1 / -1; }
-  .activity .axis { display: none; }
+  .activity { grid-template-columns: minmax(0, 1fr) 3.5rem 7.5rem; gap: .35rem .75rem; }
+  .activity > :nth-child(2) { grid-column: 2 / -1; }
+  .activity > :nth-child(3) { grid-column: 1 / 3; }
+  .activity.meta { display: none; }
   .check-list li { grid-template-columns: minmax(0, 1fr) auto; }
   .check-list li > span:last-child { grid-column: 1 / -1; }
 }
@@ -164,7 +175,7 @@ details.checks[open] > summary::after { content: " ▾"; }
 export const SCRIPT = `
 "use strict";
 const OLD = 150_000;
-let got = Date.now(), asked = got, busy = false, wanted = false, restoring = false, liveTimer = 0, chartTimer = 0, lastSpokenBar = null, metric = "cpu";
+let got = Date.now(), asked = got, busy = false, wanted = false, restoring = false, liveTimer = 0, chartTimer = 0, lastSpokenBar = null, metric = "usage";
 const localDay = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "numeric", day: "numeric" });
 const localTime = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" });
 const localDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
@@ -225,7 +236,7 @@ function setIcon(href) {
 
 function showMetric(next, root = document) {
   const buttons = [...root.querySelectorAll(".tabs button[data-metric]")];
-  metric = buttons.some((b) => b.dataset.metric === next) ? next : "cpu";
+  metric = buttons.some((b) => b.dataset.metric === next) ? next : "usage";
   for (const button of buttons) {
     button.setAttribute("aria-selected", String(button.dataset.metric === metric));
   }

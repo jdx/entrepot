@@ -187,21 +187,22 @@ function activity(view: View, words: Words): Html {
     const machine = view.state.machines.get(name);
     return machine?.figures?.jobs !== undefined || jobUsage(machine?.jobsHistory, view.now).mean !== undefined;
   });
-  return html`<section>
-<div class="section-head"><h2>Activity · last 24 hours</h2>
+  const tabs = hasJobs
+    ? html`
 <div class="tabs" role="tablist" aria-label="Activity metric">
-<button type="button" id="tab-cpu" role="tab" aria-selected="true" aria-controls="panel-cpu" data-metric="cpu">CPU</button>
-<button type="button" id="tab-memory" role="tab" aria-selected="false" aria-controls="panel-memory" data-metric="memory">Memory</button>${
-    hasJobs
-      ? html`
-<button type="button" id="tab-jobs" role="tab" aria-selected="false" aria-controls="panel-jobs" data-metric="jobs">Jobs</button>`
-      : NOTHING
-  }
-</div></div>
-${activityPanel(view, words, "cpu", false)}
-${activityPanel(view, words, "memory", true)}${hasJobs ? html`\n${jobsPanel(view, words, true)}` : NOTHING}
+<button type="button" id="tab-usage" role="tab" aria-selected="true" aria-controls="panel-usage" data-metric="usage">CPU and memory</button>
+<button type="button" id="tab-jobs" role="tab" aria-selected="false" aria-controls="panel-jobs" data-metric="jobs">Jobs</button>
+</div>`
+    : NOTHING;
+  return html`<section>
+<div class="section-head"><h2>Activity · last 24 hours</h2>${tabs}</div>
+${usagePanel(view, words, hasJobs)}${hasJobs ? html`\n${jobsPanel(view, words, true)}` : NOTHING}
 </section>`;
 }
+
+/** The current values are next to the newest end of the chart. */
+const ACTIVITY_HEAD = html`<div class="activity meta"><span>Machine</span><span>24h avg</span>
+<div class="axis"><span>24h ago</span><span>18h</span><span>12h</span><span>6h</span></div><span>Now</span></div>`;
 
 function jobsPanel({ machines, state, now }: View, words: Words, hidden: boolean): Html {
   const rows = [...machines.keys()].map((name) => {
@@ -243,63 +244,102 @@ function jobsPanel({ machines, state, now }: View, words: Words, hidden: boolean
     const seen = coverage ? `${coverage}% seen` : "<1% seen";
     const sub = mean === undefined ? "" : `${seen}${peak !== undefined ? ` · peak ${peak}` : ""}`;
     return html`<li class="activity"><div><b>${name}</b><span class="meta">${detail}</span></div>
-<strong class="${isStale ? "careful" : ""}">${current}</strong>
 <div>${mean === undefined ? "—" : String(mean)}<span class="meta">${sub}</span></div>
-<div class="plot">${chart}</div></li>`;
+<div class="plot">${chart}</div>
+<div class="now"><strong${isStale ? html` class="careful"` : NOTHING}>${current}</strong></div></li>`;
   });
   const key =
     "Each bar shows 15 minutes of active + queued worker jobs, scaled to each machine's slots or 24h peak, newest on the right. Averages skip missing minutes. Gaps mean no data.";
   return html`<div id="panel-jobs" role="tabpanel" aria-labelledby="tab-jobs" data-panel="jobs"${hidden ? html` hidden` : NOTHING}>
-<div class="activity meta"><span>Machine</span><span>Now</span><span>24h avg</span>
-<div class="axis"><span>24h ago</span><span>18h</span><span>12h</span><span>6h</span><span>Now</span></div></div>
+${ACTIVITY_HEAD}
 <ul>${rows}</ul>
 <p class="meta key" data-default="${key}" data-readout>${key}</p>
 </div>`;
 }
 
-function activityPanel({ machines, state, now }: View, words: Words, metric: "cpu" | "memory", hidden: boolean): Html {
-  const isCpu = metric === "cpu";
-  const labelText = isCpu ? "CPU" : "Memory";
+function usagePanel({ machines, state, now }: View, words: Words, tabbed: boolean): Html {
   const rows = [...machines.keys()].map((name) => {
     const machine = state.machines.get(name);
-    const history = isCpu ? machine?.cpuHistory : machine?.memoryHistory;
-    const { bars, mean, peak, coverage, first } = usage(history, now);
+    const cpu = usage(machine?.cpuHistory, now);
+    const memory = usage(machine?.memoryHistory, now);
     const figures = machine?.figures;
-    const late = machine !== undefined && now - machine.seen >= MISSED;
-    const value = isCpu
-      ? figures?.cpu
-      : figures?.memory && figures.memory.total > 0
-        ? Math.round(100 * (1 - Math.min(figures.memory.available, figures.memory.total) / figures.memory.total))
-        : undefined;
-    const isStale = late && value !== undefined;
-    const current = isStale ? "Stale" : value === undefined ? "—" : `${value}%`;
-    const detail = isCpu
-      ? figures?.threads ? `${figures.threads} threads` : ""
-      : figures?.memory && figures.memory.total > 0 ? size(figures.memory.total) : "";
-    const chart = mean === undefined ? html`<span class="meta">No samples</span>` :
-      html`<svg viewBox="0 0 384 100" preserveAspectRatio="none" role="group" tabindex="0" aria-label="${name} ${labelText} by quarter hour" data-machine="${name}" data-first="${first}">${bars.map(({ start, mean, n }, i) => {
-        const time = words.bare(first + start * MINUTE);
-        if (mean === undefined) {
-          return html`<rect role="img" class="gap" x="${4 * i}" width="4" height="100"><title>${time} · No samples</title></rect>`;
-        }
-        // Leave a mark for a measured zero, distinct from a gap.
-        const height = Math.max(4, mean);
-        return html`<rect role="img" x="${4 * i}" y="${100 - height}" width="3.5" height="${height}"><title>${time} · ${mean}% ${labelText} · ${n}/15 min</title></rect>`;
-      })}</svg>`;
-    const seen = coverage ? `${coverage}% seen` : "<1% seen";
-    const sub = mean === undefined ? "" : `${seen}${peak !== undefined ? ` · peak ${peak}%` : ""}`;
+    const total = figures?.memory?.total ?? 0;
+    const detail = [figures?.threads && `${figures.threads} threads`, total > 0 && size(total)]
+      .filter(Boolean)
+      .join(" · ");
+    const empty = cpu.mean === undefined && memory.mean === undefined;
+    const average = (kind: string, { mean, peak }: typeof cpu) =>
+      html`<div>${kind} ${mean === undefined ? "—" : html`${mean}% <span class="meta">peak ${peak ?? mean}%</span>`}</div>`;
+    const averages = empty
+      ? html`<div>—</div>`
+      : html`<div class="avg">${average("CPU", cpu)}${average("Memory", memory)}<span class="meta">${seen(cpu.coverage, memory.coverage)}</span></div>`;
     return html`<li class="activity"><div><b>${name}</b><span class="meta">${detail}</span></div>
-<strong class="${isStale ? "careful" : ""}">${current}</strong>
-<div>${mean === undefined ? "—" : `${mean}%`}<span class="meta">${sub}</span></div>
-<div class="plot">${chart}</div></li>`;
+${averages}
+<div class="plot">${empty ? html`<span class="meta">No samples</span>` : usageChart(name, cpu, memory, words)}</div>
+${usageNow(machine, now)}</li>`;
   });
-  const key = `Each bar shows 15 minutes of ${labelText} use (0–100%), newest on the right. Averages skip missing minutes. Gaps mean no data.`;
-  return html`<div id="panel-${metric}" role="tabpanel" aria-labelledby="tab-${metric}" data-panel="${metric}"${hidden ? html` hidden` : NOTHING}>
-<div class="activity meta"><span>Machine</span><span>Now</span><span>24h avg</span>
-<div class="axis"><span>24h ago</span><span>18h</span><span>12h</span><span>6h</span><span>Now</span></div></div>
+  const key =
+    "Bars are CPU and the line is memory, both 0–100%, in steps of 15 minutes, newest on the right. Averages skip missing minutes. Gaps mean no data.";
+  return html`<div id="panel-usage"${tabbed ? html` role="tabpanel" aria-labelledby="tab-usage"` : NOTHING} data-panel="usage">
+${ACTIVITY_HEAD}
 <ul>${rows}</ul>
 <p class="meta key" data-default="${key}" data-readout>${key}</p>
 </div>`;
+}
+
+/** How much of the day has samples. CPU and memory can differ, such as after a restart. */
+function seen(cpu: number, memory: number): string {
+  const percent = (coverage: number) => (coverage ? `${coverage}%` : "<1%");
+  return cpu === memory ? `${percent(cpu)} seen` : `${percent(cpu)} / ${percent(memory)} seen`;
+}
+
+/** CPU as bars with memory as a line over them. One `rect` per step takes the pointer. */
+function usageChart(name: string, cpu: ReturnType<typeof usage>, memory: ReturnType<typeof usage>, words: Words): Html {
+  let bars = "";
+  let line = "";
+  let joined = false;
+  const steps = cpu.bars.map(({ start, mean, n }, i) => {
+    const { mean: used, n: usedCount = 0 } = memory.bars[i] ?? {};
+    const x = 4 * i;
+    if (mean !== undefined) {
+      // Leave a mark for a measured zero, distinct from a gap.
+      const height = Math.max(4, Math.min(100, mean));
+      bars += `M${x} 100v-${height}h3.5v${height}z`;
+    }
+    if (used !== undefined) {
+      // Keep the whole stroke inside at 0% and 100%.
+      const y = Math.max(2, Math.min(98, 100 - used));
+      line += `${joined ? `V${y}` : `M${x} ${y}`}H${x + 4}`;
+    }
+    joined = used !== undefined;
+    const time = words.bare(cpu.first + start * MINUTE);
+    const none = mean === undefined && used === undefined;
+    const counts = n === usedCount ? `${n}/15 min` : `${n}/15 min CPU, ${usedCount}/15 min memory`;
+    const value = (percent: number | undefined) => (percent === undefined ? "no samples" : `${percent}%`);
+    const tip = none ? "No samples" : `CPU ${value(mean)} · Memory ${value(used)} · ${counts}`;
+    return html`<rect role="img" class="step${none ? " gap" : ""}" x="${x}" width="4" height="100"><title>${time} · ${tip}</title></rect>`;
+  });
+  return html`<svg viewBox="0 0 384 100" preserveAspectRatio="none" role="group" tabindex="0" aria-label="${name} CPU and memory by quarter hour" data-machine="${name}" data-first="${cpu.first}"><path class="cpu" d="${bars}"/><path class="halo" d="${line}"/><path class="memory" d="${line}"/>${steps}</svg>`;
+}
+
+/** What the last report says, or that it is too old to call it the present. */
+function usageNow(machine: Machine | undefined, now: number): Html {
+  const figures = machine?.figures;
+  if (!machine || !figures) return html`<div class="now">—</div>`;
+  if (now - machine.seen >= MISSED) return html`<div class="now"><strong class="careful">Stale</strong></div>`;
+  const { cpu, load, threads, memory } = figures;
+  const used =
+    memory && memory.total > 0
+      ? `${Math.round(100 * (1 - Math.min(memory.available, memory.total) / memory.total))}%`
+      : "—";
+  const overloaded = load !== undefined && threads > 0 && load[0] > threads;
+  return html`<div class="now"><div class="cpu"><span class="meta">CPU</span><strong>${cpu === undefined ? "—" : `${cpu}%`}</strong></div>
+<div class="memory"><span class="meta">Memory</span><strong>${used}</strong></div>${
+    load
+      ? html`
+<div title="Average over the last minute"><span class="meta">Load</span><strong${overloaded ? html` class="careful"` : NOTHING}>${load[0].toFixed(2)}</strong></div>`
+      : NOTHING
+  }</div>`;
 }
 
 function headline(found: Need[], trouble: boolean): string {
