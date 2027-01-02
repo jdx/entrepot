@@ -4,7 +4,8 @@ use serde::Deserialize;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::time::SystemTime;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
@@ -21,7 +22,47 @@ enum Scan {
     },
 }
 
-pub(super) fn check(path: &Path) -> Check {
+#[derive(Default)]
+pub(super) struct Reader(Option<Receiver<Check>>);
+
+impl Reader {
+    pub(super) fn check(&mut self, path: &Path, end: Instant) -> Check {
+        self.ask(path, end).unwrap_or_else(|| {
+            Check::new(
+                "bootstrap packages",
+                (State::Warn, "cannot read scan in time".into()),
+            )
+        })
+    }
+
+    fn ask(&mut self, path: &Path, end: Instant) -> Option<Check> {
+        // A hung mount must neither stop reports nor accumulate threads.
+        // Discard late answers since the file may have changed or expired.
+        if let Some(pending) = &self.0
+            && matches!(pending.try_recv(), Err(TryRecvError::Empty))
+        {
+            return None;
+        }
+        let limit = super::left(end, Duration::from_secs(2)).ok()?;
+        let (send, reply) = mpsc::channel();
+        let path = path.to_owned();
+        super::small_thread()
+            .spawn(move || {
+                let _ = send.send(check(&path));
+            })
+            .ok()?;
+        match reply.recv_timeout(limit) {
+            Ok(result) => Some(result),
+            Err(RecvTimeoutError::Timeout) => {
+                self.0 = Some(reply);
+                None
+            }
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    }
+}
+
+fn check(path: &Path) -> Check {
     Check::new(
         "bootstrap packages",
         read(path, SystemTime::now())
@@ -89,7 +130,18 @@ fn read(path: &Path, now: SystemTime) -> Option<(State, String)> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::time::Duration;
+
+    #[test]
+    fn a_pending_read_prevents_another() {
+        let (send, pending) = mpsc::channel();
+        let mut reader = Reader(Some(pending));
+        let path = Path::new("missing");
+        let end = Instant::now() + Duration::from_secs(5);
+        assert!(reader.ask(path, end).is_none());
+        send.send(Check::new("late", (State::Ok, String::new())))
+            .unwrap();
+        assert_eq!(reader.check(path, end).state, State::Warn);
+    }
 
     #[test]
     fn coverage_and_freshness() {

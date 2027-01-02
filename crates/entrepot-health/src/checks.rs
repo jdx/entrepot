@@ -148,6 +148,7 @@ pub struct Checks {
     config: Config,
     disks: Disks,
     updates: updates::Cache,
+    packages: packages::Reader,
     #[cfg(unix)]
     jobs: WorkerJobs,
     /// Only Linux says in a log which programs it killed.
@@ -162,6 +163,7 @@ impl Checks {
             config,
             disks: Disks::default(),
             updates: updates::Cache::default(),
+            packages: packages::Reader::default(),
             #[cfg(unix)]
             jobs: WorkerJobs::default(),
             #[cfg(unix)]
@@ -238,7 +240,7 @@ impl Checks {
             figures.jobs = self.jobs.read(worker, end);
         }
         if let Some(packages) = &self.config.bootstrap_packages {
-            all.push(packages::check(&packages.summary));
+            all.push(self.packages.check(&packages.summary, end));
         }
         if self.config.updates.is_some() {
             all.push(self.updates.check(end));
