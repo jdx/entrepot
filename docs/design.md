@@ -22,6 +22,30 @@ Then, in this order: failures of entrepot can't be mistaken for failures of the 
 6. **Run** the command, streaming its output.
 7. **Return** its exit code. The worker tidies up after the connection is closed.
 
+## Live progress
+
+On Unix, when a local CLX/1 host is attached, each run starts a remote build
+activity. A dedicated worker pipe carries progress separately from stdout and
+stderr. Only the command inherits its write end. The client reassembles
+complete lines, scopes all identifiers to that attempt, and forwards records
+of at most 512 bytes. A lost progress consumer has no say in the exit code.
+The snapshot row counts regular files and their total size. Queue and setup
+show the worker's wait and preparation times and the number of writes.
+While waiting, the client reports `capacity_wait` so that CLX agents can
+distinguish a resource wait from a human prompt. Use public labels only.
+The local host can save progress history.
+
+A local build reporter can supply `ENTREPOT_PROGRESS_SOCKET`, a Unix datagram
+socket. It receives `phase running ahead remote` with numeric counts and a
+fixed label. Queue counts are zero outside a slot wait. An `exited` message
+means a command result came back, including when that result was 125. The
+reporter can use this to distinguish tool failure from infrastructure failure.
+These datagrams contain no worker names, command text, output or CLX labels.
+
+Fleet reports for machines with worker monitoring include the age in seconds
+of the oldest locked waiting ticket when known. The age comes from the
+ticket's modification time. No per-job labels are sent to the hub.
+
 ## The snapshot
 
 It contains every file that Git tracks or would offer to add, with the bytes that are on disk now. Submodules are included.

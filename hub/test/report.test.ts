@@ -166,8 +166,8 @@ test("numbers are optional, but not broken ones", () => {
   const { figures } = good;
   assert.deepEqual(of(figures), figures);
   assert.deepEqual(
-    of({ ...figures, load: [1.5, 0.75], jobs: { running: 2, queued: 1, slots: 4 } }),
-    { ...figures, load: [1.5, 0.75], jobs: { running: 2, queued: 1, slots: 4 } },
+    of({ ...figures, load: [1.5, 0.75], jobs: { running: 2, queued: 1, slots: 4, oldest_wait_s: 23 } }),
+    { ...figures, load: [1.5, 0.75], jobs: { running: 2, queued: 1, slots: 4, oldest_wait_s: 23 } },
   );
   const largeDisk = { ...figures.disks[0], free: 2 ** 53, total: 2 ** 54 };
   assert.deepEqual(of({ ...figures, disks: [largeDisk] }), { ...figures, disks: [largeDisk] });
@@ -187,6 +187,7 @@ test("numbers are optional, but not broken ones", () => {
     { ...figures, load: [1] },
     { ...figures, load: [-1, 0] },
     { ...figures, load: ["1", 0] },
+    { ...figures, jobs: { running: 1, queued: 0, oldest_wait_s: 3 } },
     { ...figures, jobs: { running: -1, queued: 0 } },
     { ...figures, jobs: { running: 1.5, queued: 0 } },
     { ...figures, jobs: { running: 1, queued: 0, slots: 0 } },

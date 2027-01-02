@@ -304,7 +304,10 @@ fn dashboard(data: &Value, only: Option<&str>) -> Result<String> {
                     .as_u64()
                     .map_or_else(String::new, |s| format!("/{s}"));
                 let queue = if queued > 0 {
-                    format!(" ({queued} queued)")
+                    let age = f["jobs"]["oldest_wait_s"]
+                        .as_u64()
+                        .map_or_else(String::new, |s| format!(", oldest {s}s"));
+                    format!(" ({queued} queued{age})")
                 } else {
                     String::new()
                 };

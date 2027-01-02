@@ -51,6 +51,7 @@ export interface Jobs {
   running: number;
   queued: number;
   slots?: number;
+  oldest_wait_s?: number;
 }
 
 export interface Disk {
@@ -201,10 +202,12 @@ function parseFigures(value: unknown): Figures | null {
   }
   if (jobs !== undefined && jobs !== null) {
     if (typeof jobs !== "object") return null;
-    const { running, queued, slots } = jobs as Partial<Record<keyof Jobs, unknown>>;
+    const { running, queued, slots, oldest_wait_s } = jobs as Partial<Record<keyof Jobs, unknown>>;
     if (!count(running) || !count(queued)) return null;
     if (slots !== undefined && slots !== null && (!count(slots) || slots === 0)) return null;
+    if (oldest_wait_s !== undefined && (!count(oldest_wait_s) || !queued)) return null;
     figures.jobs = {
+      ...(oldest_wait_s !== undefined ? { oldest_wait_s } : {}),
       running,
       queued,
       ...(slots !== undefined && slots !== null ? { slots } : {}),

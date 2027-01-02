@@ -167,9 +167,28 @@ impl Job<'_> {
         &self,
         link: &Arc<Link>,
         guard: &mut dyn FnMut() -> Result<Option<String>>,
+        progress: bool,
     ) -> Result<Outcome> {
         process::watch(self.id);
-        let mut child = match self.command().spawn() {
+        let mut command = self.command();
+        let channel = progress.then(io::pipe).and_then(Result::ok);
+        if let Some((_, write)) = &channel {
+            let fd = write.as_raw_fd();
+            command
+                .env("CLX_PROTOCOL_VERSION", "1")
+                .env("CLX_PARENT_ID", "root")
+                .env("CLX_PROGRESS_FD", fd.to_string());
+            // SAFETY: only fcntl on the descriptor retained until after spawn.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {
                 let message = not_started(&self.argv[0], &e);
@@ -182,6 +201,16 @@ impl Job<'_> {
         let pid = child.id() as libc::pid_t;
         let ended = Arc::new(AtomicBool::new(false));
         let (done_tx, done) = mpsc::channel();
+        let mut pumps = 2;
+        if let Some((read, write)) = channel {
+            drop(write);
+            pumps += 1;
+            let (link, ended, done) = (Arc::clone(link), Arc::clone(&ended), done_tx.clone());
+            std::thread::spawn(move || {
+                pump(&link, None, read.into(), &ended);
+                let _ = done.send(());
+            });
+        }
         let pipes = [
             (Stream::Stdout, child.stdout.take().map(OwnedFd::from)),
             (Stream::Stderr, child.stderr.take().map(OwnedFd::from)),
@@ -190,7 +219,7 @@ impl Job<'_> {
             let pipe = pipe.expect("output is piped");
             let (link, ended, done) = (Arc::clone(link), Arc::clone(&ended), done_tx.clone());
             std::thread::spawn(move || {
-                pump(&link, stream, pipe, &ended);
+                pump(&link, Some(stream), pipe, &ended);
                 let _ = done.send(());
             });
         }
@@ -237,7 +266,7 @@ impl Job<'_> {
         };
 
         ended.store(true, Ordering::Relaxed);
-        for _ in 0..2 {
+        for _ in 0..pumps {
             // A pump can hang on a connection that nobody reads from.
             while done.recv_timeout(Duration::from_millis(100)).is_err() {
                 if link.stops().contains(&Stop::Gone) {
@@ -295,13 +324,13 @@ fn wait(pid: libc::pid_t) -> mpsc::Receiver<Exit> {
 
 /// Pass output on until it ends, the other side closes it, or the command has
 /// ended and what is left belongs to background processes.
-fn pump(link: &Link, stream: Stream, pipe: OwnedFd, ended: &AtomicBool) {
+fn pump(link: &Link, stream: Option<Stream>, pipe: OwnedFd, ended: &AtomicBool) {
     let mut pipe = fs::File::from(pipe);
     let mut buffer = vec![0; CHUNK];
     // When the command ended, and how much of its output was left here then.
     let mut end: Option<(Instant, usize)> = None;
     loop {
-        if link.is_closed(stream) {
+        if stream.is_some_and(|s| link.is_closed(s)) {
             // Dropping the pipe tells the command, as it would locally.
             return;
         }
@@ -326,7 +355,15 @@ fn pump(link: &Link, stream: Stream, pipe: OwnedFd, ended: &AtomicBool) {
                 if let Some((_, left)) = &mut end {
                     *left = left.saturating_sub(n);
                 }
-                if link.sender.output(stream, &buffer[..n]).is_err() {
+                let sent = match stream {
+                    Some(stream) => link.sender.output(stream, &buffer[..n]),
+                    None => link
+                        .sender
+                        .send(&entrepot_core::protocol::FromWorker::Progress(
+                            buffer[..n].to_vec(),
+                        )),
+                };
+                if sent.is_err() {
                     link.stop(Stop::Gone);
                     return;
                 }

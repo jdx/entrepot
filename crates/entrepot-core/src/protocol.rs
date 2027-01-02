@@ -87,6 +87,8 @@ pub struct RunRequest {
     pub command: Command,
     /// Start from an empty copy.
     pub fresh: bool,
+    /// Relay bounded CLX/1 frames separately from command output.
+    pub progress: bool,
     /// Fail instead of waiting longer than this for the copy and a slot.
     pub max_wait: Option<Duration>,
 }
@@ -162,6 +164,7 @@ pub enum FromWorker {
     /// The slot is taken, and nothing else runs in it.
     Granted,
     Ping,
+    Progress(Vec<u8>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

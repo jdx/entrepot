@@ -62,6 +62,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "clx-protocol"
+version = "4.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7197fbcb17d2626b1a68deff4249da2df7969b2cda72e7ca25030187fd8e4dfb"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cobs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -120,11 +131,13 @@ name = "entrepot-client"
 version = "0.4.0"
 dependencies = [
  "blake3",
+ "clx-protocol",
  "entrepot-core",
  "entrepot-snapshot",
  "jdx-err",
  "libc",
  "serde",
+ "serde_json",
  "signal-hook",
  "tempfile",
  "toml",

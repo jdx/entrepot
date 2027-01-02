@@ -8,6 +8,7 @@ mod environment;
 mod hold;
 mod identity;
 mod pick;
+mod progress;
 mod run;
 mod ssh;
 

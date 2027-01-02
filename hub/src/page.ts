@@ -458,9 +458,10 @@ function row(name: string, place: string, id: string, machine: Machine | undefin
         : `up ${words.short(machine.up * 1000)}`
       : undefined;
   const jobs = figures?.jobs;
+  const oldest = jobs?.oldest_wait_s === undefined ? "" : `, oldest ${jobs.oldest_wait_s}s`;
   const jobsText =
     age < SILENT && jobs
-      ? `${jobs.running}${jobs.slots ? `/${jobs.slots}` : ""} ${jobs.running === 1 && !jobs.slots ? "job" : "jobs"}${jobs.queued > 0 ? `, ${jobs.queued} queued` : ""}`
+      ? `${jobs.running}${jobs.slots ? `/${jobs.slots}` : ""} ${jobs.running === 1 && !jobs.slots ? "job" : "jobs"}${jobs.queued > 0 ? `, ${jobs.queued} queued${oldest}` : ""}`
       : undefined;
   const kind = [
     figures && (systems[figures.system] ?? figures.system),

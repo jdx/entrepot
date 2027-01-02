@@ -17,6 +17,12 @@ is incremental. `entrepot run --help` has all options.
 **Only run code that the user trusts.** Commands aren't isolated from the worker's
 account. Don't use it for code from strangers, such as a reproduction from an issue.
 
+On Unix, run `clx run --history -- entrepot run -- cargo test` to keep a
+local progress recording. A CLX-aware worker command can report nested
+activity. Use `clx inspect --last --json` for its current state. Hosts with
+worker monitoring can show the oldest queue wait in `entrepot fleet`.
+A queue wait alone is no reason to start a second copy.
+
 ## Read the fleet
 
 Use `entrepot fleet` for the last readings and trends or `entrepot fleet

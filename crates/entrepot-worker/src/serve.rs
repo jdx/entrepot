@@ -545,7 +545,7 @@ impl<'a> Server<'a> {
             None => Ok(growth.check()),
             full => Ok(full),
         };
-        let mut outcome = job.run(self.link, &mut guard);
+        let mut outcome = job.run(self.link, &mut guard, request.progress);
         if let Some((mark, mise)) = &tools {
             // Only one side can delete the file. If it was the launcher, the
             // command may have started. If not, the launcher won't start it.
@@ -584,7 +584,7 @@ impl<'a> Server<'a> {
                 })();
                 outcome = match prepared {
                     Ok(()) => {
-                        let outcome = job.run(self.link, &mut guard);
+                        let outcome = job.run(self.link, &mut guard, request.progress);
                         unstarted = claim()?;
                         outcome
                     }
