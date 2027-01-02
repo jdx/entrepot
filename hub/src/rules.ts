@@ -220,13 +220,14 @@ export function receive(hub: Hub, name: string, report: Report, now: number): st
     streaks.set(check.name, streak);
     const problem = problems.get(check.name);
     const since = waits ? (streak.since ?? now) : now;
-    const waited = isOpen(problem) || now - since >= (check.wait ?? 0) * MINUTE;
+    const waited = now - since >= (check.wait ?? 0) * MINUTE;
     const wrong = waits
-      ? check.state !== "ok" && !starting && waited
+      ? check.state !== "ok" && !starting && (waited || isOpen(problem))
       : streak.bad >= REPORTS;
     if (wrong) {
       const failing = waits ? check.state === "fail" : streak.failing >= REPORTS;
-      const level = failing ? "fail" : "warn";
+      // What is open for another reason doesn't get worse before the wait is over.
+      const level = waits && !waited && problem ? problem.level : failing ? "fail" : "warn";
       problems.set(check.name, isWrong(problem, level, check.text, now, since));
     } else if (problem && problem.ended === undefined) {
       if (check.state === "ok") isFine(problem, now);

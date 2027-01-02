@@ -184,6 +184,14 @@ test("a check that can't be carried out doesn't wait, but needs two reports", ()
   assert.deepEqual(world.minutes(1, unknown), ["oak: failed services needs a look"]);
 });
 
+test("a failure waits also while a warning is open that it couldn't be checked", () => {
+  const world = running(job("ok"));
+  const unknown = check("failed services", "warn", "this can't be checked");
+  assert.deepEqual(world.minutes(2, unknown), ["oak: failed services needs a look"]);
+  assert.deepEqual(world.minutes(45, job("fail")), []);
+  assert.deepEqual(world.minutes(1, job("fail")), ["oak: failed services is failing"]);
+});
+
 test("what is certain doesn't wait", () => {
   const world = running(job("ok"));
   assert.deepEqual(world.minutes(1, job("fail", true)), ["oak: failed services is failing"]);
