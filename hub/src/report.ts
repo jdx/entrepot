@@ -5,6 +5,8 @@ export const MAX_BODY_BYTES = 64 * 1024;
 /** `config.rs` has these two as well. */
 const MOST_CHECKS = 100;
 const LONGEST_NAME = 200;
+/** A day, in minutes. */
+const LONGEST_WAIT = 24 * 60;
 /** `checks.rs` has it as well. */
 export const MOST_DISKS = 10;
 export const FORMAT = 1;
@@ -20,6 +22,9 @@ export interface Check {
   text: string;
   /** It has happened, so one report is enough. */
   certain: boolean;
+  /** Minutes that it has to go on before it is a problem. entrepot 0.5.0 doesn't
+   * send it. */
+  wait?: number;
 }
 
 export interface Report {
@@ -147,6 +152,7 @@ export function parse(body: string, machine: string): Report | number {
       check.name.length > LONGEST_NAME ||
       typeof check.text !== "string" ||
       typeof check.certain !== "boolean" ||
+      !(check.wait === undefined || isWait(check.wait)) ||
       !["ok", "warn", "fail"].includes(check.state ?? "") ||
       names.has(check.name)
     ) {
@@ -161,14 +167,19 @@ export function parse(body: string, machine: string): Report | number {
     at: at as number,
     up: up as number,
     version: plain(version, 40),
-    checks: (checks as Check[]).map(({ name, state, text, certain }) => ({
+    checks: (checks as Check[]).map(({ name, state, text, certain, wait }) => ({
       // As it is, or two could become the same. Mails clean it.
       name,
       state,
       text: plain(text, 400),
       certain,
+      ...(wait !== undefined && { wait }),
     })),
   };
+}
+
+function isWait(n: unknown): boolean {
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && n <= LONGEST_WAIT;
 }
 
 /** Returns null if something is wrong with them. */

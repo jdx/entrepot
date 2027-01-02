@@ -57,6 +57,13 @@ impl fmt::Display for State {
     }
 }
 
+/// In minutes. A job that a timer starts counts as failed until its next run, so
+/// one that runs every half hour gets another try. `[service]` is for what always
+/// has to run.
+const FAILED_WAIT: u32 = 45;
+/// In minutes. A build can take most of the memory for a moment.
+const MEMORY_WAIT: u32 = 5;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Check {
     pub name: String,
@@ -65,6 +72,10 @@ pub struct Check {
     pub text: String,
     /// It has happened, so nobody has to look a second time.
     pub certain: bool,
+    /// Minutes that it has to go on before the hub calls it a problem. Without
+    /// this, two reports in a row are enough.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait: Option<u32>,
 }
 
 impl Check {
@@ -74,7 +85,13 @@ impl Check {
             state,
             text,
             certain: false,
+            wait: None,
         }
+    }
+
+    fn wait(mut self, minutes: u32) -> Self {
+        self.wait = Some(minutes);
+        self
     }
 
     fn hint(mut self, hint: Option<&String>) -> Self {
@@ -207,7 +224,7 @@ impl Checks {
             let critical = machine::memory_is_critical();
             #[cfg(target_os = "linux")]
             let critical = Some(false);
-            all.push(memory(limits, now, kills, critical));
+            all.push(memory(limits, now, kills, critical).wait(MEMORY_WAIT));
         }
         for (path, limits) in &self.config.disk {
             let name = config::disk_name(path);
@@ -235,7 +252,8 @@ impl Checks {
             all.push(Check::new(name, outcome).hint(service.hint.as_ref()));
         }
         if let Some(limits) = &self.config.failed_services {
-            all.push(Check::new("failed services", attempt(failed(limits, end))));
+            let check = Check::new("failed services", attempt(failed(limits, end)));
+            all.push(check.wait(FAILED_WAIT));
         }
         #[cfg(unix)]
         if let Some(worker) = &self.config.worker {
@@ -1000,6 +1018,17 @@ mod tests {
         assert_eq!(only.path, DISK);
         assert!(only.free <= only.total && only.percent <= 100);
         assert!(figures.threads > 0 && figures.memory.is_some());
+    }
+
+    #[test]
+    fn what_often_passes_by_itself_says_how_long_to_wait() {
+        let config = format!(
+            "send_to = \"https://report.example.com\"\nmachine = \"oak\"\n\
+             [memory]\n[disk.'{DISK}']\n[failed_services]"
+        );
+        let outcome = Checks::new(Config::parse(&config).unwrap()).all();
+        let waits: Vec<_> = outcome.checks.iter().map(|check| check.wait).collect();
+        assert_eq!(waits, [Some(MEMORY_WAIT), None, Some(FAILED_WAIT)]);
     }
 
     #[test]

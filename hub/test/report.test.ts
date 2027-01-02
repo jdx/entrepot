@@ -43,6 +43,7 @@ test("a report of the real program is understood", async () => {
       ["disk /", "warn"],
     ],
   );
+  assert.deepEqual(report.checks.map(({ wait }) => wait), [5, undefined]);
 });
 
 test("whatever isn't signed by the machine is refused", async () => {
@@ -217,6 +218,9 @@ test("broken reports are refused", () => {
     JSON.stringify({ ...good, checks: [good.checks[0], good.checks[0]] }),
     JSON.stringify({ ...good, checks: [null] }),
     JSON.stringify({ ...good, checks: [{ ...good.checks[0], name: "x".repeat(201) }] }),
+    ...[-1, 1.5, "5", null, 24 * 60 + 1].map((wait) =>
+      JSON.stringify({ ...good, checks: [{ ...good.checks[0], wait }] }),
+    ),
   ];
   for (const body of bad) assert.throws(() => parse(body, "oak"), /isn't a report/, body);
   assert.equal(parse(JSON.stringify({ ...good, format: 2 }), "oak"), 2);

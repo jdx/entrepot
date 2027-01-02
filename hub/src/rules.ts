@@ -68,6 +68,15 @@ export interface Problem {
   everywhere?: boolean;
 }
 
+interface Streak {
+  bad: number;
+  failing: number;
+  /** Wrong since then, apart from times too short to count as fine. */
+  since?: number;
+  /** Fine since then, but not for long enough yet. */
+  fine?: number;
+}
+
 export interface Machine {
   /** The time in the newest report, by the machine's clock. */
   at: number;
@@ -80,7 +89,7 @@ export interface Machine {
   version: string;
   checks: Check[];
   /** Reports in a row, for each check. */
-  streaks: Map<string, { bad: number; failing: number }>;
+  streaks: Map<string, Streak>;
   problems: Map<string, Problem>;
   /** A report came that couldn't be used. */
   unusable?: { at: number; why: string };
@@ -196,15 +205,19 @@ export function receive(hub: Hub, name: string, report: Report, now: number): st
     const starting = report.up * SECOND < STARTING && !check.certain;
     const count = (state: boolean, reports: number) =>
       !state || starting ? 0 : check.certain ? REPORTS : Math.min(reports + 1, REPORTS);
-    const streak = {
+    const streak: Streak = {
       bad: count(check.state !== "ok", before.bad),
       failing: count(check.state === "fail", before.failing),
+      ...(!starting && lasting(before, check.state === "ok", now)),
     };
     streaks.set(check.name, streak);
     const problem = problems.get(check.name);
-    if (streak.bad >= REPORTS) {
+    const waits = check.wait !== undefined && !check.certain;
+    const since = waits ? (streak.since ?? now) : now;
+    const waited = !waits || isOpen(problem) || now - since >= (check.wait ?? 0) * MINUTE;
+    if (streak.bad >= REPORTS && waited) {
       const level = streak.failing >= REPORTS ? "fail" : "warn";
-      problems.set(check.name, isWrong(problem, level, check.text, now));
+      problems.set(check.name, isWrong(problem, level, check.text, now, since));
     } else if (problem && problem.ended === undefined) {
       if (check.state === "ok") isFine(problem, now);
       else delete problem.fine;
@@ -229,11 +242,29 @@ export function unusable(hub: Hub, name: string, why: string, now: number): void
   if (machine) machine.unusable = { at: now, why };
 }
 
-function isWrong(problem: Problem | undefined, level: Level, text: string, now: number): Problem {
-  if (!problem) return { level, text, since: now };
+/**
+ * How long a check has been wrong. A job that fails each time isn't failed while it
+ * runs, so a short time in which all is fine doesn't start the count again.
+ */
+function lasting({ since, fine }: Streak, ok: boolean, now: number): Pick<Streak, "since" | "fine"> {
+  if (!ok) return { since: since ?? now };
+  if (since === undefined) return {};
+  const from = fine ?? now;
+  return now - from >= FINE ? {} : { since, fine: from };
+}
+
+function isWrong(
+  problem: Problem | undefined,
+  level: Level,
+  text: string,
+  now: number,
+  /** When it began, if that is known to be earlier. */
+  since = now,
+): Problem {
+  if (!problem) return { level, text, since };
   if (problem.ended !== undefined) {
-    if (now - problem.ended >= RETURNS && !untold(problem)) return { level, text, since: now };
-    problem.since = now;
+    if (now - problem.ended >= RETURNS && !untold(problem)) return { level, text, since };
+    problem.since = since;
     delete problem.ended;
     delete problem.unchecked;
   }

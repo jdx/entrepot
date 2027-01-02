@@ -409,7 +409,9 @@ function failing(name: string, machine: Machine, age: number, words: Words): Nee
       text: over ? `Before: ${open?.text}. It is over once it stays fine for 5 minutes.` : `${check.text}.`,
       note: open
         ? html`${old}Since ${words.bareEl(open.since)}. ${words.mailedEl(open.told && open.toldAt)}`
-        : html`${old}New, so there was no mail yet`,
+        : check.wait
+          ? html`${old}No mail yet, only if it goes on for ${words.long(check.wait * MINUTE)}`
+          : html`${old}New, so there was no mail yet`,
     });
   }
   // Can't happen, but it must not be hidden if it does.

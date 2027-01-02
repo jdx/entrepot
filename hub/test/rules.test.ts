@@ -101,6 +101,41 @@ test("one failing report is not enough, two are", () => {
   assert.deepEqual(world.minutes(60, fail), []);
 });
 
+/** As a check of failed services is sent. */
+const job = (state: State, certain = false): Check => ({
+  ...check("failed services", state, "failed: pull.service", certain),
+  wait: 45,
+});
+
+test("a job that fails once and then works is no problem", () => {
+  const world = running(job("ok"));
+  assert.deepEqual(world.minutes(33, job("fail")), []);
+  assert.deepEqual(world.minutes(120, job("ok")), []);
+  // The page lists these.
+  const oak = world.hub.machines.get("oak");
+  assert.deepEqual([oak?.problems.size, oak?.past ?? []], [0, []]);
+  // The next time counts from its own beginning.
+  assert.deepEqual(world.minutes(33, job("fail")), []);
+});
+
+test("a job that keeps failing is mailed, also if it isn't failed while it runs", () => {
+  const world = running(job("ok"));
+  assert.deepEqual(world.minutes(30, job("fail")), []);
+  assert.deepEqual(world.minutes(4, job("ok")), []);
+  assert.deepEqual(world.minutes(11, job("fail")), []);
+  assert.deepEqual(world.minutes(1, job("fail")), ["oak: failed services is failing"]);
+  // From the first failure, not from the end of the wait.
+  assert.match(world.text, /Since Wed 12:12/);
+  assert.deepEqual(world.minutes(2, job("ok")), []);
+  assert.deepEqual(world.minutes(40, job("fail")), []);
+  assert.deepEqual(world.minutes(6, job("ok")), ["oak: failed services is fine again"]);
+});
+
+test("what is certain doesn't wait", () => {
+  const world = running(job("ok"));
+  assert.deepEqual(world.minutes(1, job("fail", true)), ["oak: failed services is failing"]);
+});
+
 test("what is certain is mailed at once, also while the machine starts", () => {
   const world = running(fine);
   world.up = 0;
