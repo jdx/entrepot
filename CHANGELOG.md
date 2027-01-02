@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.5.0](https://github.com/jdx/entrepot/compare/v0.4.0...v0.5.0) - 2027-01-02
+
+### Added
+
+- Report cached mise bootstrap package counts ([#57](https://github.com/jdx/entrepot/pull/57))
+- Fail Linux disk check when filesystem remounts read-only ([#52](https://github.com/jdx/entrepot/pull/52))
+- Track 24h worker job history in Activity and entrepot fleet ([#53](https://github.com/jdx/entrepot/pull/53))
+- Add 7-day disk usage sparklines to the dashboard ([#51](https://github.com/jdx/entrepot/pull/51))
+- Warn when OS updates are available ([#50](https://github.com/jdx/entrepot/pull/50))
+- Report load average, worker jobs, fleet uptime, and local time ([#48](https://github.com/jdx/entrepot/pull/48))
+- Enrich dashboard with fleet summary, memory chart, uptime, and triage polish ([#46](https://github.com/jdx/entrepot/pull/46))
+- Show fleet status and resource history in the terminal ([#44](https://github.com/jdx/entrepot/pull/44))
+- Use a winged parcel in the README and hub ([#43](https://github.com/jdx/entrepot/pull/43))
+- Add logo and adaptive favicon ([#42](https://github.com/jdx/entrepot/pull/42))
+- Compare CPU use across machines over the last day ([#41](https://github.com/jdx/entrepot/pull/41))
+
+### Fixed
+
+- Prevent meter SVG bars from causing horizontal overflow ([#56](https://github.com/jdx/entrepot/pull/56))
+
 ## [0.4.0](https://github.com/jdx/entrepot/compare/v0.3.0...v0.4.0) - 2027-01-01
 
 ### Added
