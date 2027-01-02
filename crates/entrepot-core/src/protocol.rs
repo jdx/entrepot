@@ -165,6 +165,8 @@ pub enum FromWorker {
     Granted,
     Ping,
     Progress(Vec<u8>),
+    /// The previously announced lock or capacity wait ended.
+    WaitEnded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

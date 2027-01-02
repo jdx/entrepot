@@ -252,6 +252,10 @@ fn attempt_run(
             progress.finish(code);
             code
         }
+        Answer::Interrupted(code) => {
+            progress.cancel();
+            return Ok(Attempt::Done(code));
+        }
         Answer::Changed(path) => {
             progress.cancel();
             return Ok(Attempt::Changed(path));
@@ -458,6 +462,7 @@ impl LeftOut {
 
 enum Answer {
     Exit(i32),
+    Interrupted(i32),
     Changed(String),
     Cleaned(Cleaned),
     Queue(u32),
@@ -746,7 +751,7 @@ impl<'a> Session<'a> {
             let Some(frame) = self.next()? else {
                 let closed = *self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
                 return match interrupted_just_now(closed) {
-                    Some(code) => Ok(Answer::Exit(code)),
+                    Some(code) => Ok(Answer::Interrupted(code)),
                     None => Err(self.lost()),
                 };
             };
@@ -772,6 +777,11 @@ impl<'a> Session<'a> {
                         let snapshot = snapshot.expect("only a run needs files");
                         if let Some(path) = self.upload(snapshot, &files, &tips, &have)? {
                             return Ok(Answer::Changed(path));
+                        }
+                    }
+                    FromWorker::WaitEnded => {
+                        if let Some(p) = progress.as_deref_mut() {
+                            p.phase("preparing", 0, 0);
                         }
                     }
                     FromWorker::Progress(bytes) => {

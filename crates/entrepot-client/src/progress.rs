@@ -116,6 +116,10 @@ impl Run {
     }
 
     pub fn phase(&mut self, name: &str, running: u32, ahead: u32) {
+        self.report_phase(name, name, running, ahead)
+    }
+
+    fn report_phase(&self, name: &str, detail: &str, running: u32, ahead: u32) {
         if let Some(job) = &self.job {
             let _ = if name == "queued" {
                 job.report(
@@ -129,7 +133,7 @@ impl Run {
                 )
             } else {
                 job.report(
-                    name,
+                    detail,
                     [(
                         "capacity_wait".into(),
                         u64::from(matches!(name, "memory" | "disk" | "worktree")),
@@ -159,11 +163,13 @@ impl Run {
             );
         } else if s.starts_with("waiting for memory") {
             self.phase("memory", 0, 0)
-        } else if s.starts_with("waiting for another run") {
+        } else if s == "waiting while this project's files are tidied" {
+            self.report_phase("worktree", "waiting for project cleanup", 0, 0)
+        } else if s.starts_with("waiting for another run in this worktree") {
             self.phase("worktree", 0, 0)
         } else if s.starts_with("waiting for disk") {
             self.phase("disk", 0, 0)
-        } else if s.starts_with("installing") {
+        } else if s.starts_with("installing") || s == "waiting for another run to fetch mise" {
             self.phase("preparing", 0, 0)
         }
     }
@@ -270,4 +276,41 @@ fn remote_records_cannot_finish_or_wait_on_local_jobs() {
     assert_eq!(rows[0]["parent"], "outer");
     assert_eq!(rows[1]["parent"], rows[0]["id"]);
     assert_ne!(rows[1]["id"], "outer");
+}
+
+#[test]
+fn mise_fetch_is_preparation_and_cancellation_is_not_an_exit() {
+    let (send, recv) = UnixDatagram::pair().unwrap();
+    recv.set_nonblocking(true).unwrap();
+    let mut run = Run {
+        job: None,
+        relay: Relay::default(),
+        reporter: Some(send.try_clone().unwrap()),
+        stage: None,
+    };
+    run.status("waiting for another run to fetch mise");
+    run.status("waiting for another run in this worktree to finish");
+    run.phase("preparing", 0, 0);
+    run.status("waiting while this project's files are tidied");
+    run.phase("preparing", 0, 0);
+    run.status("waiting for its turn (4 running, 2 ahead)");
+    run.phase("preparing", 0, 0);
+    run.cancel();
+    let mut buf = [0; 128];
+    for expected in [
+        "preparing 0 0 remote",
+        "worktree 0 0 remote",
+        "preparing 0 0 remote",
+        "worktree 0 0 remote",
+        "preparing 0 0 remote",
+        "queued 4 2 remote",
+        "preparing 0 0 remote",
+    ] {
+        let n = recv.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], expected.as_bytes());
+    }
+    assert_eq!(
+        recv.recv(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
