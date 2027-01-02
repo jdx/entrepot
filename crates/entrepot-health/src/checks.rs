@@ -873,7 +873,7 @@ fn failed(
 }
 
 /// A job that runs again after it failed hasn't worked yet. systemd calls it
-/// `activating` until it ends, and no longer `failed`.
+/// `activating` until it ends, and no longer `failed`, if it is a `oneshot`.
 #[cfg(any(target_os = "linux", test))]
 fn still_failed<'a>(list: &'a str, before: &[String]) -> Vec<&'a str> {
     list.lines()
@@ -1073,7 +1073,13 @@ mod tests {
                      other.service loaded activating start Other\n";
         let before = ["pull.service".to_owned()];
         assert_eq!(still_failed(failed, &[]), ["pull.service"]);
-        assert_eq!(still_failed(again, &before), ["pull.service"]);
+        // For as long as it runs.
+        let mut known = before.to_vec();
+        for _ in 0..30 {
+            let names = still_failed(again, &known);
+            known = names.into_iter().map(str::to_owned).collect();
+            assert_eq!(known, before);
+        }
         assert!(still_failed(again, &[]).is_empty());
         assert!(still_failed("", &before).is_empty());
     }
