@@ -38,6 +38,25 @@ Each bar averages 15 minutes. Hover or tap a bar for its start time, average and
 
 The page says that all is fine only if every machine in the settings reported within the last two minutes, nothing in those reports is wrong, and the hub's own mails go out. It gets itself again every minute. If that fails, it says from when it is. Times render in the hub's `TIME_ZONE` with its abbreviation, and adjust to your browser's local timezone when JavaScript runs.
 
+## Push fleet status to Guichet
+
+The hub can push its fleet snapshot to a Guichet instance on every one-minute look, so the machines appear in Guichet's **Fleet** view and dashboard without exposing machine details to Guichet's CLI token.
+
+1. In Guichet's `INTEGRATIONS` secret, add a provider with the `fleet` capability and a fresh random token's lowercase SHA-256 hex digest:
+
+   ```json
+   [{"name":"entrepot","capabilities":["fleet"],"sha256":"<64 hex digits>"}]
+   ```
+
+2. Set the optional Worker secret `GUICHET_FLEET` on `entrepot-hub` with the Guichet origin, provider name (optional, defaults to `entrepot`), write-only token, and optional `hub_url` link back to the hub page:
+
+   ```sh
+   wrangler secret put GUICHET_FLEET --name entrepot-hub
+   # {"url":"https://guichet.example.com","provider":"entrepot","token":"<token>","hub_url":"https://fleet.example.com"}
+   ```
+
+Because `GUICHET_FLEET` is a Worker secret rather than a var, `deploy-hub` preserves it automatically. Push errors are logged and never block or delay health emails.
+
 ## Set up a Linux machine
 
 1. Put the program at `/usr/local/bin/entrepot`. The service runs with a high priority to survive, so no other account should be able to change it.
