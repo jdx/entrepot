@@ -69,6 +69,7 @@ export interface Problem {
 }
 
 interface Streak {
+  /** These two are only for what doesn't say how long to wait. */
   bad: number;
   failing: number;
   /** Wrong since then, apart from times too short to count as fine. */
@@ -205,18 +206,22 @@ export function receive(hub: Hub, name: string, report: Report, now: number): st
     const starting = report.up * SECOND < STARTING && !check.certain;
     const count = (state: boolean, reports: number) =>
       !state || starting ? 0 : check.certain ? REPORTS : Math.min(reports + 1, REPORTS);
+    const waits = check.wait !== undefined && !check.certain;
     const streak: Streak = {
-      bad: count(check.state !== "ok", before.bad),
-      failing: count(check.state === "fail", before.failing),
+      bad: count(check.state !== "ok" && !waits, before.bad),
+      failing: count(check.state === "fail" && !waits, before.failing),
       ...(!starting && lasting(before, check.state === "ok", now)),
     };
     streaks.set(check.name, streak);
     const problem = problems.get(check.name);
-    const waits = check.wait !== undefined && !check.certain;
     const since = waits ? (streak.since ?? now) : now;
-    const waited = !waits || isOpen(problem) || now - since >= (check.wait ?? 0) * MINUTE;
-    if (streak.bad >= REPORTS && waited) {
-      const level = streak.failing >= REPORTS ? "fail" : "warn";
+    const waited = isOpen(problem) || now - since >= (check.wait ?? 0) * MINUTE;
+    const wrong = waits
+      ? check.state !== "ok" && !starting && waited
+      : streak.bad >= REPORTS;
+    if (wrong) {
+      const failing = waits ? check.state === "fail" : streak.failing >= REPORTS;
+      const level = failing ? "fail" : "warn";
       problems.set(check.name, isWrong(problem, level, check.text, now, since));
     } else if (problem && problem.ended === undefined) {
       if (check.state === "ok") isFine(problem, now);

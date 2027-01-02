@@ -131,6 +131,25 @@ test("a job that keeps failing is mailed, also if it isn't failed while it runs"
   assert.deepEqual(world.minutes(6, job("ok")), ["oak: failed services is fine again"]);
 });
 
+test("what keeps coming back is mailed once the wait is over", () => {
+  const world = running(job("ok"));
+  const subjects: string[] = [];
+  for (let i = 0; i < 30; i++) {
+    subjects.push(...world.minutes(1, job("fail")), ...world.minutes(1, job("ok")));
+  }
+  assert.deepEqual(subjects, ["oak: failed services is failing"]);
+});
+
+test("a check that can't be carried out doesn't wait, but needs two reports", () => {
+  const world = running(job("ok"));
+  const unknown = check("failed services", "warn", "this can't be checked");
+  assert.deepEqual(world.minutes(10, job("fail")), []);
+  assert.deepEqual(world.minutes(1, unknown), []);
+  assert.deepEqual(world.minutes(1, job("fail")), []);
+  assert.deepEqual(world.minutes(1, unknown), []);
+  assert.deepEqual(world.minutes(1, unknown), ["oak: failed services needs a look"]);
+});
+
 test("what is certain doesn't wait", () => {
   const world = running(job("ok"));
   assert.deepEqual(world.minutes(1, job("fail", true)), ["oak: failed services is failing"]);

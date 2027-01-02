@@ -166,6 +166,9 @@ pub struct Count {
 pub struct Checks {
     config: Config,
     disks: Disks,
+    /// Services that failed at the last look.
+    #[cfg(target_os = "linux")]
+    failed: Vec<String>,
     updates: updates::Cache,
     packages: packages::Reader,
     #[cfg(unix)]
@@ -181,6 +184,8 @@ impl Checks {
         Self {
             config,
             disks: Disks::default(),
+            #[cfg(target_os = "linux")]
+            failed: Vec::new(),
             updates: updates::Cache::default(),
             packages: packages::Reader::default(),
             #[cfg(unix)]
@@ -224,7 +229,7 @@ impl Checks {
             let critical = machine::memory_is_critical();
             #[cfg(target_os = "linux")]
             let critical = Some(false);
-            all.push(memory(limits, now, kills, critical).wait(MEMORY_WAIT));
+            all.push(memory(limits, now, kills, critical));
         }
         for (path, limits) in &self.config.disk {
             let name = config::disk_name(path);
@@ -252,8 +257,11 @@ impl Checks {
             all.push(Check::new(name, outcome).hint(service.hint.as_ref()));
         }
         if let Some(limits) = &self.config.failed_services {
-            let check = Check::new("failed services", attempt(failed(limits, end)));
-            all.push(check.wait(FAILED_WAIT));
+            #[cfg(target_os = "linux")]
+            let outcome = failed(limits, &mut self.failed, end);
+            #[cfg(not(target_os = "linux"))]
+            let outcome = failed(limits, end);
+            all.push(failed_services(outcome));
         }
         #[cfg(unix)]
         if let Some(worker) = &self.config.worker {
@@ -472,7 +480,7 @@ fn memory(
     if critical == Some(true) {
         let only = available.map_or(String::new(), |available| format!(". Only {available}"));
         let text = format!("{SYSTEM} says that memory is running out{only}");
-        return Check::new(name, (State::Fail, text));
+        return Check::new(name, (State::Fail, text)).wait(MEMORY_WAIT);
     }
     let (Some(memory), Some(available)) = (memory, available) else {
         return Check::new(name, (State::Warn, "this can't be checked".to_owned()));
@@ -490,7 +498,7 @@ fn memory(
     };
     let low = |limit: Size| memory.available < limit.0;
     if limits.warn_below.is_some_and(low) {
-        return Check::new(name, (State::Warn, format!("only {available}")));
+        return Check::new(name, (State::Warn, format!("only {available}"))).wait(MEMORY_WAIT);
     }
     // Then the limit did what it is for.
     let text = match count.limit {
@@ -848,17 +856,43 @@ fn judge(unit: &str, shown: &str) -> (State, String) {
 }
 
 #[cfg(target_os = "linux")]
-fn failed(limits: &FailedServices, end: Instant) -> Result<(State, String)> {
+fn failed(
+    limits: &FailedServices,
+    before: &mut Vec<String>,
+    end: Instant,
+) -> Result<(State, String)> {
     let form = ["--plain", "--no-legend", "--full"];
     let list = systemctl(
-        &[&["list-units", "--state=failed"], &form[..]].concat(),
+        &[&["list-units", "--state=failed,activating"], &form[..]].concat(),
         end,
     )?;
-    let names: Vec<_> = list
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .collect();
-    Ok(list_failed(&names, limits))
+    let names = still_failed(&list, before);
+    let outcome = list_failed(&names, limits);
+    *before = names.into_iter().map(str::to_owned).collect();
+    Ok(outcome)
+}
+
+/// A job that runs again after it failed hasn't worked yet. systemd calls it
+/// `activating` until it ends, and no longer `failed`.
+#[cfg(any(target_os = "linux", test))]
+fn still_failed<'a>(list: &'a str, before: &[String]) -> Vec<&'a str> {
+    list.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (name, state) = (fields.next()?, fields.nth(1)?);
+            let again = state == "activating" && before.iter().any(|known| known == name);
+            (state == "failed" || again).then_some(name)
+        })
+        .collect()
+}
+
+fn failed_services(outcome: Result<(State, String)>) -> Check {
+    let check = Check::new("failed services", attempt(outcome));
+    // Nothing is known to pass by itself if it can't be checked.
+    match check.state {
+        State::Fail => check.wait(FAILED_WAIT),
+        _ => check,
+    }
 }
 
 fn list_failed(names: &[&str], limits: &FailedServices) -> (State, String) {
@@ -1021,14 +1055,27 @@ mod tests {
     }
 
     #[test]
-    fn what_often_passes_by_itself_says_how_long_to_wait() {
-        let config = format!(
-            "send_to = \"https://report.example.com\"\nmachine = \"oak\"\n\
-             [memory]\n[disk.'{DISK}']\n[failed_services]"
-        );
-        let outcome = Checks::new(Config::parse(&config).unwrap()).all();
-        let waits: Vec<_> = outcome.checks.iter().map(|check| check.wait).collect();
-        assert_eq!(waits, [Some(MEMORY_WAIT), None, Some(FAILED_WAIT)]);
+    fn only_what_often_passes_by_itself_waits() {
+        assert_eq!(check_memory(7, count(0, 0)).wait, Some(MEMORY_WAIT));
+        assert_eq!(check_memory(20, count(0, 0)).wait, None);
+        assert_eq!(check_memory(7, count(1, 0)).wait, None);
+        assert_eq!(check_memory(7, Err("no right".to_owned())).wait, None);
+        let failed = failed_services(Ok((State::Fail, "failed: a.service".to_owned())));
+        assert_eq!(failed.wait, Some(FAILED_WAIT));
+        let unknown = failed_services(Err(jdx_err::err!("no answer")));
+        assert_eq!((unknown.state, unknown.wait), (State::Warn, None));
+    }
+
+    #[test]
+    fn a_job_that_runs_again_after_it_failed_still_counts() {
+        let failed = "pull.service loaded failed failed Pull\n";
+        let again = "pull.service loaded activating start Pull\n\
+                     other.service loaded activating start Other\n";
+        let before = ["pull.service".to_owned()];
+        assert_eq!(still_failed(failed, &[]), ["pull.service"]);
+        assert_eq!(still_failed(again, &before), ["pull.service"]);
+        assert!(still_failed(again, &[]).is_empty());
+        assert!(still_failed("", &before).is_empty());
     }
 
     #[test]

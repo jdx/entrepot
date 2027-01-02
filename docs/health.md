@@ -202,7 +202,7 @@ The service reads the machine's local list once an hour. Leave automatic checks 
 | A machine is silent | After 5 minutes |
 | A check fails, or needs a look | After two reports in a row. If the kernel killed a program: at once |
 | Little memory is available | After 5 minutes |
-| A service is in `[failed_services]` | After 45 minutes, so a job that runs every half hour gets another try. The page shows it at once. Use `[service]` for what always has to run |
+| A service is in `[failed_services]` | After 45 minutes, so a job that runs every half hour gets another try. The page shows it at once. Use `[service]` for what always has to run. On a Mac and on Windows, a job that runs for more than 5 minutes before it fails starts the 45 minutes again |
 | A warning becomes a failure | Once more |
 | It is over | After it was fine for 5 minutes |
 | It comes back within an hour | Not again, unless it stays for an hour or is worse |
