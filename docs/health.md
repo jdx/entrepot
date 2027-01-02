@@ -51,7 +51,7 @@ The hub can push its fleet snapshot to a Guichet instance on every one-minute lo
 2. Set the optional Worker secret `GUICHET_FLEET` on `entrepot-hub` with the Guichet origin, provider name (optional, defaults to `entrepot`), write-only token, and optional `hub_url` link back to the hub page:
 
    ```sh
-   wrangler secret put GUICHET_FLEET --name entrepot-hub
+   (cd hub && aube exec wrangler secret put GUICHET_FLEET --name entrepot-hub)
    # {"url":"https://guichet.example.com","provider":"entrepot","token":"<token>","hub_url":"https://fleet.example.com"}
    ```
 

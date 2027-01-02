@@ -37,6 +37,9 @@ export class HubObject extends DurableObject<Env> {
     );
     const settings = { machines: new Map(places), timeZone: env.TIME_ZONE };
     const guichet = parseGuichetConfig(env.GUICHET_FLEET);
+    if (env.GUICHET_FLEET?.trim() && !guichet) {
+      console.warn("GUICHET_FLEET is invalid; fleet push is disabled");
+    }
     this.#hub = new Hub(
       state.storage,
       settings,

@@ -88,9 +88,9 @@ test("buildGuichetSnapshot includes 15-minute series, all checks, needs, and ear
 });
 
 test("pushGuichetSnapshot sends Content-Length and provider headers; push failure never fails Hub.look", async () => {
-  const sent: { url: string; headers: Headers; body: string }[] = [];
+  const sent: { url: string; headers: Headers; body: string; redirect?: string }[] = [];
   const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
-    sent.push({ url: String(input), headers: new Headers(init?.headers), body: String(init?.body ?? "") });
+    sent.push({ url: String(input), headers: new Headers(init?.headers), body: String(init?.body ?? ""), redirect: init?.redirect });
     return new Response(JSON.stringify({ accepted: true }), { status: 200 });
   }) as typeof fetch;
 
@@ -103,9 +103,17 @@ test("pushGuichetSnapshot sends Content-Length and provider headers; push failur
   assert.equal(ok, true);
   assert.equal(sent.length, 1);
   assert.equal(sent[0]?.url, "https://desk.example.org/integrations/v1/fleet");
+  assert.equal(sent[0]?.redirect, "manual");
   assert.equal(sent[0]?.headers.get("x-guichet-provider"), "entrepot");
   assert.equal(sent[0]?.headers.get("authorization"), "Bearer tok");
   assert.equal(Number(sent[0]?.headers.get("content-length")), Buffer.byteLength(sent[0]?.body ?? ""));
+
+  const redirected = await pushGuichetSnapshot(
+    { url: "https://desk.example.org", provider: "entrepot", token: "tok" },
+    snap,
+    (async () => new Response(null, { status: 302, headers: { location: "https://evil.example" } })) as typeof fetch,
+  );
+  assert.equal(redirected, false);
 
   let pushCalled = 0;
   const hub = new Hub(

@@ -253,7 +253,7 @@ export async function pushGuichetSnapshot(
   const length = new TextEncoder().encode(body).byteLength;
   const response = await fetchFn(`${config.url}/integrations/v1/fleet`, {
     method: "POST",
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(PUSH_TIMEOUT_MS),
     headers: {
       "content-type": "application/json",
