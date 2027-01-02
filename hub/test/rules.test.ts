@@ -104,7 +104,7 @@ test("one failing report is not enough, two are", () => {
 /** As a check of failed services is sent. */
 const job = (state: State, certain = false): Check => ({
   ...check("failed services", state, "failed: pull.service", certain),
-  wait: 45,
+  ...(state === "fail" && { wait: 45 }),
 });
 
 test("a job that fails once and then works is no problem", () => {
