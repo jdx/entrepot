@@ -1,5 +1,6 @@
 //! The checks themselves. One that can't be carried out is a warning, never fine.
 
+mod packages;
 mod updates;
 
 #[cfg(unix)]
@@ -147,6 +148,7 @@ pub struct Checks {
     config: Config,
     disks: Disks,
     updates: updates::Cache,
+    packages: packages::Reader,
     #[cfg(unix)]
     jobs: WorkerJobs,
     /// Only Linux says in a log which programs it killed.
@@ -161,6 +163,7 @@ impl Checks {
             config,
             disks: Disks::default(),
             updates: updates::Cache::default(),
+            packages: packages::Reader::default(),
             #[cfg(unix)]
             jobs: WorkerJobs::default(),
             #[cfg(unix)]
@@ -235,6 +238,9 @@ impl Checks {
         #[cfg(unix)]
         if let Some(worker) = &self.config.worker {
             figures.jobs = self.jobs.read(worker, end);
+        }
+        if let Some(packages) = &self.config.bootstrap_packages {
+            all.push(self.packages.check(&packages.summary, end));
         }
         if self.config.updates.is_some() {
             all.push(self.updates.check(end));

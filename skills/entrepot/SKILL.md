@@ -100,3 +100,5 @@ On a machine with `[updates]` in its health configuration, `entrepot health chec
 reads the local update list (APT or macOS). The health service
 checks hourly. An OS updates warning doesn't prevent runs. Check the message to
 tell pending updates from a list that couldn't be read.
+
+With `[bootstrap_packages]`, the health check reads a summary made by a separate job. Outdated and held counts reflect the local index. Check the job if coverage is incomplete or the file is stale. See docs/health.md.
