@@ -168,6 +168,23 @@ On Windows:
 
 Leave out what you don't want. A check that can't be carried out is a warning. All of them together get 30 seconds, and there can be up to 100.
 
+## Bootstrap packages
+
+To show how many installed packages from mise bootstrap have updates, add
+
+```toml
+[bootstrap_packages]
+summary = "/var/cache/example/packages.json"
+```
+
+Have a separate hourly job run `mise bootstrap packages outdated --json` in the intended environments. Count package states across managers and count unavailable managers as skipped. Write only this summary, replacing a regular file atomically in a trusted local directory readable by the service.
+
+```json
+{"status":"counts","current":12,"outdated":2,"held":1,"unknown":0,"error":0,"skipped":0}
+```
+
+Use `{"status":"failed"}` on failure or `{"status":"unsupported"}` if the command is unavailable. Keep the file under 1 KiB. Its modification time dates the scan. The service warns after three hours, on missing or invalid results, on incomplete coverage and when no packages were reported. Outdated and held counts are informational. A fresh scan can still use an old local index.
+
 ## OS updates
 
 Add an empty `[updates]` section to `health.toml` and restart the service to get a warning on the page and by mail. Try it once with `entrepot health check`.

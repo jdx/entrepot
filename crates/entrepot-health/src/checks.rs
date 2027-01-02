@@ -1,5 +1,6 @@
 //! The checks themselves. One that can't be carried out is a warning, never fine.
 
+mod packages;
 mod updates;
 
 #[cfg(unix)]
@@ -235,6 +236,9 @@ impl Checks {
         #[cfg(unix)]
         if let Some(worker) = &self.config.worker {
             figures.jobs = self.jobs.read(worker, end);
+        }
+        if let Some(packages) = &self.config.bootstrap_packages {
+            all.push(packages::check(&packages.summary));
         }
         if self.config.updates.is_some() {
             all.push(self.updates.check(end));

@@ -20,6 +20,7 @@ pub struct Config {
     /// The file with the key. systemd gives the service one otherwise.
     pub key: Option<PathBuf>,
     pub updates: Option<Updates>,
+    pub bootstrap_packages: Option<BootstrapPackages>,
     pub memory: Option<Memory>,
     /// By the path where the disk is mounted.
     #[serde(default)]
@@ -44,6 +45,12 @@ pub struct Worker {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Updates {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootstrapPackages {
+    pub summary: PathBuf,
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,8 +127,15 @@ impl Config {
                 path.display()
             );
         }
+        if let Some(packages) = &config.bootstrap_packages {
+            ensure!(
+                packages.summary.is_absolute(),
+                "bootstrap_packages.summary must be absolute"
+            );
+        }
         let count = usize::from(config.memory.is_some())
             + usize::from(config.updates.is_some())
+            + usize::from(config.bootstrap_packages.is_some())
             + config.disk.len()
             + config.service.len()
             + usize::from(config.failed_services.is_some());
@@ -211,6 +225,12 @@ mod tests {
             format!("{START}{}", (0..count).map(one).collect::<String>())
         };
         assert!(Config::parse(&services(100)).is_ok());
+        let packages = format!(
+            "[bootstrap_packages]\nsummary = '{}'",
+            std::env::temp_dir().display()
+        );
+        assert!(Config::parse(&format!("{START}{packages}")).is_ok());
+        assert!(error(&format!("{}{packages}", services(100))).contains("at most 100"));
         assert!(Config::parse(&format!("{START}[updates]")).is_ok());
         assert!(error(&format!("{}[updates]", services(100))).contains("at most 100"));
         assert!(error(&services(101)).contains("at most 100"));
